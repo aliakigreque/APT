@@ -65,6 +65,7 @@ namespace ap::sim {
         bool autoTouch = true;
         int robustnessLookahead = 0;
         int threads = 0;
+        std::vector<int> threadChoices;
         double timeLimit = 0;
         double stallSeconds = 0;
         long maxTicks = 0;
@@ -104,6 +105,7 @@ namespace ap::sim {
         int hardPops = 0;
         double seconds = 0;
         double expandSeconds = 0;
+        int threadsUsed = 0;
         double mergeSeconds = 0;
         double pausedSeconds = 0;
         long awayKills = 0;

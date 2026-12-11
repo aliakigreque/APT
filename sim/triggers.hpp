@@ -323,7 +323,7 @@ namespace ap::sim {
     extern thread_local int g_noShare;
 
     struct TrigDyn {
-        FlatMap<int, ObjDyn, 16> objDyn;
+        ChunkMap<int, ObjDyn, 32, 16> objDyn;
         FlatMap<int, AfPhys> afPhys;
         std::vector<int> afObjs;
         std::vector<uint64_t> dynGroups;
@@ -522,6 +522,8 @@ namespace ap::sim {
         std::vector<uint64_t> afRingH;
         FlatMap<int, uint8_t> collided;
         FlatSet<uint64_t> spawnedThisTick;
+        unsigned spawnRepeats = 0;
+        bool spawnAbuse = false;
         float queuedTimeWarp = 0;
         FlatMap<int, Tween> tweens;
         float cameraOffsetX = 0;
@@ -625,19 +627,33 @@ namespace ap::sim {
     void trigDebugObj(Game const& g, int idx);
     void trigAreaActions(Game& g, double dtSec);
     void trigAreaCells(Game const& g, int idx, int& gcx, int& gcy, int& ccx, int& ccy);
+    struct AreaCellsHint {
+        size_t dyn = 0;
+        size_t off = 0;
+    };
+    void trigAreaCellsHint(Game const& g, int idx, int& gcx, int& gcy, int& ccx, int& ccy, AreaCellsHint& hint);
     void trigAreaCellsList(Game const& g, std::vector<std::array<int, 5>>& out, int wx0, int wx1, int wy0, int wy1);
 
     void trigReset(Game& g);
-    void trigBeginTick(Game& g, double dtSec, bool secondHalf = false);
+    // starts a trigger step
+    void trigBeginTick(Game& g, double dtSec, bool clearSpawned, bool runSpawns);
+    inline constexpr unsigned kSpawnAbuseLimit = 10000;
+    // spawns a group
+    void trigSpawnGroup(Game& g, int group);
     void trigButton(Game& g, bool down, bool isPlayer1);
     uint64_t trigTouchSig(Game const& g);
     void trigMoveActions(Game& g, double dtSec, float dtPhys);
     void trigFrameSnap(Game& g);
+    void trigVisibleSnap(Game& g);
     bool trigGroupOffset(Game const& g, int group, double& dx, double& dy);
     void trigCollisionBlocks(Game& g);
     void trigCheckSpawnObjects(Game& g);
-    void trigUpdateTimers(Game& g, double dtSec);
-    void trigEndTick(Game& g, double dtSec);
+    // updates the timers
+    void trigUpdateTimers(Game& g, double dtSec, float warp = -1.f);
+    // ends a trigger step
+    void trigEndTick(Game& g, double dtSec, bool collisionExits = true, bool yHistory = true, bool timeWarp = true);
+    // saves the optimized objects' offsets while loading a start position
+    void trigLoadSnap(Game& g, int phase);
     void trigStateObjects(Game& g);
     void trigAfCommands(Game& g, bool half);
     void trigAfRecord(Game& g);

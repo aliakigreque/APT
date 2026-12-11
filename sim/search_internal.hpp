@@ -432,6 +432,7 @@ namespace ap::sim::search_impl {
         float x;
         float yLo;
         float yHi;
+        bool cone = false;
     };
 
     struct StructureMap {
@@ -544,6 +545,8 @@ namespace ap::sim::search_impl {
     constexpr float kAttractAhead = 2400.f;
 
     constexpr float kAttractTol = 90.f;
+    constexpr float kAttractCone = 0.3f;
+    constexpr int kAttractConeCost = 8;
 
     constexpr int kRingGap = 6;
 
@@ -612,14 +615,16 @@ namespace ap::sim::search_impl {
         Player const& p = g.p1;
         if (p.isSideways) return 0;
         bool any = false;
+        bool coneMiss = false;
         for (auto const& a : cues.attract) {
             float const ahead = a.x - p.x;
             if (!(ahead > 0.f && ahead < kAttractAhead)) continue;
             float const dy = p.y < a.yLo ? a.yLo - p.y : (p.y > a.yHi ? p.y - a.yHi : 0.f);
-            if (dy <= kAttractTol) return 0;
+            if (dy <= kAttractTol + (a.cone ? ahead * kAttractCone : 0.f)) return 0;
             any = true;
+            if (a.cone) coneMiss = true;
         }
-        return any ? 1 : 0;
+        return any ? (coneMiss ? kAttractConeCost : 1) : 0;
     }
 
     void buildEmpty(World const& w, EmptyGrid& grid);
@@ -730,11 +735,23 @@ namespace ap::sim::search_impl {
 
     inline thread_local float g_lastMissX = 0;
 
+    struct MissRect {
+        int cluster;
+        float playerY;
+        int n;
+        float x[4];
+        float yLo[4];
+        float yHi[4];
+    };
+    inline std::mutex g_missRectMx;
+    inline std::vector<MissRect> g_missRects;
+
     int missedPortalsCost(Game const& g, float prevX, Cues const& cues, SearchOptions const& opt, int& speedMisses, bool outside = false);
 
     int flyExitMisses(Game const& g, float prevX, Cues const& cues, bool outside, bool waveOnly = false, float maxReach = 1e30f);
 
-    int missedOrbsCost(Game const& g, RingList const& prevRings1, RingList const& prevRings2, SearchOptions const& opt);
+    int missedOrbsCost(Game const& g, RingList const& prevRings1, RingList const& prevRings2, SearchOptions const& opt,
+                        std::vector<int> const* optional = nullptr);
 
     struct Span {
         float x0 = 0;
@@ -797,6 +814,9 @@ namespace ap::sim::search_impl {
         uint8_t touchResets = 0;
         bool touchGrace = false;
         uint64_t touchSig = 0;
+        int cdFrom = -1;
+        uint64_t choiceSig = 0;
+        int choiceTick = -1000000;
 
         // a new set of active touch triggers restarts the stuck timer (at most kTouchMax times)
         void touchCheck(uint64_t sig, int t) {
@@ -1297,6 +1317,7 @@ namespace ap::sim::search_impl {
         int tick = 0;
         size_t inputsLen = 0;
         Span span{};
+        bool keep = false;
     };
 
     // one busy wait step (x86 pause instruction)
@@ -1441,6 +1462,12 @@ namespace ap::sim::search_impl {
         Span span{};
     };
 
+    struct PubSnap {
+        Game g;
+        std::vector<uint8_t> path;
+        Span span{};
+    };
+
     struct Soft {
         int tick = 0;
         std::vector<SoftState> states;
@@ -1580,6 +1607,7 @@ namespace ap::sim::search_impl {
         std::vector<std::vector<float>> escapeKillsOf;
         std::vector<std::pair<float, float>> awayZones;
         std::vector<std::pair<float, float>> awayFreeZones;
+        static constexpr float kAwayChainGap = 900.f;
         std::vector<std::pair<float, float>> flyOkZones;
         int lastFlyKillTick;
         float lastFlyKillX;
@@ -1636,9 +1664,13 @@ namespace ap::sim::search_impl {
             float x1;
             int crossTick = -1;
             bool settled = false;
+            bool choice = false;
         };
         std::vector<DecisionZone> decisionZones;
         static constexpr int kDecisionSettle = 1440;
+        static constexpr float kChoiceZoneBefore = 1200.f;
+        bool zoneHold = false;
+        bool choiceHeld = false;
         void findDecisionZones();
         void updateDecisionZones();
         size_t decisionCut(Game g, std::vector<uint8_t> const& prefix) const;
@@ -1673,6 +1705,38 @@ namespace ap::sim::search_impl {
         int deadLearns;
         static constexpr int kMaxDeadLearns = 32;
         static constexpr int kDeadPortalKiller = -17;
+        static constexpr int kStallTicks = 24000;
+        static constexpr int kStallKiller = -19;
+        static constexpr int kStallKeep = 2400;
+        static constexpr int kCutsceneTicks = 240;
+        static constexpr int kChoiceFresh = 600;
+        struct DeadChoice {
+            int group = 0;
+            int mode = 0;
+            std::vector<int> orbs;
+            float x0 = 0;
+            float x1 = 0;
+            int tick = 0;
+            int fails = 0;
+            bool off = false;
+        };
+        std::vector<DeadChoice> deadChoices;
+        bool inDeadChoice(int idx) const;
+        std::vector<std::pair<float, int>> choiceObjs;
+        static constexpr int kDeadChoiceKiller = -20;
+        static constexpr int kMaxDeadChoices = 8;
+        static constexpr int kChoiceTries = 8;
+        Flow learnDeadChoice();
+        struct AvoidTouch {
+            int idx = -1;
+            float x = 0;
+            int fails = 0;
+            bool off = false;
+        };
+        std::vector<AvoidTouch> avoidTouches;
+        static constexpr int kAvoidTouchKiller = -21;
+        static constexpr int kMaxAvoidTouches = 16;
+        Flow learnTouchAvoid();
         std::vector<TrapCorr> trapCorr;
         static constexpr float kTrapFloorChange = 250.f;
         static constexpr float kTrapBand = 150.f;
@@ -1868,6 +1932,11 @@ namespace ap::sim::search_impl {
             int const& minSeg;
             unsigned int& relItemDelta;
             uint32_t& deadTakenP;
+            uint32_t& deadChoiceP;
+            uint32_t& touchAvoidP;
+            size_t choiceLo = 0;
+            size_t choiceHi = 0;
+            uint64_t choiceAct[4] = {0, 0, 0, 0};
         };
         // expands one live state (all its inputs)
         void expandNode(ExpandWorker& wk, size_t i);
@@ -1924,6 +1993,29 @@ namespace ap::sim::search_impl {
         std::chrono::steady_clock::time_point expandStart;
         int perThread;
         int nWorkers;
+        int useThreads = 1;
+        struct WorkerTune {
+            std::vector<int> choices;
+            std::vector<double> wall;
+            std::vector<long> nodes;
+            std::vector<int> layers;
+            bool measuring = true;
+            int next = 0;
+            int current = -1;
+            int best = 0;
+            int measureLayers = 0;
+            std::chrono::steady_clock::time_point keptSince{};
+            double keptCostUs = 0.0;
+        } tune;
+        static constexpr int kTuneLayers = 24;
+        static constexpr double kTuneMinSeconds = 0.15;
+        static constexpr double kTuneKeepSeconds = 60.0;
+        static constexpr int kTuneMaxLayers = 4000;
+        static constexpr double kTuneThreadUs = 1000.0;
+        // chooses how many threads the layer uses
+        void tuneWorkers();
+        // records the expansion time of the layer
+        void tuneRecord(double seconds);
         std::chrono::steady_clock::time_point expandEnd;
         float frontX;
         int narrowAfter;
@@ -1967,6 +2059,23 @@ namespace ap::sim::search_impl {
         void narrowBack();
         // beam width of this tick: smaller when far ahead of the player in live mode, adapted to recent widenings
         void chooseWidth();
+        // learns a speed portal missed by the whole beam
+        bool learnSpeedAttract();
+        bool learnSpeedAttractFrom(std::vector<Node*> const& layer, int debt, float fromX);
+        // learns a missed speed portal at a dead end and restarts
+        Flow learnSpeedAtDeadEnd();
+        int usedUpTick = -1000000;
+        float missedClustersXOf(std::vector<Node*> const& layer, int debt);
+        // predicts where moving speed portals will be
+        void predictMovingPortals();
+        std::vector<std::pair<int, size_t>> predictedAttracts;
+        int predictPrevTick = -1;
+        float predictPrevX = 0;
+        std::deque<PubSnap> pubSnaps;
+        float missedClustersX();
+        std::vector<int> speedAttracts;
+        // returns the last tick the plan may reach while the controls are off
+        int choiceHoldTick();
         // keeps the best beam-width states, with quotas per state class and lineage so the layer stays varied
         void pruneLayer();
         // debug (APSIM_TRACK): reports where the tracked macro stands in the layer and why it was dropped
@@ -2011,6 +2120,15 @@ namespace ap::sim::search_impl {
         Flow learnItemTargets();
         // remembers the toggle orbs and blocks just behind the front that change the killers
         Flow learnRingGoals();
+        // makes the orbs taken before a dead end optional
+        Flow learnOrbsOptional();
+        // learns a teleport portal to try after repeated dead ends
+        Flow learnTeleports();
+        std::vector<std::pair<int, int>> deadEndsAt;
+        int deadEndsHere = 0;
+        // goes back before x and restarts the search
+        Flow restartBeforeX(float minX);
+        std::vector<int> optionalOrbs;
         // finds the widening rung of this spot (each new dead end at a spot climbs one rung)
         void pickRung();
         // on the 4th rung, learns the portals just behind the front as places to try

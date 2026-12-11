@@ -141,6 +141,16 @@ namespace ap::sim {
             Obj const& o = objAt(g, idx);
             ObjDyn entry;
             groupPos(g, o, entry.x, entry.y);
+            if (PSet const* pset = psetOf(g)) {
+                TrigPv const* const pv = g.trig.pv.get();
+                for (short gr : o.groups) {
+                    if (gr < 0 || !bitOf(pset->groupBits, gr) || (pv && pv->off.find(gr))) continue;
+                    GroupOff const* shared = g.trig.r().M().groupOff.find(gr);
+                    if (!shared || shared->stamp != tickStamp(g)) continue;
+                    if (!o.lockX) entry.x -= shared->x - shared->px;
+                    entry.y -= shared->y - shared->py;
+                }
+            }
             entry.secX = entry.x;
             entry.secY = entry.y;
             entry.sclX = o.scaleX;
@@ -212,7 +222,7 @@ namespace ap::sim {
                 size_t const word = static_cast<size_t>(group) >> 6;
                 if (group < 0 || word >= dynGroups.size() || !((dynGroups[word] >> (group & 63)) & 1u)) return;
             }
-            auto const& items = dyn.objDyn.items;
+            auto const& items = dyn.objDyn;
             auto const& members = sortedTrackedOfGroup(*g.world, group);
             if (members.size() * 4 < items.size()) {
                 size_t hint = 0;
@@ -225,11 +235,11 @@ namespace ap::sim {
                 }
             } else {
                 for (size_t k = 0; k < items.size(); ++k) {
-                    Obj const& o = objAt(g, items[k].first);
+                    Obj const& o = objAt(g, items.keyAt(k));
                     for (short gr : o.groups)
                         if (gr == group) {
                             out.push_back(k);
-                            fyCheck(items[k].first, 2);
+                            fyCheck(items.keyAt(k), 2);
                             break;
                         }
                 }
@@ -252,30 +262,50 @@ namespace ap::sim {
             return nullptr;
         }
 
+        // returns the sorted members of a group, decorations included
+        std::vector<int> const& sortedAllOfGroup(World const& w, int group) {
+            if (tl_sgWorld != &w) {
+                tl_sgWorld = &w;
+                tl_sortedGroup.clear();
+            }
+            auto it = tl_sortedGroup.find(group);
+            if (it != tl_sortedGroup.end()) return it->second;
+            std::vector<int> members = w.allOfGroup(group);
+            std::sort(members.begin(), members.end());
+            members.erase(std::unique(members.begin(), members.end()), members.end());
+            return tl_sortedGroup.emplace(group, std::move(members)).first->second;
+        }
+
         // moves the own entries of the group's player objects, sectY: grid has y rows
         void moveFyMembers(Game& g, int group, double dx, double dy, bool sectY) {
             if (!g.trig.pv || g.trig.pv->dyn.items.empty()) return;
             if (group >= 0 && !(g.trig.pv->dynBloom & (1ull << (group & 63)))) return;
-            bool any = false;
-            for (auto const& e : g.trig.pv->dyn.items) {
-                for (short gr : objAt(g, e.first).groups)
-                    if (gr == group) {
-                        any = true;
-                        break;
+            static thread_local std::vector<size_t> found;
+            found.clear();
+            {
+                auto const& dyn = g.trig.pv->dyn;
+                auto const& items = dyn.items;
+                auto const& members = sortedAllOfGroup(*g.world, group);
+                if (members.size() * 4 < items.size()) {
+                    size_t hint = 0;
+                    for (int idx : members) {
+                        size_t const k = dyn.indexHint(idx, hint);
+                        if (k < items.size()) found.push_back(k);
                     }
-                if (any) break;
+                } else
+                    for (size_t k = 0; k < items.size(); ++k)
+                        for (short gr : objAt(g, items[k].first).groups)
+                            if (gr == group) {
+                                found.push_back(k);
+                                break;
+                            }
             }
-            if (!any) return;
+            if (found.empty()) return;
             if (tl_memoComp) pHitAt();
-            for (auto& e : g.trig.wp().dyn.items) {
+            auto& items = g.trig.wp().dyn.items;
+            for (size_t k : found) {
+                auto& e = items[k];
                 Obj const& o = objAt(g, e.first);
-                bool inGroup = false;
-                for (short gr : o.groups)
-                    if (gr == group) {
-                        inGroup = true;
-                        break;
-                    }
-                if (!inGroup) continue;
                 stampLast(g, e.second);
                 if (dx != 0.0 && !o.lockX) e.second.x += dx;
                 if (dy != 0.0) e.second.y += dy;
@@ -284,6 +314,21 @@ namespace ap::sim {
                     e.second.secY = e.second.y;
                 }
             }
+        }
+
+        // returns the player part offset of a player group
+        GroupOff* pvOffEnsure(Game& g, int group) {
+            TrigPv& pv = g.trig.wp();
+            if (GroupOff* off = pv.off.find(static_cast<short>(group))) return off;
+            GroupOff const* shared = g.trig.r().M().groupOff.find(static_cast<short>(group));
+            if (!shared) return nullptr;
+            GroupOff init = *shared;
+            if (shared->stamp == tickStamp(g)) {
+                init.x = shared->px;
+                init.y = shared->py;
+            }
+            pv.off[static_cast<short>(group)] = init;
+            return pv.off.find(static_cast<short>(group));
         }
 
         // moveObjects for a player group: offset in the player part and own entries of its objects
@@ -496,8 +541,8 @@ namespace ap::sim {
                 dynPositionsInGroup(g, group, dpos);
                 if (!dpos.empty()) {
                     dynDep(2);
-                    auto& items = g.trig.wd().objDyn.items;
-                    for (size_t k : dpos) stampLast(g, items[k].second);
+                    auto& items = g.trig.wd().objDyn;
+                    for (size_t k : dpos) stampLast(g, items.mut(k).second);
                 }
                 return;
             }
@@ -513,7 +558,7 @@ namespace ap::sim {
                 oldY.resize(objs.size());
                 oldDyn.resize(objs.size());
                 dynDep(2);
-                bool const anyDyn = !g.trig.rd().objDyn.items.empty();
+                bool const anyDyn = !g.trig.rd().objDyn.empty();
                 double const groupOffX = off->x;
                 double const groupOffY = off->y;
                 size_t hint = 0;
@@ -543,8 +588,8 @@ namespace ap::sim {
                 };
                 for (size_t i = 0; i < objs.size(); ++i) {
                     World::ObjLite const& lite = w.lite[static_cast<size_t>(objs[i])];
-                    size_t const k = (anyDyn && w.mayHaveDyn[static_cast<size_t>(objs[i])]) ? dynMap.indexHint(objs[i], hint) : dynMap.items.size();
-                    auto const* entry = k < dynMap.items.size() ? &dynMap.items[k].second : nullptr;
+                    size_t const k = (anyDyn && w.mayHaveDyn[static_cast<size_t>(objs[i])]) ? dynMap.indexHint(objs[i], hint) : dynMap.size();
+                    auto const* entry = k < dynMap.size() ? &dynMap.at(k).second : nullptr;
                     oldDyn[i] = entry != nullptr;
                     if (entry) {
                         oldX[i] = entry->x;
@@ -652,9 +697,9 @@ namespace ap::sim {
                 dynPositionsInGroup(g, group, dpos);
                 if (!dpos.empty()) {
                     dynDep(2);
-                    auto& items = g.trig.wd().objDyn.items;
+                    auto& items = g.trig.wd().objDyn;
                     for (size_t k : dpos) {
-                        auto& e = items[k];
+                        auto& e = items.mut(k);
                         Obj const& o = objAt(g, e.first);
                         stampLast(g, e.second);
                         if (dx != 0.0 && !o.lockX) e.second.x += dx;
@@ -663,13 +708,17 @@ namespace ap::sim {
                 }
             }
             if (sectX || sectY) {
+                size_t hintW = 0;
                 for (size_t i = 0; i < objs.size(); ++i) {
                     if (skipP && bitOf(pset->objBits, objs[i])) continue;
                     double newX, newY;
                     if (oldDyn[i]) {
-                        auto const* entry = g.trig.rd().objDyn.find(objs[i]);
-                        newX = entry->x;
-                        newY = entry->y;
+                        fyCheck(objs[i], 3);
+                        auto& dynMap = g.trig.wd().objDyn;
+                        size_t const k = dynMap.indexHint(objs[i], hintW);
+                        ObjDyn& entry = dynMap.mut(k).second;
+                        resectionDyn(g, objs[i], entry, entry.x, entry.y);
+                        continue;
                     } else {
                         double const movedX = w.lite[static_cast<size_t>(objs[i])].lockX ? oldX[i] : oldX[i] + dx;
                         double const movedY = oldY[i] + dy;
@@ -768,6 +817,7 @@ namespace ap::sim {
         void spawnObjectsInOrder(Game& g, std::vector<int> const& objs, double delay, int uid, int control, RemapKeys const* keys) {
             float firstX = 0.f;
             bool first = false;
+            if (g.trig.spawnAbuse) return;
             for (int idx : objs) {
                 Obj const& o = objAt(g, idx);
                 bool const anim = o.cls != 1 && o.id == ObjId::AnimatedObject && o.animOnTrigger;
@@ -791,6 +841,7 @@ namespace ap::sim {
                     first = true;
                 }
                 spawnObject(g, idx, 0.0, keys);
+                if (g.trig.spawnAbuse) return;
             }
         }
 
@@ -798,29 +849,38 @@ namespace ap::sim {
         void spawnGroupLayer(Game& g, int group, bool ordered, double delay, int uid, int control, RemapKeys const* keys) {
             int groupId = group < 0 ? 0 : group;
             if (groupId > 9999) groupId = 9999;
-            if (!groupEnabled(g, groupId)) return;
+            if (!groupEnabled(g, groupId) || g.trig.spawnAbuse) return;
             int const remapUid = (keys && keys->n) ? -keys->begin()[keys->n - 1] : 0;
             int const trigId = g.enable22Changes ? uid : 0;
             uint64_t const spawnKey = (static_cast<uint64_t>(static_cast<uint32_t>(group) & 0xFFFFu) << 48) |
                                         (static_cast<uint64_t>(static_cast<uint32_t>(trigId) & 0xFFFFFFu) << 24) |
                                         (static_cast<uint64_t>(static_cast<uint32_t>(remapUid) & 0xFFFFFFu));
             bool const already = g.trig.spawnedThisTick.count(spawnKey) != 0;
-            if (tl_spRec) tl_spTests.emplace_back(spawnKey, already);
-            if (already) return;
+            if (tl_spRec && !(tl_spSelfOn && already && std::find(tl_spSelf.begin(), tl_spSelf.end(), spawnKey) != tl_spSelf.end()))
+                tl_spTests.emplace_back(spawnKey, already);
+            if (already) {
+                if (g.world->gd2091() && ++g.trig.spawnRepeats > kSpawnAbuseLimit) g.trig.spawnAbuse = true;
+                return;
+            }
             g.trig.spawnedThisTick.insert(spawnKey);
+            if (tl_spRec) tl_spSelf.push_back(spawnKey);
             auto const& objs = g.world->allOfGroup(group);
             if (!ordered) {
-                for (int idx : objs) spawnObject(g, idx, delay, keys);
+                for (int idx : objs) {
+                    spawnObject(g, idx, delay, keys);
+                    if (g.trig.spawnAbuse) break;
+                }
             } else
                 spawnObjectsInOrder(g, objs, delay, uid, control, keys);
         }
 
         // spawnObject of the game: triggers the object, with its remapped copy if there are remap keys
         void spawnObject(Game& g, int idx, double delay, RemapKeys const* keys) {
+            if (g.trig.spawnAbuse) return;
             Obj const& o = objAt(g, idx);
             if (o.cls != 1) return;
             if (trigGroupDisabled(g, o)) return;
-            if (!o.multiTriggered && hasBeenActivated(g, idx)) return;
+            if (!o.multiTriggered && o.id != ObjId::TeleportTrigger && hasBeenActivated(g, idx)) return;
             if (!o.spawnTriggered || !isSpawnableTrigger(o.id)) return;
             if (!hasSimEffect(o.id)) return;
             triggerActivated(g, idx);
@@ -868,5 +928,11 @@ namespace ap::sim {
             tl_remap = saved;
         }
 
+    }
+
+    // spawns a group
+    void trigSpawnGroup(Game& g, int group) {
+        if (!g.trig.on || group <= 0) return;
+        trigger_impl::spawnGroupLayer(g, group, false, 0.0, 0, 0, nullptr);
     }
 }

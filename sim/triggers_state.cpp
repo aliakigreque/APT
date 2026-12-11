@@ -15,8 +15,8 @@ namespace ap::sim {
                 size_t const word = static_cast<size_t>(k) >> 6;
                 return k >= 0 && word < wordCount && ((exclWords[word] >> (k & 63)) & 1u);
             };
-            auto const& itemsA = a.objDyn.items;
-            auto const& itemsB = b.objDyn.items;
+            auto const& itemsA = a.objDyn.view();
+            auto const& itemsB = b.objDyn.view();
             size_t i = 0;
             size_t j = 0;
             size_t sizeA = itemsA.size();
@@ -67,8 +67,8 @@ namespace ap::sim {
             out.clear();
             if (&a == &b) return true;
             if (a.afPhys.size() != b.afPhys.size() || a.afObjs != b.afObjs) return false;
-            auto const& itemsA = a.objDyn.items;
-            auto const& itemsB = b.objDyn.items;
+            auto const& itemsA = a.objDyn.view();
+            auto const& itemsB = b.objDyn.view();
             size_t i = 0;
             for (auto const& e : itemsB) {
                 while (i < itemsA.size() && itemsA[i].first < e.first) return false;
@@ -296,9 +296,10 @@ namespace ap::sim {
         ++g_trigCounters[2];
         uint64_t hash = 0x13198a2e03707344ull;
         hash = mix64(hash, D.objDyn.size());
-        for (auto const& e : D.objDyn.items) {
-            hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(e.first)));
-            hash = hashPod(hash, e.second);
+        for (size_t c = 0; c < D.objDyn.chunks.size(); ++c) {
+            hash = mix64(hash, D.objDyn.chunkHash(c, [](auto const* items, size_t count) {
+                return hashEntries4(0x452821e638d01377ull ^ count, items, count);
+            }));
         }
         if (!D.afObjs.empty() || D.afPhys.size() != 0) {
             hash = mix64(hash, D.afObjs.size());
@@ -321,12 +322,15 @@ namespace ap::sim {
         if (a.objDyn.size() != b.objDyn.size() || a.afObjs != b.afObjs || a.afPhys.size() != b.afPhys.size()) {
             return false;
         }
-        auto const& itemsA = a.objDyn.items;
-        auto const& itemsB = b.objDyn.items;
-        for (size_t i = 0, n = itemsA.size(); i < n; ++i)
-            if (itemsA[i].first != itemsB[i].first ||
-                std::memcmp(&itemsA[i].second, &itemsB[i].second, sizeof(ObjDyn)) != 0)
-                return false;
+        for (size_t c = 0; c < a.objDyn.chunks.size(); ++c) {
+            if (a.objDyn.chunks[c] == b.objDyn.chunks[c]) continue;
+            auto const* itemsA = a.objDyn.chunks[c]->e;
+            auto const* itemsB = b.objDyn.chunks[c]->e;
+            for (size_t i = 0, n = a.objDyn.chunkCount(c); i < n; ++i)
+                if (itemsA[i].first != itemsB[i].first ||
+                    std::memcmp(&itemsA[i].second, &itemsB[i].second, sizeof(ObjDyn)) != 0)
+                    return false;
+        }
         auto const& physA = a.afPhys.items;
         auto const& physB = b.afPhys.items;
         for (size_t i = 0, n = physA.size(); i < n; ++i)
@@ -342,8 +346,12 @@ namespace ap::sim {
             if (dyn.keysValid) return dyn.keysValue;
             uint64_t hash = 0xa4093822299f31d0ull;
             hash = mix64(hash, dyn.objDyn.size());
-            for (auto const& e : dyn.objDyn.items) {
-                hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(e.first)));
+            for (size_t c = 0; c < dyn.objDyn.chunks.size(); ++c) {
+                hash = mix64(hash, dyn.objDyn.chunkKeysHash(c, [](auto const* items, size_t count) {
+                    uint64_t h = 0x082efa98ec4e6c89ull ^ count;
+                    for (size_t k = 0; k < count; ++k) h = mix64(h, static_cast<uint64_t>(static_cast<uint32_t>(items[k].first)));
+                    return h;
+                }));
             }
             dyn.keysValue = hash;
             dyn.keysValid = true;
@@ -421,17 +429,18 @@ namespace ap::sim {
     }
 
     // start of a step: clears the per step data and runs the spawn queue (updateSpawnTriggers of the game)
-    void trigBeginTick(Game& g, double dtSec, bool secondHalf) {
+    void trigBeginTick(Game& g, double dtSec, bool clearSpawned, bool runSpawns) {
         TrigState& trig = g.trig;
         memoTick(g);
-        if (!secondHalf) trig.spawnedThisTick.clear();
+        trig.spawnRepeats = 0;
+        if (clearSpawned) trig.spawnedThisTick.clear();
         {
             unsigned const cmdIndex = g.commandIndex;
             auto& stamps = trig.evStamps;
             stamps.erase(std::remove_if(stamps.begin(), stamps.end(), [cmdIndex](auto const& e) { return e.second != cmdIndex; }), stamps.end());
         }
         for (auto& pair : trig.collided.items) pair.second = 0;
-        if (trig.r().spawnQueue.empty()) return;
+        if (!runSpawns || trig.r().spawnQueue.empty()) return;
         bool const mOn = memoOn();
         uint64_t key = 0;
         uint64_t keysBefore = 0;
@@ -472,6 +481,7 @@ namespace ap::sim {
                 spawnGroupLayer(g, spawn.group, spawn.ordered, over, spawn.uid, spawn.control, &spawn.keys);
             } else
                 spawnObject(g, spawn.obj, over, &spawn.keys);
+            if (trig.spawnAbuse) break;
         }
         {
             auto& queue = trig.w().spawnQueue;
@@ -487,15 +497,18 @@ namespace ap::sim {
     }
 
     // updateTimers of the game: running timers advance (spawn when they reach their target), then their time events
-    void trigUpdateTimers(Game& g, double dtSec) {
+    void trigUpdateTimers(Game& g, double dtSec, float warp) {
         TrigState& trig = g.trig;
         if (trig.r().timers.empty()) return;
+        bool const gd2091 = g.world && g.world->gd2091();
+        float const timeWarp = warp > 0.f ? warp : g.timeWarp;
         bool const mOn = memoOn();
         uint64_t key = 0;
         uint64_t keysBefore = 0;
         std::shared_ptr<TrigDyn> fullBefore;
         if (mOn) {
             key = mix64(mix64(trigHeavyHash(trig.r()), bits64(dtSec)), 0x7173ull);
+            if (gd2091) key = mix64(key, bits64(static_cast<double>(timeWarp)));
             if (MemoEntry const* entry = memoLookup(trig, key)) {
                 g.itemChanges += entry->itemDelta;
                 return;
@@ -520,7 +533,11 @@ namespace ap::sim {
                 TimerItem const& timer = trig.r().timers[static_cast<size_t>(index)];
                 if (timer.running && !timer.disabled) {
                     double const before = timer.time;
-                    double const after = static_cast<double>(dt * timer.mod) + before;
+                    double after;
+                    if (gd2091)
+                        after = static_cast<double>(timer.mod) * static_cast<double>(timer.ignoreTW ? dt / timeWarp : dt) + before;
+                    else
+                        after = static_cast<double>(dt * timer.mod) + before;
                     TimerItem& writable = trig.w().timers[static_cast<size_t>(index)];
                     writable.time = after;
                     if (writable.stopEnabled && ((before < writable.target && writable.target <= after) || (writable.target < before && after <= writable.target))) {
@@ -615,11 +632,11 @@ namespace ap::sim {
     long const* trigMemoDbg() {
         std::fprintf(stderr, "[player part, all threads] %ld hits, %ld computations\n", g_pStatAll[0].load(), g_pStatAll[1].load());
         std::fprintf(stderr, "[player part] shared : %ld hits, %ld computations ; fallback : %ld misses, %ld direct ; side effects %ld ; without memo %ld\n",
-                     tl_pStat[0], tl_pStat[1], tl_pStat[2], tl_pStat[3], tl_pStat[4], tl_pStat[5]);
+                    tl_pStat[0], tl_pStat[1], tl_pStat[2], tl_pStat[3], tl_pStat[4], tl_pStat[5]);
         std::fprintf(stderr, "[tracked objects touched] dynEntry %ld, group %ld, resection %ld, moveGroup %ld, toggle %ld, access %ld, rotation %ld\n",
-                     tl_fySite[1], tl_fySite[2], tl_fySite[3], tl_fySite[4], tl_fySite[5], tl_fySite[6], tl_fySite[7]);
+                    tl_fySite[1], tl_fySite[2], tl_fySite[3], tl_fySite[4], tl_fySite[5], tl_fySite[6], tl_fySite[7]);
         std::fprintf(stderr, "[commits refused] full %ld, tracked object touched %ld, difference not representable %ld, no state before %ld\n",
-                     tl_commitFail[0], tl_commitFail[1], tl_commitFail[2], tl_commitFail[3]);
+                    tl_commitFail[0], tl_commitFail[1], tl_commitFail[2], tl_commitFail[3]);
         return tl_dbg;
     }
 
@@ -628,18 +645,18 @@ namespace ap::sim {
         auto cmpMap = [&](char const* name, auto const& x, auto const& y) {
             uint64_t hashX = mix64(0, x.size());
             uint64_t hashY = mix64(0, y.size());
-            for (auto const& e : x.items) {
+            for (auto const& e : x) {
                 hashX = hashPod(hashX, e.first);
                 hashX = hashPod(hashX, e.second);
             }
-            for (auto const& e : y.items) {
+            for (auto const& e : y) {
                 hashY = hashPod(hashY, e.first);
                 hashY = hashPod(hashY, e.second);
             }
             if (hashX != hashY) std::fprintf(stderr, "differs : %s (%zu / %zu)\n", name, x.size(), y.size());
         };
         cmpMap("groupOff", a.M().groupOff, b.M().groupOff);
-        for (auto const& e : a.M().groupOff.items) {
+        for (auto const& e : a.M().groupOff) {
             auto const* other = b.M().groupOff.find(e.first);
             if (!other || hashPod(0, *other) != hashPod(0, e.second)) {
                 std::fprintf(stderr, "group %d : (%.3f, %.3f) / (%.3f, %.3f)\n", e.first, e.second.x, e.second.y, other ? other->x : 0.0, other ? other->y : 0.0);

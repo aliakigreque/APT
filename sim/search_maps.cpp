@@ -306,6 +306,7 @@ namespace ap::sim {
             for (auto const& o : w.objs) {
                 if (o.type == Decoration || o.trigger) continue;
                 if (o.disabled) continue;
+                if (o.movable) continue;
                 int const b = static_cast<int>(std::floor(static_cast<float>(o.posX) / kBandW));
                 if (b < 0 || b > 100000) continue;
                 if (static_cast<size_t>(b) >= heights.size()) heights.resize(static_cast<size_t>(b) + 1);

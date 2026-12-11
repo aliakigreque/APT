@@ -109,12 +109,14 @@ namespace ap::sim {
                     int target, center;
                     float rot;
                     bool finishing, used;
+                    int dr = -1;  // deferred angle (Journal::dr), -1 when rot is known
                 };
                 static inline thread_local std::vector<DynR> dynRs;
                 struct RE {
                     int target, center;
                     float d, dObj;
                     bool finishing, stamped, processed;
+                    int dr = -1;
                 };
                 static inline thread_local std::vector<RE> re;
                 size_t nOrd;
@@ -126,7 +128,8 @@ namespace ap::sim {
                 static double clampF(double v);
                 void applyTransform(int target, int centerGroup, int centerIdx, double fxN, double fxO, double fyN,
                                     double fyO, bool onlyMove, bool relRot);
-                void applyRotation(int target, int centerIdx, float rot, float rotObj, bool finishing);
+                void applyRotation(int target, int centerIdx, float rot, float rotObj, bool finishing, int dr = -1);
+                int deferAngle(DynRot const& e, Obj const& trigObj);
                 int rotCenterOf(int target, int center);
                 // saves the state before the step for the memo and empties the tables of the step
                 void prepareCommands();
@@ -170,7 +173,7 @@ namespace ap::sim {
             {
                 Player const& p = g.p1;
                 float dy = p.y - p.lastY;
-                if (!g.playerDied &&
+                if (!g.startLoading && !g.playerDied &&
                     static_cast<double>(dtPhys) * 16.0 < static_cast<double>(std::fabs(dy - p.yVelocityRelated3)))
                     dy = 0.f;
                 float dx = p.x - p.lastX;
@@ -327,6 +330,7 @@ namespace ap::sim {
             for (size_t j = 0; j < re.size(); ++j) {
                 if (re[j].processed || !inClaim(j, t, c)) continue;
                 re[j].processed = true;
+                if (re[j].dr >= 0) pHitAt();
                 rot = re[j].d + rot;
                 rotOff = re[j].dObj + rotOff;
             }
@@ -485,8 +489,53 @@ namespace ap::sim {
             claimedToGroupOff(target, pdx, pdy);
         }
 
-        auto MoveStep::applyRotation(int target, int centerIdx, float rot, float rotObj, bool finishing) -> void {
-            if (rot == 0.f && !finishing) return;
+        // defers a dynamic rotation that reads player objects
+        auto MoveStep::deferAngle(DynRot const& e, Obj const& trigObj) -> int {
+            if (!canon || !tl_canonRead || !tl_jr || tl_jrImm || tl_remap.idx >= 0) return -1;
+            int const refs[7] = {e.c, e.t, e.a, e.mnx, e.mny, e.mxx, e.mxy};
+            bool anyOwn = false;
+            for (int ref : refs) {
+                if (ref == kRefNone) continue;
+                if (ref < 0) return -1;
+                if (isPO(g, ref)) anyOwn = true;
+            }
+            if (!anyOwn) return -1;
+            PSet const* const psD = psetOf(g);
+            if (!psD || !bitOf(psD->memberGroupBits, e.target) || hasNonPMember(g, psD, e.target)) return -1;
+            for (auto const& p : pending) {
+                if (p.group == e.target && !p.claimed && !p.refused) return -1;
+            }
+            DRotA a{};
+            a.trig = e.trig;
+            a.easing = trigObj.dynEasing < 1 ? 1 : trigObj.dynEasing;
+            for (int k = 0; k < 7; ++k) {
+                a.ref[k] = refs[k];
+                a.own[k] = refs[k] != kRefNone && isPO(g, refs[k]);
+                if (refs[k] == kRefNone || a.own[k]) continue;
+                Obj const& o = g.world->objs[static_cast<size_t>(refs[k])];
+                a.movedRot[k] = o.movable && trigObjMoved(g, o);
+                a.moved[k] = g.trig.anyMotion() && a.movedRot[k];
+                if (a.moved[k]) realPosBase(g, refs[k], a.bx[k], a.by[k]);
+                if (a.movedRot[k]) {
+                    ObjDyn const* entry = dynOf(g, refs[k]);
+                    a.rotAcc[k] = entry ? entry->rotAcc : 0.f;
+                }
+            }
+            tl_jr->dr.push_back(a);
+            int const index = static_cast<int>(tl_jr->dr.size()) - 1;
+            JOp op{};
+            op.kind = JOp::DANGLE;
+            op.t0 = index;
+            jrPush(op);
+            return index;
+        }
+
+        auto MoveStep::applyRotation(int target, int centerIdx, float rot, float rotObj, bool finishing, int dr) -> void {
+            if (rot == 0.f && !finishing && dr < 0) return;
+            if (dr >= 0 && centerIdx < 0) {
+                pHitAt();
+                return;
+            }
             auto const& objs = w->allOfGroup(target);
             PSet const* const psR = canon ? psetOf(g) : nullptr;
             bool const targetP = psR && bitOf(psR->memberGroupBits, target);
@@ -551,6 +600,7 @@ namespace ap::sim {
                 op.pdx = pdx;
                 op.pdy = pdy;
                 op.finishRelated = finishing;
+                op.dr = dr;
                 if (claimed && bitOf(psR->groupBits, target)) {
                     op.t0 = static_cast<int>(tl_jr->terms.size());
                     tl_jr->terms.insert(tl_jr->terms.end(), claimed->terms.begin(), claimed->terms.end());
@@ -627,7 +677,8 @@ namespace ap::sim {
                 tl_dynDep = 0;
                 tl_itemDelta = 0;
                 tl_sideEffect = false;
-                spawnMark(*T);
+                areaRecord(true);
+                spawnMark(*T, true);
                 tl_fyHit = false;
                 if (tl_fyExcl) tl_dBefore = T->d;
             }
@@ -779,9 +830,12 @@ namespace ap::sim {
                         if (dur != -1.f) e.elapsed = (dt <= left ? dt : left) + e.elapsed;
                     } else
                         e.first = 0;
-                    float const angle = rotateTargetAngle(g, trigObj, e.c, e.t, e.a, e.mnx, e.mny, e.mxx, e.mxy);
-                    int const easing = trigObj.dynEasing < 1 ? 1 : trigObj.dynEasing;
-                    r.rot = angle / static_cast<float>(easing);
+                    r.dr = deferAngle(e, trigObj);
+                    if (r.dr < 0) {
+                        float const angle = rotateTargetAngle(g, trigObj, e.c, e.t, e.a, e.mnx, e.mny, e.mxx, e.mxy);
+                        int const easing = trigObj.dynEasing < 1 ? 1 : trigObj.dynEasing;
+                        r.rot = angle / static_cast<float>(easing);
+                    }
                     dynRs.push_back(r);
                     ++i;
                 }
@@ -818,7 +872,7 @@ namespace ap::sim {
                 re.push_back(e);
             }
             nOrd = re.size();
-            for (auto const& r : dynRs) re.push_back(RE{r.target, r.center, r.rot, r.rot, r.finishing, false, false});
+            for (auto const& r : dynRs) re.push_back(RE{r.target, r.center, r.rot, r.rot, r.finishing, false, false, r.dr});
             multiRot = w->allowMultiRotation;
             for (size_t i = 0; i < re.size(); ++i) {
                 if (multiRot || i >= nOrd) {
@@ -877,17 +931,25 @@ namespace ap::sim {
                 for (size_t i = 0; i < re.size(); ++i) {
                     RE& e = re[i];
                     if (!e.stamped || e.processed) continue;
-                    if (e.d == 0.f && !e.finishing) continue;
+                    if (e.d == 0.f && !e.finishing && e.dr < 0) continue;
                     e.processed = true;
                     float rot = e.d;
                     float rotObj = e.dObj;
+                    bool merged = false;
+                    bool mergedDeferred = false;
                     for (size_t j = 0; j < re.size(); ++j) {
                         if (re[j].processed || !inClaim(j, e.target, e.center)) continue;
                         re[j].processed = true;
+                        merged = true;
+                        if (re[j].dr >= 0) mergedDeferred = true;
                         rot += re[j].d;
                         rotObj += re[j].dObj;
                     }
-                    applyRotation(e.target, rotCenterOf(e.target, e.center), rot, rotObj, e.finishing);
+                    if (mergedDeferred || (e.dr >= 0 && merged)) {
+                        pHitAt();
+                        return;
+                    }
+                    applyRotation(e.target, rotCenterOf(e.target, e.center), rot, rotObj, e.finishing, e.dr);
                 }
                 for (auto& c : T->w().Mw().cmds)
                     if (c.type == CmdType::Rotate && !c.disabled) c.processed = true;
@@ -1199,12 +1261,14 @@ namespace ap::sim {
             kfSideEffect = tl_sideEffect;
             if (useMemo && !kfSideEffect) {
                 int const dep = tl_dynDep;
+                tl_areaRecOn = false;
                 memoCommit(key, *T, keysBefore, fullBefore, &followY);
                 if (mkey) {
                     tl_dynDep = dep;
-                    memoCommit(mkey, *T, keysBefore, fullBefore, &followY);
+                    memoCommit(mkey, *T, keysBefore, fullBefore, &followY, true);
                 }
             }
+            if (useMemo) areaRecord(false);
         }
 
         // player follow steps of a split step, then drops the entries that came back to their start
@@ -1237,6 +1301,16 @@ namespace ap::sim {
             PSet const* pset = psetOf(g);
             if (!pset) return;
             int const target = op.group;
+            if (op.dr >= 0) {
+                float const angle = static_cast<size_t>(op.dr) < tl_drVal.size() ? tl_drVal[static_cast<size_t>(op.dr)] : 0.f;
+                if (angle == 0.f && !op.finishRelated) return;
+                JOp resolved = op;
+                resolved.rot = angle;
+                resolved.rotObj = angle;
+                resolved.dr = -1;
+                rotateP(g, resolved, jr);
+                return;
+            }
             if (op.center < 0) {
                 if (op.rotObj == 0.f) return;
                 for (int idx : physOfGroup(w, target)) {
@@ -1308,10 +1382,9 @@ namespace ap::sim {
             if (bitOf(pset->groupBits, target) && (pdx != 0.f || pdy != 0.f)) {
                 TrigPv& P = g.trig.wp();
                 GroupOff* off = P.off.find(static_cast<short>(target));
+                if (!off) off = pvOffEnsure(g, target);
                 if (!off) {
-                    GroupOff init;
-                    if (auto const* c = g.trig.r().M().groupOff.find(static_cast<short>(target))) init = *c;
-                    P.off[static_cast<short>(target)] = init;
+                    P.off[static_cast<short>(target)] = GroupOff{};
                     off = P.off.find(static_cast<short>(target));
                 }
                 if (off->stamp != tickStamp(g)) {
@@ -1386,10 +1459,9 @@ namespace ap::sim {
             if (bitOf(pset->groupBits, op.group) && (pdx != 0.f || pdy != 0.f)) {
                 TrigPv& Pv = g.trig.wp();
                 GroupOff* off = Pv.off.find(static_cast<short>(op.group));
+                if (!off) off = pvOffEnsure(g, op.group);
                 if (!off) {
-                    GroupOff init;
-                    if (auto const* c = g.trig.r().M().groupOff.find(static_cast<short>(op.group))) init = *c;
-                    Pv.off[static_cast<short>(op.group)] = init;
+                    Pv.off[static_cast<short>(op.group)] = GroupOff{};
                     off = Pv.off.find(static_cast<short>(op.group));
                 }
                 if (off->stamp != tickStamp(g)) {
@@ -1467,6 +1539,53 @@ namespace ap::sim {
                 case JOp::SCALE:
                     scaleP(g, o, jr);
                     break;
+                case JOp::DANGLE: {
+                    DRotA const& a = jr.dr[static_cast<size_t>(o.t0)];
+                    if (tl_drVal.size() < jr.dr.size()) tl_drVal.resize(jr.dr.size());
+                    auto slot = [&a](int ref) {
+                        for (int k = 0; k < 7; ++k)
+                            if (a.ref[k] == ref) return k;
+                        return 0;
+                    };
+                    auto pos = [&](int ref) -> Point {
+                        int const k = slot(ref);
+                        if (a.own[k]) return refPos(g, ref);
+                        Obj const& ob = g.world->objs[static_cast<size_t>(ref)];
+                        double x = ob.posX;
+                        double y = ob.posY;
+                        if (a.moved[k]) {
+                            x = a.bx[k];
+                            y = a.by[k];
+                            if (auto* off = trigAreaOff(g, ref)) {
+                                x += static_cast<double>(off->dx);
+                                y += static_cast<double>(off->dy);
+                            }
+                        }
+                        if (g.rotOvN)
+                            if (auto* r = g.rotOvFind(ref)) {
+                                if (!ob.lockX) x += r->dx;
+                                y += r->dy;
+                            }
+                        return {static_cast<float>(x), static_cast<float>(y)};
+                    };
+                    auto rot = [&](int ref) -> float {
+                        int const k = slot(ref);
+                        if (a.own[k]) return refRot(g, ref);
+                        Obj const& ob = g.world->objs[static_cast<size_t>(ref)];
+                        float r = ob.rot;
+                        if (a.movedRot[k]) {
+                            float t = a.rotAcc[k];
+                            if (auto* off = trigAreaOff(g, ref)) t += off->rot;
+                            r = ob.rot + t;
+                        }
+                        if (g.rotOvN && g.rotOvFind(ref)) r -= 90.f;
+                        return r;
+                    };
+                    float const angle = rotateTargetAngleWith(objAt(g, a.trig), a.ref[0], a.ref[1], a.ref[2], a.ref[3],
+                                                            a.ref[4], a.ref[5], a.ref[6], pos, rot);
+                    tl_drVal[static_cast<size_t>(o.t0)] = angle / static_cast<float>(a.easing);
+                    break;
+                }
                 case JOp::DMOVE: {
                     DMove const& d = jr.dm[static_cast<size_t>(o.t0)];
                     if (tl_dmVal.size() < jr.dm.size()) tl_dmVal.resize(jr.dm.size());
@@ -1622,7 +1741,8 @@ namespace ap::sim {
             tl_dynDep = 0;
             tl_itemDelta = 0;
             tl_sideEffect = false;
-            spawnMark(T);
+            areaRecord(true);
+            spawnMark(T, true);
             tl_pHit = false;
             tl_newPath = true;
             tl_canon = true;
@@ -1630,6 +1750,7 @@ namespace ap::sim {
             tl_memoComp = true;
             tl_jr = jr.get();
             trigMoveActionsImpl(g, dtSec, dtPhys);
+            tl_areaRecOn = false;
             tl_newPath = false;
             tl_canon = false;
             tl_canonRead = false;
@@ -1646,13 +1767,15 @@ namespace ap::sim {
                     int const dep = tl_dynDep;
                     memoCommit(key, T, keysBefore, fullBefore, nullptr);
                     tl_dynDep = dep;
-                    memoCommit(mkey, T, keysBefore, fullBefore, nullptr);
+                    memoCommit(mkey, T, keysBefore, fullBefore, nullptr, true);
                     tl_commitJr.reset();
                 } else
                     ++tl_pStat[4];
+                areaRecord(false);
                 phaseB(g, *jr, dtSec);
                 return;
             }
+            areaRecord(false);
             ++tl_pStat[2];
             g = snap;
             {

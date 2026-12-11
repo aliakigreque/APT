@@ -471,7 +471,7 @@ namespace ap {
         if (!pl || !pl->m_player1) return;
         m_fresh1 = PlayerState::save(pl->m_player1);
         m_fresh2 = PlayerState::save(pl->m_player2);
-        m_freshMaxPortalY = pl->m_gameState.m_unkUint17;
+        m_freshMaxPortalY = pl->m_gameState.m_maxPortalY;
         m_freshGridSnapOff = pl->m_gameState.m_disableCameraGridSnap;
         m_freshNoOuterOb.clear();
         if (pl->m_objects) {
@@ -494,9 +494,9 @@ namespace ap {
         };
         put(pl->m_player1, m_fresh1);
         put(pl->m_player2, m_fresh2);
-        pl->m_gameState.m_totalTime = 0.0;
-        pl->m_gameState.m_unkDouble3 = 0.0;
-        pl->m_gameState.m_unkUint17 = m_freshMaxPortalY;
+        pl->m_gameState.m_totalTime = s_simResetTotalTime;
+        pl->m_gameState.m_bestTime = 0.0;
+        pl->m_gameState.m_maxPortalY = m_freshMaxPortalY;
         pl->m_gameState.m_disableCameraGridSnap = m_freshGridSnapOff;
         if (pl->m_player1) pl->m_player1->m_totalTime = 0.0;
         if (pl->m_player2) pl->m_player2->m_totalTime = 0.0;

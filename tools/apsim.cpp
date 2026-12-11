@@ -4,6 +4,7 @@
 
 #include <map>
 #include <set>
+#include <algorithm>
 #include <array>
 #include "../sim/gd.hpp"
 #include "../sim/recording.hpp"
@@ -28,6 +29,17 @@
 using namespace ap::sim;
 
 namespace {
+    // reads a comma separated list of integers from an environment variable
+    std::vector<int> intListEnv(char const* name) {
+        std::vector<int> out;
+        if (char const* e = std::getenv(name))
+            for (char const* q = e; *q;) {
+                out.push_back(std::atoi(q));
+                while (*q && *q != ',') ++q;
+                if (*q == ',') ++q;
+            }
+        return out;
+    }
 
     // gamemode letter, same letters as the recordings (RecRow::mode)
     char modeChar(Player const& p) {
@@ -63,6 +75,7 @@ namespace {
     // frames like when the mod plays, legacyCadence > 0 uses the old fixed frames of that many steps
     void applyModFrames(World& w, int legacyCadence) {
         if (w.startLastMaxPortalY < 0.f) w.startLastMaxPortalY = 0.f;
+        w.camUnk322a = false;
         if (legacyCadence > 0) {
             w.modPlays = true;
             w.allVisible = false;
@@ -447,6 +460,7 @@ namespace {
     // attempt context from a recording (game attempts, teleport rng, persistent items)
     void applyAttemptContext(Recording const& rec, World& w) {
         if (rec.gameAttempts >= 0) w.attempts = rec.gameAttempts;
+        w.camUnk322a = rec.unk322a >= 0 ? rec.unk322a != 0 : (rec.attempt == 1 && rec.modPlays == 0);
         if (rec.hasTpRng) {
             w.tpRngKnown = true;
             w.tpRngSeed = rec.tpRng;
@@ -608,9 +622,9 @@ namespace {
             int const firstTick = rec.rows[0].t;
             auto heldAt = [&](int t) -> uint8_t {
                 if (t >= firstTick) {
-                    uint8_t buttons = rec.rows[0].held ? 1 : 0;
+                    uint8_t buttons = rec.rows[0].pressed() ? 1 : 0;
                     for (auto const& row2 : rec.rows2)
-                        if (row2.t == firstTick && row2.held && w.twoPlayer) buttons |= 2;
+                        if (row2.t == firstTick && row2.pressed() && w.twoPlayer) buttons |= 2;
                     return buttons;
                 }
                 auto it = std::upper_bound(rec.preInputs.begin(), rec.preInputs.end(), t,
@@ -725,9 +739,9 @@ namespace {
         int splitSteps = 0;
         std::unordered_map<int, bool> heldP2;
         if (w.twoPlayer)
-            for (auto const& row2 : rec.rows2) heldP2[row2.t] = row2.held;
+            for (auto const& row2 : rec.rows2) heldP2[row2.t] = row2.pressed();
         auto buttonsOf = [&](RecRow const& row) -> uint8_t {
-            uint8_t buttons = row.held ? 1 : 0;
+            uint8_t buttons = row.pressed() ? 1 : 0;
             if (w.twoPlayer) {
                 auto it = heldP2.find(row.t);
                 if (it != heldP2.end() && it->second) buttons |= 2;
@@ -753,7 +767,17 @@ namespace {
             RecRow const& cur0 = rec.rows[i];
             RecRow const& cur = cur0;
             RecRow const& next = rec.rows[i + 1];
-            uint8_t const button = buttonsOf(next);
+            uint8_t button = buttonsOf(next);
+            static std::vector<int> const holdAt = intListEnv("APSIM_HOLDAT");
+            if (std::find(holdAt.begin(), holdAt.end(), cur.t) != holdAt.end()) button |= 1;
+            static std::vector<int> const watchUids = intListEnv("APSIM_WATCHP");
+            static int const watchFrom = std::getenv("APSIM_WATCHFROM") ? std::atoi(std::getenv("APSIM_WATCHFROM")) : 0;
+            if (!watchUids.empty() && cur.t >= watchFrom)
+                for (int uid : watchUids)
+                    if (GObj const o = g.objByUid(uid)) {
+                        Point const rp = o.getRealPosition();
+                        std::printf("  wp t=%d uid=%d x=%.4f y=%.4f p1x=%.4f cam=%.3f,%.3f\n", cur.t, uid, rp.x, rp.y, g.p1.x, g.cam.px, g.cam.py);
+                    }
             uint8_t const curHeld = buttonsOf(cur);
             int const gap = next.ci - cur.ci;
             int const splits = gap > 2 ? (gap - 2) / 2 : 0;
@@ -875,7 +899,7 @@ namespace {
         }
         if (!g.died && rec.deathTick >= 0 && rec.deathTick >= rec.rows.back().t) {
             g_trace = (traceTick >= 0 && rec.rows.back().t >= traceTick && rec.rows.back().t <= traceEnd);
-            stepTick(g, rec.deathHeld >= 0 ? rec.deathHeld != 0 : rec.rows.back().held);
+            stepTick(g, rec.deathHeld >= 0 ? rec.deathHeld != 0 : rec.rows.back().pressed());
             g_trace = false;
             if (g.died) {
                 bool same = g.killerUid == rec.deathKiller;
@@ -915,7 +939,8 @@ namespace {
                 std::vector<std::pair<int, int>> byFirstTick;
                 for (auto const& [u, stats] : objCmp.per) byFirstTick.push_back({stats.first, u});
                 std::sort(byFirstTick.begin(), byFirstTick.end());
-                int shownObjs = 0;
+                int shownGame = 0;
+                int shownDeco = 0;
                 int gameObjCount = 0;
                 for (auto const& [f, u] : byFirstTick) {
                     GObj o = g.objByUid(u);
@@ -930,7 +955,7 @@ namespace {
                     bool const posTrig = o.o->type == Modifier && !o.o->touchTriggered;
                     bool const game = !o.o->decoration && !o.o->uiObject && anyRelevant && !posTrig;
                     if (game) ++gameObjCount;
-                    if (shownObjs++ < 80) {
+                    if (game ? shownGame++ < 80 : shownDeco++ < 20) {
                         auto const& stats = objCmp.per[u];
                         std::printf(
                                 "  [object] uid %d id %d type %d cls %d %s : ticks %d..%d (%d), max gap %.4f, max rot "
@@ -1130,7 +1155,15 @@ namespace {
                 prefixTicks = std::atoi(argv[++i]);
             } else if (!std::strcmp(argv[i], "--threads") && i + 1 < argc)
                 opt.threads = std::atoi(argv[++i]);
-            else if (!std::strcmp(argv[i], "--band") && i + 1 < argc)
+            else if (!std::strcmp(argv[i], "--tune") && i + 1 < argc) {
+                opt.threadChoices.clear();
+                for (char const* p = argv[++i]; *p;) {
+                    opt.threadChoices.push_back(std::atoi(p));
+                    while (*p && *p != ',') ++p;
+                    if (*p == ',') ++p;
+                }
+                for (int choice : opt.threadChoices) opt.threads = std::max(opt.threads, choice);
+            } else if (!std::strcmp(argv[i], "--band") && i + 1 < argc)
                 opt.bandCost = std::atoi(argv[++i]);
             else if (!std::strcmp(argv[i], "--empty") && i + 1 < argc)
                 opt.emptyCost = std::atoi(argv[++i]);
@@ -1207,11 +1240,11 @@ namespace {
             }
             timelineFromRecording(rec, w, tl, 1);
         }
+        applyModFrames(w, legacyCadence);
         if (ctxRec || fromRec) {
             Recording ctxRecording;
             if (loadRecording(ctxRec ? ctxRec : fromRec, ctxRecording, &err)) applyAttemptContext(ctxRecording, w);
         }
-        applyModFrames(w, legacyCadence);
         Game g;
         setupGame(g, w);
 
@@ -1238,12 +1271,12 @@ namespace {
             for (size_t i = 0; i + 1 < fromRecording.rows.size() && fromRecording.rows[i].t < fromTick; ++i) {
                 int const gap = fromRecording.rows[i + 1].ci - fromRecording.rows[i].ci;
                 int const splits = gap > 2 ? (gap - 2) / 2 : 0;
-                bool const button = fromRecording.rows[i + 1].held;
+                bool const button = fromRecording.rows[i + 1].pressed();
                 if (splits > 0) {
-                    stepTick(g, fromRecording.rows[i].held);
+                    stepTick(g, fromRecording.rows[i].pressed());
                     for (int k = 0; k < splits; ++k) {
-                        stepTickDt(g, fromRecording.rows[i].held, 0.125f, true);
-                        stepTickDt(g, (k == splits - 1) ? button : fromRecording.rows[i].held, 0.125f, true);
+                        stepTickDt(g, fromRecording.rows[i].pressed(), 0.125f, true);
+                        stepTickDt(g, (k == splits - 1) ? button : fromRecording.rows[i].pressed(), 0.125f, true);
                     }
                 } else {
                     stepTick(g, button);
@@ -1349,6 +1382,11 @@ namespace {
         auto attemptT0 = std::chrono::steady_clock::now();
         double startWaitSec = 0;
         auto markLost = [&](int at) {
+            if (std::getenv("APSIM_LOSTPLAN")) {
+                std::ofstream lostFile(std::string(std::getenv("APSIM_LOSTPLAN")) + std::to_string(lostAttempts) + ".mac");
+                for (uint8_t b : livePlan) lostFile << static_cast<char>('0' + (b & 3));
+                lostFile << "\n";
+            }
             lostAt = at;
             lostAtAbs = liveBase + at;
             attemptT0 = std::chrono::steady_clock::now();
@@ -1363,6 +1401,7 @@ namespace {
             opt.starving = &starving;
             opt.holding = &holding;
             opt.maxLead = 0;
+            opt.commitInterval = 120;
             opt.waitFor = &lostAtAbs;
             opt.onPrefix = [&](std::vector<uint8_t> const& prefix) {
                 std::lock_guard<std::mutex> lock(liveMx);
@@ -1438,8 +1477,21 @@ namespace {
                             holdSeenAt = stallSec;
                         }
                         bool const holdOn = holding.load() && stallSec - holdSeenAt < 30.0;
-                        double const maxWait = holdOn ? 300.0 : 4.0;
-                        if (stalled && stallSec - stallStart >= maxWait && played.load() > 0) {
+                        static double noHoldSince = 0;
+                        static bool heldThisWait = false;
+                        static double waitStartSeen = -1;
+                        if (waitStartSeen != stallStart) {
+                            waitStartSeen = stallStart;
+                            heldThisWait = false;
+                            noHoldSince = stallStart;
+                        }
+                        if (holdOn) {
+                            heldThisWait = true;
+                            noHoldSince = stallSec;
+                        }
+                        double const maxWait = holdOn ? 300.0 : heldThisWait ? 30.0 : 4.0;
+                        double const waitedNow = holdOn ? stallSec - stallStart : stallSec - noHoldSince;
+                        if (stalled && waitedNow >= maxWait && played.load() > 0) {
                             if (debugOptions().check)
                                 std::printf(
                                         "  [live] waited more than %.0f s at tick %d (search at tick %d) : attempt "
@@ -1459,7 +1511,17 @@ namespace {
                                     played.load(), g_liveSearchTick.load());
                     stalled = false;
                     starving = false;
-                    tickAcc += dt * 240.0 * liveRate;
+                    {
+                        static double slowSecs = -1.0;
+                        static double slowRate = 0.0;
+                        if (slowSecs < 0.0) {
+                            slowSecs = 0.0;
+                            if (char const* env = std::getenv("APSIM_LIVESLOW"))
+                                std::sscanf(env, "%lf,%lf", &slowSecs, &slowRate);
+                        }
+                        double const elapsed = std::chrono::duration<double>(now - liveT0).count();
+                        tickAcc += dt * 240.0 * (elapsed < slowSecs ? slowRate : liveRate);
+                    }
                     int const steps = static_cast<int>(tickAcc);
                     tickAcc -= steps;
                     played = std::min(available - 1, played.load() + steps);
@@ -1498,7 +1560,7 @@ namespace {
         }
 
         static auto const tSolve0 = std::chrono::steady_clock::now();
-        constexpr int progEvery = 4096;
+        static int const progEvery = std::max(1, std::getenv("APSIM_PROG") ? std::atoi(std::getenv("APSIM_PROG")) : 4096);
 
         if (liveRate <= 0 && prefix.empty() && menuWanted(w)) {
             SearchOptions menuOpt = opt;
@@ -1530,6 +1592,13 @@ namespace {
             if ((t % progEvery) == 0)
                 std::printf("  tick %d : %d states (%.1f s)\n", t, n,
                             std::chrono::duration<double>(std::chrono::steady_clock::now() - tSolve0).count());
+            static int const stopAt = std::getenv("APSIM_STOPAT") ? std::atoi(std::getenv("APSIM_STOPAT")) : 0;
+            if (stopAt > 0 && t >= stopAt) {
+                std::printf("stopat : tick %d reached after %.1f s\n", t,
+                            std::chrono::duration<double>(std::chrono::steady_clock::now() - tSolve0).count());
+                std::fflush(stdout);
+                std::_Exit(0);
+            }
         });
         if (liveRate > 0) {
             int const baseBeam = opt.beamWidth;
@@ -1594,7 +1663,8 @@ namespace {
             trigMemoStats(hits, miss, hashes);
             std::printf("trigger memo (main thread) : %ld hits, %ld misses, %ld fingerprints computed\n", hits, miss,
                         hashes);
-            std::printf("  time : expansion %.2f s, merge/prune %.2f s\n", r.stats.expandSeconds, r.stats.mergeSeconds);
+            std::printf("  time : expansion %.2f s, merge/prune %.2f s ; threads in use at the end %d\n", r.stats.expandSeconds,
+                        r.stats.mergeSeconds, r.stats.threadsUsed);
             std::printf(
                     "  counters : heavy copies %ld, dyn copies %ld, dyn fingerprints %ld, follow-Y steps %ld, dyn "
                     "index %ld, re-sections %ld\n",
@@ -2203,6 +2273,34 @@ namespace {
                     cameraOffscreen(g, g.p1, 0.f), g.p1.rotUncertain ? g.p1.rotUnc : 0.f,
                     g.obbGap < 1e8f ? g.obbGap : -1.f, g.rotAmb ? 1 : 0, g.isFreeMode ? 1 : 0, g.p2.x, g.p2.y,
                     modeChar(g.p2));
+            static int watchIdx = -2;
+            if (watchIdx == -2) {
+                watchIdx = -1;
+                if (char const* env = std::getenv("APSIM_WATCH")) {
+                    int const uid = std::atoi(env);
+                    for (size_t k = 0; k < g.world->objs.size(); ++k)
+                        if (g.world->objs[k].uid == uid) watchIdx = static_cast<int>(k);
+                }
+            }
+            static int hashEvery = std::getenv("APSIM_HASHEVERY") ? std::atoi(std::getenv("APSIM_HASHEVERY")) : 0;
+            if (hashEvery > 0 && t % hashEvery == 0 && g.trig.on) {
+                TrigHeavy const& H = g.trig.r();
+                std::printf("  hash t=%d heavy %016llx dyn %016llx x %.3f y %.3f cd %d | cmds %zu spawnQ %zu timers %zu tev %zu "
+                            "advs %zu drots %zu areas %zu/%zu/%zu counts %zu coll %zu touch %zu seqs %zu motion %d\n",
+                            t, static_cast<unsigned long long>(trigHeavyHash(H)),
+                            static_cast<unsigned long long>(g.trig.d ? trigDynHash(*g.trig.d) : 0ull), g.p1.x, g.p1.y,
+                            g.p1.controlsDisabled ? 1 : 0, H.M().cmds.size(), H.spawnQueue.size(), H.timers.size(),
+                            H.timeEvents.size(), H.M().advs.size(), H.M().drots.size(), H.areas[0].size(), H.areas[1].size(),
+                            H.areas[2].size(), H.counts.size(), H.collisions.size(), H.touches.size(), H.seqs.size(),
+                            H.anyMotion ? 1 : 0);
+                for (TouchAction const& a : H.touches)
+                    std::printf("    touch uid %d group %d control %d toggle %d pmode %d hold %d dual %d stopped %d paused %d\n", a.uid, a.group, a.control, a.toggleMode, a.playerMode, a.hold ? 1 : 0, a.dual ? 1 : 0, a.stopped ? 1 : 0, a.paused ? 1 : 0);
+            }
+            if (watchIdx >= 0) {
+                GObj const o = g.obj(watchIdx);
+                Rect const r = o.getObjectRect();
+                std::printf("  watch t=%d x=%.1f y=%.1f w=%.1f h=%.1f%s\n", t, r.x, r.y, r.w, r.h, o.disabled() ? " disabled" : "");
+            }
         };
         int halfTick = -1;
         for (int a = 4; a < argc; ++a)

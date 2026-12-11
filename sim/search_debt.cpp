@@ -4,8 +4,7 @@
 #include "search_internal.hpp"
 
 namespace ap::sim {
-    // when the lowest portal debt of the layer rises, a portal was just missed: restarts from before it, trying a
-    // forced flying exit or a must-take orb first
+    // when the lowest portal debt of the layer rises, a portal was just missed: restarts from before it, trying a forced flying exit or a must-take orb first
     auto SearchRun::checkDebtRise() -> Flow {
         if (!liveNext.empty() && opt.missedSpeedCost > 0) {
             measureDebt();
@@ -338,8 +337,40 @@ namespace ap::sim {
         }
     }
 
+    constexpr int kLearnedBack = 720;
+    constexpr float kLearnSpan = 1500.f;
+
     // climbs one rung and restarts from its restart point with its beam
     auto SearchRun::restartAtDebtRung() -> void {
+        if (!restarted && *debtRungOf < kNLadder && learnSpeedAttract()) {
+            if (debugOptions().check)
+                std::fprintf(stderr, "[debt] tick %d (x~%.0f) : debt %d -> %d ; back %d ticks with the learned height, normal beam\n", tick, lastLiveX, prevMinDebt, minDebt, kLearnedBack);
+            if (debtTickMark < 0) debtTickMark = simulated.load();
+            ++res.stats.widenings;
+            float const beforeX = missedClustersX() - 400.f;
+            while (!soft.empty() && (soft.back().tick > tick - kLearnedBack || soft.back().states[0].g.p1.x > beforeX)) {
+                soft.pop_back();
+                ++res.stats.softRestarts;
+            }
+            beam = opt.beamWidth;
+            qY = opt.quantY;
+            qV = opt.quantV;
+            gapNow = opt.minPressGap;
+            for (auto& b : nextBuckets)
+                for (auto& node : b) node.kept = false;
+            releaseUnkept(nextBuckets);
+            if (!soft.empty())
+                restartFromSoft(soft.back());
+            else
+                restartFrom(hard.back().g, hard.back().tick, {}, hard.back().span);
+            tick = rootTick;
+            lastPublishCheck = tick;
+            lastSoft = tick;
+            prevMinDebt = -1;
+            prevMinSDebt = -1;
+            restarted = true;
+            return;
+        }
         if (!restarted && *debtRungOf < kNLadder) {
             Rung const rung = ladder[*debtRungOf];
             gapNow = gapForRung(*debtRungOf);
@@ -361,9 +392,24 @@ namespace ap::sim {
                     ++shownN;
                     std::fprintf(stderr, " [%.0f %.0f]", p->debtX1, p->debtX0);
                 }
-                std::fprintf(stderr, " (negative: mode portal)\n");
+                std::fprintf(stderr, " (negative: mode portal) ; speed %.3f\n", liveNext.empty() || !liveNext[0]->g ? 0.0 : static_cast<double>(liveNext[0]->g->p1.playerSpeed));
+                for (auto const& xs : seenX) {
+                    float const absX = std::fabs(xs.first);
+                    auto it = std::lower_bound(cues.passX.begin(), cues.passX.end(), std::make_pair(absX - 0.5f, -(1 << 30)));
+                    for (; it != cues.passX.end() && it->first <= absX + 0.5f; ++it) {
+                        std::fprintf(stderr, "      cluster at x %.0f :", it->first);
+                        int shownM = 0;
+                        for (int m : clusterOf(cues, it->second).members) {
+                            if (shownM++ >= 8) break;
+                            Obj const& o = start.world->objs[static_cast<size_t>(m)];
+                            std::fprintf(stderr, " uid %d id %d (%.0f, %.0f)", o.uid, o.id, o.x, o.y);
+                        }
+                        std::fprintf(stderr, "\n");
+                    }
+                }
             }
-            while (!soft.empty() && soft.back().tick > tick - rung.back) {
+            float const beforeX = missedClustersX() - 400.f;
+            while (!soft.empty() && (soft.back().tick > tick - rung.back || soft.back().states[0].g.p1.x > beforeX)) {
                 soft.pop_back();
                 ++res.stats.softRestarts;
             }
@@ -401,8 +447,174 @@ namespace ap::sim {
                 debtTickMark = -1;
             }
             if (flyDebt && portalOnly && debtWasTried) flyTryFails.push_back(lastLiveX);
+            usedUpTick = tick;
             if (debugOptions().check)
                 std::fprintf(stderr, "[debt] tick %d (x~%.0f) : debt %d accepted (ladder used up)\n", tick, lastLiveX, minDebt);
+        }
+    }
+
+    // returns the left x of the clusters missed by the survivors
+    auto SearchRun::missedClustersX() -> float { return missedClustersXOf(liveNext, minDebt); }
+
+    // returns the left x of the clusters missed by the survivors of a layer with a given debt
+    auto SearchRun::missedClustersXOf(std::vector<Node*> const& layer, int debt) -> float {
+        float minX = 1e30f;
+        for (Node* p : layer) {
+            if (p->debt != debt) continue;
+            for (float const debtX : {p->debtX0, p->debtX1}) {
+                float const absX = std::fabs(debtX);
+                if (!(absX > 0.f) || absX < lastLiveX - kLearnSpan) continue;
+                auto it = std::lower_bound(cues.passX.begin(), cues.passX.end(), std::make_pair(absX - 0.5f, -(1 << 30)));
+                for (; it != cues.passX.end() && it->first <= absX + 0.5f; ++it) {
+                    World::PortalCluster const& cluster = clusterOf(cues, it->second);
+                    for (int m : cluster.members) minX = std::min(minX, start.world->objs[static_cast<size_t>(m)].rect.x);
+                }
+            }
+        }
+        return minX;
+    }
+
+    // learns the recently missed speed portals as heights to reach
+    auto SearchRun::learnSpeedAttract() -> bool { return learnSpeedAttractFrom(liveNext, minDebt, lastLiveX - kLearnSpan); }
+
+    // learns the clusters missed by a layer as heights to reach
+    auto SearchRun::learnSpeedAttractFrom(std::vector<Node*> const& layer, int debt, float fromX) -> bool {
+        bool learned = false;
+        for (Node* p : layer) {
+            if (p->debt != debt) continue;
+            for (float const debtX : {p->debtX0, p->debtX1}) {
+                float const absX = std::fabs(debtX);
+                if (!(absX > 0.f)) continue;
+                if (absX < fromX) continue;
+                auto it = std::lower_bound(cues.passX.begin(), cues.passX.end(), std::make_pair(absX - 0.5f, -(1 << 30)));
+                for (; it != cues.passX.end() && it->first <= absX + 0.5f; ++it) {
+                    if (std::find(speedAttracts.begin(), speedAttracts.end(), it->second) != speedAttracts.end()) continue;
+                    World::PortalCluster const& cluster = clusterOf(cues, it->second);
+                    Attract target{};
+                    if (cluster.dyn) {
+                        MissRect rect{};
+                        bool found = false;
+                        {
+                            std::lock_guard<std::mutex> lock(g_missRectMx);
+                            for (auto const& e : g_missRects)
+                                if (e.cluster == it->second) {
+                                    rect = e;
+                                    found = true;
+                                    break;
+                                }
+                        }
+                        if (!found || rect.n <= 0) continue;
+                        int best = 0;
+                        auto dist = [&](int j) { return std::fabs((rect.yLo[j] + rect.yHi[j]) * 0.5f - rect.playerY); };
+                        for (int k = 1; k < rect.n; ++k)
+                            if (dist(k) < dist(best)) best = k;
+                        target = Attract{rect.x[best], rect.yLo[best], rect.yHi[best], true};
+                    } else {
+                        float left = 1e30f;
+                        for (int m : cluster.members) left = std::min(left, start.world->objs[static_cast<size_t>(m)].rect.x);
+                        if (!(left < 1e29f)) continue;
+                        target = Attract{left, cluster.yLo, cluster.yHi, true};
+                    }
+                    speedAttracts.push_back(it->second);
+                    bool replaced = false;
+                    for (auto const& e : predictedAttracts) {
+                        if (e.first != it->second || e.second >= cues.attract.size()) continue;
+                        if (!replaced)
+                            cues.attract[e.second] = target;
+                        else
+                            cues.attract[e.second] = Attract{-1e30f, 0.f, 0.f, false};
+                        replaced = true;
+                    }
+                    if (!replaced) cues.attract.push_back(target);
+                    learned = true;
+                    if (debugOptions().check)
+                        std::fprintf(stderr, "[speed] tick %d (x~%.0f) : %s cluster at x %.0f missed by the beam ; (x %.0f, y %.0f..%.0f) is learned as a height to reach\n",
+                                    tick, lastLiveX, cluster.dyn ? "moving" : "fixed", it->first, target.x, target.yLo, target.yHi);
+                }
+            }
+        }
+        return learned;
+    }
+
+    // learns the speed portals missed before a dead end and restarts
+    auto SearchRun::learnSpeedAtDeadEnd() -> Flow {
+        if (live.empty() || !opt.missedPortalCost || tick - usedUpTick > 300) return Flow::Next;
+        int debt = std::numeric_limits<int>::max();
+        for (Node* node : live) debt = std::min(debt, node->debt);
+        if (debt <= 0 || debt == std::numeric_limits<int>::max()) return Flow::Next;
+        std::vector<Node*> layer;
+        for (Node* node : live)
+            if (node->debt == debt) layer.push_back(node);
+        float const beforeX = missedClustersXOf(layer, debt) - 400.f;
+        if (!learnSpeedAttractFrom(layer, debt, lastLiveX - kLearnSpan)) return Flow::Next;
+        if (debugOptions().check)
+            std::fprintf(stderr, "[speed] tick %d (x~%.0f) : dead end after a missed speed portal ; back %d ticks with the learned height, normal beam\n", tick, lastLiveX, kLearnedBack);
+        ++res.stats.widenings;
+        while (!soft.empty() && (soft.back().tick > tick - kLearnedBack || soft.back().states[0].g.p1.x > beforeX)) {
+            soft.pop_back();
+            ++res.stats.softRestarts;
+        }
+        beam = opt.beamWidth;
+        qY = opt.quantY;
+        qV = opt.quantV;
+        gapNow = opt.minPressGap;
+        if (!soft.empty())
+            restartFromSoft(soft.back());
+        else
+            restartFrom(hard.back().g, hard.back().tick, {}, hard.back().span);
+        tick = rootTick;
+        lastPublishCheck = tick;
+        lastSoft = tick;
+        prevMinDebt = -1;
+        prevMinSDebt = -1;
+        return Flow::Continue;
+    }
+
+    auto SearchRun::predictMovingPortals() -> void {
+        constexpr float kPredictAt = 900.f;
+        constexpr int kMaxAhead = 600;
+        if (opt.missedPortalCost <= 0 || live.empty() || !start.trig.on) return;
+        int const bestIdx = bestOf(false);
+        if (bestIdx < 0 || !live[static_cast<size_t>(bestIdx)]->g) return;
+        Game& g = *live[static_cast<size_t>(bestIdx)]->g;
+        float const px = g.p1.x;
+        float const vx = g.tick == predictPrevTick + 1 ? px - predictPrevX : 0.f;
+        predictPrevTick = g.tick;
+        predictPrevX = px;
+        if (!(vx > 0.5f)) return;
+        auto it = std::lower_bound(cues.passX.begin(), cues.passX.end(), std::make_pair(px, -(1 << 30)));
+        for (; it != cues.passX.end() && it->first <= px + kPredictAt; ++it) {
+            if (it->second < 0) continue;
+            World::PortalCluster const& cluster = clusterOf(cues, it->second);
+            if (!cluster.dyn || !cluster.speed) continue;
+            if (std::find(speedAttracts.begin(), speedAttracts.end(), it->second) != speedAttracts.end()) continue;
+            if (std::find_if(predictedAttracts.begin(), predictedAttracts.end(), [&](auto const& e) { return e.first == it->second; }) != predictedAttracts.end()) continue;
+            float frontX = 1e30f;
+            for (int m : cluster.members)
+                if (!g.obj(m).disabled()) frontX = std::min(frontX, g.obj(m).getObjectRect().x);
+            if (!(frontX < 1e29f)) continue;
+            Game ahead = g;
+            ahead.noclip = true;
+            int steps = 0;
+            for (; steps < kMaxAhead && px + vx * static_cast<float>(steps) < frontX && !ahead.completed; ++steps) {
+                stepTick(ahead, 0);
+                frontX = 1e30f;
+                for (int m : cluster.members)
+                    if (!ahead.obj(m).disabled()) frontX = std::min(frontX, ahead.obj(m).getObjectRect().x);
+            }
+            size_t const first = cues.attract.size();
+            if (steps < kMaxAhead)
+                for (int m : cluster.members) {
+                    GObj const o = ahead.obj(m);
+                    if (o.disabled()) continue;
+                    Rect const rect = o.getObjectRect();
+                    cues.attract.push_back(Attract{rect.x, rect.y, rect.y + rect.h, true});
+                    if (debugOptions().check)
+                        std::fprintf(stderr, "[speed] tick %d (x~%.0f) : moving speed portal (uid %d) expected at x %.0f y %.0f..%.0f in %d ticks ; set as a height to reach\n",
+                                    g.tick, px, o.o->uid, rect.x, rect.y, rect.y + rect.h, steps);
+                }
+            for (size_t k = first; k < cues.attract.size(); ++k) predictedAttracts.emplace_back(it->second, k);
+            if (first == cues.attract.size()) predictedAttracts.emplace_back(it->second, std::numeric_limits<size_t>::max());
         }
     }
 

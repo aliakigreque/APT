@@ -16,6 +16,7 @@
 #include "log.hpp"
 
 #include <Geode/cocos/support/zip_support/ZipUtils.h>
+#include "paths.hpp"
 
 using namespace geode::prelude;
 
@@ -32,7 +33,7 @@ namespace ap {
             if (!pl || !pl->m_level) return {};
             std::string raw = std::string(pl->m_level->m_levelString);
             if (raw.rfind("H4sI", 0) == 0) {
-                std::string decoded = std::string(cocos2d::ZipUtils::decompressString(gd::string(raw), false, 0));
+                std::string decoded = std::string(cocos2d::ZipUtils::decompressString(std::string(raw), false, 0));
                 if (!decoded.empty()) return decoded;
             }
             return raw;
@@ -178,6 +179,36 @@ namespace ap {
         g_areaKey = AreaKey{};
     }
 
+    // exports the loading up to the start position
+    void exportStartPos(PlayLayer* pl, LevelSettingsObject* settings, sim::World& w) {
+        sim::StartPosLoad& sp = w.startPos;
+        sp.active = true;
+        sp.order = settings->m_targetOrder;
+        sp.channel = settings->m_targetChannel;
+        sp.resetCamera = settings->m_resetCamera;
+        float const t = pl->timeForPos(cocos2d::CCPoint(w.startX, 0.f), sp.order, sp.channel, false, 0);
+        float const loadTime = t <= 3600.f ? t : 3600.f;  // GD: loadUpToPosition
+        sp.loadTime = loadTime;
+        int const iters = static_cast<int>(std::ceil(loadTime / 0.016666668f) + 1.f);
+        int const savedChannel = pl->m_gameState.m_rotateChannel;
+        pl->resetSPTriggered();
+        sp.path.clear();
+        sp.path.reserve(static_cast<size_t>(std::max(iters, 0)) * 3);
+        float elapsed = 0.f;
+        for (int i = 0; i < iters; ++i) {
+            float dt = 0.016666668f;
+            if (loadTime < elapsed + 0.016666668f) dt = loadTime - elapsed;
+            elapsed = elapsed + dt;
+            auto const pos = pl->posForTime(elapsed);
+            sp.path.push_back(pos.x);
+            sp.path.push_back(pos.y);
+            sp.path.push_back(static_cast<float>(pl->m_gameState.m_rotateChannel));
+        }
+        pl->m_gameState.m_rotateChannel = savedChannel;
+        Log::printf("export: start position at x {:.1f}, y {:.1f}: {:.2f} s of triggers before it ({} steps)", w.startX,
+                    w.startY, loadTime, iters);
+    }
+
     //copies everything the sim needs from the loaded level
     sim::World buildWorld(PlayLayer* pl) {
         sim::World w;
@@ -193,7 +224,10 @@ namespace ap {
         w.maxGameplayY = pl->m_maxGameplayY;
         w.twoPlayer = pl->m_levelSettings ? pl->m_levelSettings->m_twoPlayerMode : false;
         w.ySection = pl->m_levelSettings ? (pl->m_levelSettings->m_platformerMode || pl->m_levelSettings->m_dynamicLevelHeight) : pl->m_isPlatformer;
-        if (auto* settings = pl->m_levelSettings) {
+        StartPosObject* const startPos = pl->m_startPosObject;
+        LevelSettingsObject* const startSettings =
+                (startPos && startPos->m_startSettings) ? startPos->m_startSettings : pl->m_levelSettings;
+        if (auto* settings = startSettings) {
             w.startMode = settings->m_startMode;
             w.startSpeed = static_cast<int>(settings->m_startSpeed);
             w.startMini = settings->m_startMini;
@@ -201,6 +235,13 @@ namespace ap {
             w.rotateGameplay = settings->m_rotateGameplay;
             w.startFlipped = settings->m_isFlipped;
             w.startReverse = settings->m_reverseGameplay;
+            w.startYVelocity = settings->m_yVelocity;
+            w.startSpawnGroupId = settings->m_spawnGroupID;
+            w.startMirror = settings->m_mirrorMode;
+            w.startFreeMode = settings->m_freeMode;
+            w.p2SpawnGroup = settings->m_player2SpawnGroup;
+        }
+        if (auto* settings = pl->m_levelSettings) {
             w.spawnGroup = settings->m_spawnGroup;
             w.fixRobotJump = settings->m_fixRobotJump;
             w.decreaseBoostSlide = settings->m_decreaseBoostSlide;
@@ -228,8 +269,17 @@ namespace ap {
             w.camTestMode = pl->m_isTestMode;
         }
         w.enable22 = pl->m_enable22Changes;
+#ifdef GEODE_COMP_GD_VERSION
+        w.gdVersion = GEODE_COMP_GD_VERSION;
+#endif
         w.startX = 0.f;
         w.startY = 105.f;
+        if (startPos && startSettings) {
+            auto const pos = startPos->getPosition();
+            w.startX = pos.x;
+            w.startY = pos.y;
+            exportStartPos(pl, startSettings, w);
+        }
         if (!pl->m_objects) return w;
         std::vector<ExtWant> extWant;
         w.objs.reserve(static_cast<size_t>(pl->m_objects->count()));
@@ -256,6 +306,11 @@ namespace ap {
             auto rect = o->getObjectRect();
             data.rect = sim::Rect{rect.origin.x, rect.origin.y, rect.size.width, rect.size.height};
             data.width = o->m_width;
+            {
+                auto const contentSize = o->getContentSize();
+                data.texW = contentSize.width;
+                data.texH = contentSize.height;
+            }
             data.height = o->m_height;
             data.boxOffX = o->m_boxOffset.x;
             data.boxOffY = o->m_boxOffset.y;
@@ -531,8 +586,10 @@ namespace ap {
             w.exportParents.assign(static_cast<size_t>(maxGroup) + 1, -1);
             std::unordered_map<int, int> byUid;
             for (size_t i = 0; i < w.objs.size(); ++i) byUid[w.objs[i].uid] = static_cast<int>(i);
-            for (auto [key, obj] : CCDictionaryExt<int, GameObject*>(pl->m_parentGroupsDict)) {
-                if (!obj || key < 0 || key > maxGroup) continue;
+            for (auto [key, parents] : CCDictionaryExt<int, cocos2d::CCArray*>(pl->m_parentGroupsDict)) {
+                if (!parents || parents->count() == 0 || key < 0 || key > maxGroup) continue;
+                auto* obj = static_cast<GameObject*>(parents->objectAtIndex(0));
+                if (!obj) continue;
                 auto it = byUid.find(obj->m_uniqueID);
                 if (it != byUid.end()) w.exportParents[static_cast<size_t>(key)] = it->second;
             }
@@ -584,7 +641,7 @@ namespace ap {
         }
         auto path = dir / (tag + ".objects.jsonl");
         std::ofstream file(path, std::ios::out | std::ios::trunc);
-        if (!file.is_open()) return Err(fmt::format("cannot write {}", geode::utils::string::pathToString(path)));
+        if (!file.is_open()) return Err(fmt::format("cannot write {}", ap::pathText(path)));
         file << fmt::format(
                 R"({{"ev":"level","level":"{}","levelId":{},"length":{},"objects":{},"groundP1":{})"
                 R"(,"groundShip":{},"minPortalY":{},"maxPortalY":{},"platformer":{},"maxGameplayY":{})"
@@ -594,7 +651,8 @@ namespace ap {
                 R"(,"enableImpulseFix":{},"spawnGroup":{},"multiRot":{},"reverseSync":{},"fixRadius":{})"
                 R"(,"fixNegScale":{},"staticRotate":{},"trig":{},"winW":{},"winH":{},"endPortal":{},"kA23":{})"
                 R"(,"kA24":{},"unk322a":{},"testMode":{},"sortGroups":{},"startFlip":{},"startRev":{})"
-                R"(,"areaPar":true,"mopt":{}}})"
+                R"(,"areaPar":true,"gdv":{},"startYVel":{},"startSpawnId":{},"startMirror":{},"startFree":{},"p2Spawn":{})"
+                R"(,"mopt":{}}})"
                 "\n",
                 w.levelName, w.levelId, f32(w.length), w.objs.size(), f32(w.groundP1), f32(w.groundShip),
                 f32(w.minPortalY), f32(w.maxPortalY), w.platformer, f32(w.maxGameplayY), w.twoPlayer, w.gridSnapOff,
@@ -603,7 +661,8 @@ namespace ap {
                 w.fixGravityBug, w.enableImpulseFix, w.spawnGroup, w.allowMultiRotation, w.reverseSync,
                 w.fixRadiusCollision, w.fixNegativeScale, w.allowStaticRotate, w.hasTriggerData ? 1 : 0, f32(w.winW),
                 f32(w.winH), w.hasEndPortal, w.camClampA, w.camClampB, w.camUnk322a, w.camTestMode, w.sortGroups,
-                w.startFlipped, w.startReverse,
+                w.startFlipped, w.startReverse, w.gdVersion, f32(w.startYVelocity), w.startSpawnGroupId, w.startMirror,
+                w.startFreeMode, w.p2SpawnGroup,
 #ifdef GEODE_IS_WINDOWS
                 true);
 #else
@@ -617,6 +676,17 @@ namespace ap {
                 }
             if (!parents.empty())
                 file << fmt::format(R"({{"ev":"parents","p":[{}]}})" "\n",parents);
+        }
+        if (w.startPos.active) {
+            std::string path;
+            path.reserve(w.startPos.path.size() * 10);
+            for (size_t k = 0; k + 2 < w.startPos.path.size(); k += 3) {
+                path += fmt::format("{}{},{},{}", k ? "," : "", f32(w.startPos.path[k]), f32(w.startPos.path[k + 1]),
+                                    static_cast<int>(w.startPos.path[k + 2]));
+            }
+            file << fmt::format(R"({{"ev":"startpos","order":{},"channel":{},"resetCamera":{},"t":{},"path":[{}]}})"
+                                "\n",
+                                w.startPos.order, w.startPos.channel, w.startPos.resetCamera, f32(w.startPos.loadTime), path);
         }
         if ((w.hasAreaEffects || !w.advDefs.empty()) && !w.areaRand.empty()) {
             std::string values;
@@ -791,12 +861,12 @@ namespace ap {
             }
             file << fmt::format(
                     R"({{"uid":{},"id":{},"x":{},"y":{},"px":{},"py":{},"rot":{},"rx":{},"ry":{},"sx":{},"sy":{})"
-                    R"(,"type":{},"cls":{},"rect":[{},{},{},{}],"w":{},"h":{},"box":[{},{}],"rad":{},"sdir":{})"
+                    R"(,"type":{},"cls":{},"rect":[{},{},{},{}],"w":{},"h":{},"cw":{},"ch":{},"box":[{},{}],"rad":{},"sdir":{})"
                     R"(,"f":{},"g":[{}]{}{},"sec":[{},{},{}]}})"
                     "\n",
                     o.uid, o.id, f64(o.posX), f64(o.posY), f32(o.x), f32(o.y), f32(o.rot), f32(o.rotX), f32(o.rotY),
                     f32(o.scaleX), f32(o.scaleY), o.type, o.cls, f32(o.rect.x), f32(o.rect.y), f32(o.rect.w),
-                    f32(o.rect.h), f32(o.width), f32(o.height), f32(o.boxOffX), f32(o.boxOffY), f32(o.radius),
+                    f32(o.rect.h), f32(o.width), f32(o.height), f32(o.texW), f32(o.texH), f32(o.boxOffX), f32(o.boxOffY), f32(o.radius),
                     o.slopeDir, flags, groups, extra, obb, o.secOuter, o.secMiddle, o.secInner);
         }
         return Ok(path);

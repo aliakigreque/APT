@@ -14,7 +14,8 @@ with open(sys.argv[1]) as fh:
         d = json.loads(line)
         if 't' not in d or 'p' not in d: continue
         t = d['t']; v = held.get(t, 0)
-        if d.get('h'): v |= 1 if d['p'] == 1 else 2
+        # the input ("in") when the recording has it: "h" is the holding state, which a trigger can change
+        if d.get('in', d.get('h')): v |= 1 if d['p'] == 1 else 2
         held[t] = v
 first = min(held) if held else 0
 for t in range(first):

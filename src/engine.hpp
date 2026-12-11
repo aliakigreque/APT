@@ -111,6 +111,7 @@ namespace ap {
         static uint64_t attemptSeed(PlayLayer* pl);
         static inline bool s_rngAligned = false;
         static inline int s_simResetDraws = -1;
+        static inline double s_simResetTotalTime = 0.0;
         void checkResetSteps(PlayLayer* pl, int stepsBefore);
         void captureFresh(PlayLayer* pl);
         void applyFresh(PlayLayer* pl);

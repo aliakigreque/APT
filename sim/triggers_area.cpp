@@ -16,10 +16,11 @@ namespace ap::sim {
                 (e[1] >= wx0 && e[1] <= wx1 && e[2] >= wy0 && e[2] <= wy1);
         };
         auto const& moved = g.trig.areaMoved;
+        AreaCellsHint hint;
         auto addOne = [&](int idx) {
             std::array<int, 5> e;
             e[0] = idx;
-            trigAreaCells(g, idx, e[1], e[2], e[3], e[4]);
+            trigAreaCellsHint(g, idx, e[1], e[2], e[3], e[4], hint);
             if (inWindow(e)) out.push_back(e);
         };
         if ((g_noShare & 1) || moved.size() < 16 || !g.trig.h) {
@@ -70,16 +71,17 @@ namespace ap::sim {
         static thread_local std::vector<std::array<int, 5>> sharedScratch;
         if (!sharedCells) {
             sharedScratch.clear();
+            hint = AreaCellsHint{};
             for (int idx : moved) {
                 if (!isOwn(idx)) {
                     std::array<int, 5> e;
                     e[0] = idx;
-                    trigAreaCells(g, idx, e[1], e[2], e[3], e[4]);
+                    trigAreaCellsHint(g, idx, e[1], e[2], e[3], e[4], hint);
                     sharedScratch.push_back(e);
                 }
             }
             ++g_areaMemoStat[4];
-            if (memo.e.size() < 32) {
+            if (memo.e.size() < 512) {
                 memo.e.emplace_back(sharedKey, sharedScratch);
                 sharedCells = &memo.e.back().second;
             } else
@@ -124,6 +126,7 @@ namespace ap::sim {
         if (sharedCount == moved.size()) return;
 
         size_t const ownCount = moved.size() - sharedCount;
+        hint = AreaCellsHint{};
         if (ownCount < 16) {
             for (int idx : moved)
                 if (isOwn(idx)) addOne(idx);
@@ -134,7 +137,7 @@ namespace ap::sim {
         ownKey = mix64(ownKey, trigHeavyHash(g.trig.r()));
         bool anyPlayerObj = false;
         if (g.trig.d) {
-            auto const& dynItems = g.trig.rd().objDyn.items;
+            auto const& dynItems = g.trig.rd().objDyn.view();
             auto dynIt = dynItems.begin();
             for (int idx : moved) {
                 if (!isOwn(idx)) continue;
@@ -157,6 +160,7 @@ namespace ap::sim {
         }
         ownKey = mix64(ownKey, (anyPlayerObj && g.trig.pv) ? pvHash(*g.trig.pv) : 0x9d0ull);
         if (ownBits && g.trig.areaVerY == 0) {
+            hint = AreaCellsHint{};
             for (int idx : moved)
                 if (isOwn(idx)) addOne(idx);
             return;
@@ -182,15 +186,16 @@ namespace ap::sim {
         static thread_local std::vector<std::array<int, 5>> ownScratch;
         if (!ownCells) {
             ownScratch.clear();
+            hint = AreaCellsHint{};
             for (int idx : moved) {
                 if (isOwn(idx)) {
                     std::array<int, 5> e;
                     e[0] = idx;
-                    trigAreaCells(g, idx, e[1], e[2], e[3], e[4]);
+                    trigAreaCellsHint(g, idx, e[1], e[2], e[3], e[4], hint);
                     ownScratch.push_back(e);
                 }
             }
-            if (ownMemo.e.size() < 32) {
+            if (ownMemo.e.size() < 512) {
                 ownMemo.e.emplace_back(ownKey, ownScratch);
                 ownCells = &ownMemo.e.back().second;
             } else
@@ -434,6 +439,7 @@ namespace ap::sim {
                 PSet const* playerSet;
                 bool inert(AreaInst const& inst);
                 int depOf(int k, AreaInst const& inst);
+                bool viewInRange(AreaInst const& inst);
                 bool needY;
                 bool needCam;
                 bool needCamX;
@@ -523,6 +529,7 @@ namespace ap::sim {
                     if (centerIdx >= 0 && isPO(g, centerIdx)) deps |= 16;
                 }
             }
+            if (g.cam.on && !viewInRange(inst)) deps |= 2;
             if (center == -1 || center == -2) {
                 if (def.dirType != 1 || (k == 0 && def.relative)) deps |= 1;
                 if (center == -2) deps |= 8;
@@ -530,6 +537,64 @@ namespace ap::sim {
                 deps |= (def.dirType == 1 && !(k == 0 && def.relative)) ? 32 : 2;
             }
             return deps;
+        }
+
+        // true if everything on screen is inside the area's sections
+        auto AreaStep::viewInRange(AreaInst const& inst) -> bool {
+            if (!g.cam.on || g.cameraZoom <= 0.f) return true;
+            auto const& def = w->areaDefs[static_cast<size_t>(inst.def)];
+            int const center = def.special != 0 ? def.special : inst.center;
+            if (center < -2) return false;
+            float centerX = 0.f;
+            float centerY = 0.f;
+            if (center >= 0) {
+                int const centerIdx = w->mainObjectOf(center);
+                if (centerIdx >= 0) {
+                    double x, y;
+                    realPosBase(g, centerIdx, x, y);
+                    centerX = static_cast<float>(x);
+                    centerY = static_cast<float>(y);
+                }
+            } else if (center == -1 || !g.isDualMode) {
+                centerX = g.p1.x;
+                centerY = g.p1.y;
+            } else {
+                centerX = g.p2.x;
+                centerY = g.p2.y;
+            }
+            float v[28];
+            for (int i = 0; i < 28; ++i) v[i] = inst.v[i];
+            float const range = static_cast<float>(static_cast<int>(v[1] + v[0] + v[2] + v[3]));
+            float const minMod = std::fabs(v[5]) <= std::fabs(v[4]) ? v[5] : v[4];
+            float const reach = (1.f / std::fabs(minMod)) * range;
+            int cellX0 = World::cellOfF(centerX - reach);
+            int cellX1 = World::cellOfF(centerX + reach);
+            int cellY0 = w->cellYOfF(centerY - reach);
+            int cellY1 = w->cellYOfF(centerY + reach);
+            int const maxCellX = World::cellOfF(1e7f);
+            int const maxCellY = w->cellYOfF(1e7f);
+            if (def.dirType == 1) {
+                cellY0 = 0;
+                cellY1 = maxCellY;
+                if (def.inbound) cellX1 = maxCellX;
+                if (def.inbound == def.twoDirections) cellX0 = 0;
+            } else if (def.dirType == 2) {
+                cellX0 = 0;
+                cellX1 = maxCellX;
+                if (def.inbound) cellY1 = maxCellY;
+                if (def.inbound == def.twoDirections) cellY0 = 0;
+            } else if (def.inbound) {
+                return true;
+            }
+            float const screenW = w->winW > 0.f ? w->winW : 568.8889f;
+            float const screenH = w->winH > 0.f ? w->winH : 320.f;
+            float const m = w->areaTexHalf + 1.f;
+            float const vx0 = g.cam.px - m;
+            float const vy0 = g.cam.py - m;
+            float const vx1 = g.cam.px + screenW / g.cameraZoom + m;
+            float const vy1 = g.cam.py + screenH / g.cameraZoom + m;
+            return cellX0 <= World::cellOfF(vx0) && World::cellOfF(vx1) <= cellX1 && cellY0 <= w->cellYOfF(vy0) &&
+                    w->cellYOfF(vy1) <= cellY1;
         }
 
         auto AreaStep::noSplit() -> void {
@@ -565,6 +630,25 @@ namespace ap::sim {
 
         template <class T1, class T2>
         auto AreaStep::kernel2(T1&& selectInst, T2&& selectObj) {
+            struct AreaView {
+                bool on = false;
+                float x0 = 0.f, y0 = 0.f, x1 = 0.f, y1 = 0.f;
+                bool shows(Obj const& o, float x, float y) const {
+                    float tw = (o.texW > 0.f ? o.texW : std::max(30.f, o.width)) * std::fabs(o.scaleX);
+                    float th = (o.texH > 0.f ? o.texH : std::max(30.f, o.height)) * std::fabs(o.scaleY);
+                    if (o.rot != 0.f && std::fabs(o.rot) != 180.f) tw = th = std::sqrt(tw * tw + th * th);
+                    return !(x1 < x - tw * 0.5f || x + tw * 0.5f < x0 || y1 < y - th * 0.5f || y + th * 0.5f < y0);
+                }
+            } view;
+            if (g.cam.on && g.cameraZoom > 0.f) {
+                float const screenW = w->winW > 0.f ? w->winW : 568.8889f;
+                float const screenH = w->winH > 0.f ? w->winH : 320.f;
+                view.on = true;
+                view.x0 = g.cam.px;
+                view.y0 = g.cam.py;
+                view.x1 = g.cam.px + screenW / g.cameraZoom;
+                view.y1 = g.cam.py + screenH / g.cameraZoom;
+            }
             for (int kind : {2, 1, 0}) {
                 for (auto const& inst : H->areas[kind]) {
                     if (inst.paused) continue;
@@ -687,8 +771,8 @@ namespace ap::sim {
                         if (groupMoved || cellX1 >= maxCellX) {
                             for (auto const& e : fixedX) cand.push_back(e.second);
                         } else {
-                            float lo1 = p1->x - 900.f;
-                            float hi1 = p1->x + 900.f;
+                            float lo1 = view.on ? view.x0 - 400.f : p1->x - 900.f;
+                            float hi1 = view.on ? view.x1 + 400.f : p1->x + 900.f;
                             float lo2 = static_cast<float>(cellX0) * 100.f;
                             float hi2 = static_cast<float>(cellX1 + 1) * 100.f;
                             if (lo2 < lo1) {
@@ -785,48 +869,83 @@ namespace ap::sim {
                         float const Ab = 0.f * factorX;
                         float const Ac = -0.f * factorY;
                         float const Ad = 1.f * factorY;
+                        struct LastChild {
+                            bool valid = false;
+                            uint64_t rotX = 0, rotY = 0, sclX = 0, sclY = 0;
+                            float newScaleX = 0.f, newScaleY = 0.f, rotDeltaX = 0.f, rotDeltaY = 0.f;
+                        } last;
                         for (int child : rep.phys) {
                             if (!childUsed(rep, child)) continue;
                             Obj const& childObj = objAt(g, child);
-                            float px, py;
-                            curPos(child, px, py);
-                            float const localX = px - pivotX;
-                            float const localY = py - pivotY;
+                            ObjDyn const* const dyn = dynOf(g, child);
+                            double baseX, baseY;
+                            if (dyn) {
+                                baseX = dyn->x;
+                                baseY = dyn->y;
+                            } else
+                                realPosBase(g, child, baseX, baseY);
+                            float px = static_cast<float>(baseX);
+                            float py = static_cast<float>(baseY);
                             AreaOff const* prevOff = work->find(child);
                             if (prevOff && prevOff->stamp != now) prevOff = nullptr;
-                            float sclX, sclY;
-                            trigScaleAbs(g, child, sclX, sclY);
-                            float rotAdd = 0.f;
-                            if (auto* dyn = dynOf(g, child)) rotAdd = dyn->rotAcc;
+                            if (prevOff) {
+                                px = static_cast<float>(static_cast<double>(px) + static_cast<double>(prevOff->dx));
+                                py = static_cast<float>(static_cast<double>(py) + static_cast<double>(prevOff->dy));
+                            }
+                            float const localX = px - pivotX;
+                            float const localY = py - pivotY;
+                            float sclX = childObj.scaleX;
+                            float sclY = childObj.scaleY;
+                            if (dyn && dyn->scaled) {
+                                sclX = dyn->sclX;
+                                sclY = dyn->sclY;
+                            }
+                            if (AreaOff const* lastOff = trigAreaOff(g, child)) {
+                                if (lastOff->sclOn) {
+                                    sclX = lastOff->sx;
+                                    sclY = lastOff->sy;
+                                }
+                            }
+                            float const rotAdd = dyn ? dyn->rotAcc : 0.f;
                             float const rotX = childObj.rotX + rotAdd + (prevOff ? prevOff->rot : 0.f);
                             float const rotY = childObj.rotY + rotAdd + (prevOff ? prevOff->rot : 0.f);
-                            float cxB = 1.f;
-                            float sxB = 0.f;
-                            float cyB = 1.f;
-                            float syB = 0.f;
-                            if (rotX != 0.f || rotY != 0.f) {
-                                float const rx = -rotX * 0.01745329252f;
-                                float const ry = -rotY * 0.01745329252f;
-                                cxB = gcos(rx);
-                                sxB = gsin(rx);
-                                cyB = gcos(ry);
-                                syB = gsin(ry);
+                            if (!last.valid || last.rotX != bits64(rotX) || last.rotY != bits64(rotY) ||
+                                last.sclX != bits64(sclX) || last.sclY != bits64(sclY)) {
+                                float cxB = 1.f;
+                                float sxB = 0.f;
+                                float cyB = 1.f;
+                                float syB = 0.f;
+                                if (rotX != 0.f || rotY != 0.f) {
+                                    float const rx = -rotX * 0.01745329252f;
+                                    float const ry = -rotY * 0.01745329252f;
+                                    gcosSin(rx, cxB, sxB);
+                                    gcosSin(ry, cyB, syB);
+                                }
+                                float const Ba = cyB * sclX;
+                                float const Bb = syB * sclX;
+                                float const Bc = -sxB * sclY;
+                                float const Bd = cxB * sclY;
+                                float const Ta = Ba * Aa + Bb * Ac;
+                                float const Tb = Ba * Ab + Bb * Ad;
+                                float const Tc = Bc * Aa + Bd * Ac;
+                                float const Td = Bc * Ab + Bd * Ad;
+                                last.valid = true;
+                                last.rotX = bits64(rotX);
+                                last.rotY = bits64(rotY);
+                                last.sclX = bits64(sclX);
+                                last.sclY = bits64(sclY);
+                                last.newScaleX = std::sqrt(Ta * Ta + Tb * Tb);
+                                last.newScaleY = std::sqrt(Td * Td + Tc * Tc);
+                                last.rotDeltaX = -(std::atan2(Td, Tc) * 57.29578f - 90.f) - rotX;
+                                last.rotDeltaY = -(std::atan2(Tb, Ta) * 57.29578f) - rotY;
                             }
-                            float const Ba = cyB * sclX;
-                            float const Bb = syB * sclX;
-                            float const Bc = -sxB * sclY;
-                            float const Bd = cxB * sclY;
-                            float const Ta = Ba * Aa + Bb * Ac;
-                            float const Tb = Ba * Ab + Bb * Ad;
-                            float const Tc = Bc * Aa + Bd * Ac;
-                            float const Td = Bc * Ab + Bd * Ad;
                             float const tx = localX * Aa + localY * Ac + pivotX;
                             float const ty = localX * Ab + localY * Ad + pivotY;
                             addOff(child, tx - px, ty - py);
-                            float const newScaleX = std::sqrt(Ta * Ta + Tb * Tb);
-                            float const newScaleY = std::sqrt(Td * Td + Tc * Tc);
-                            float const rotDeltaX = -(std::atan2(Td, Tc) * 57.29578f - 90.f) - rotX;
-                            float const rotDeltaY = -(std::atan2(Tb, Ta) * 57.29578f) - rotY;
+                            float const newScaleX = last.newScaleX;
+                            float const newScaleY = last.newScaleY;
+                            float const rotDeltaX = last.rotDeltaX;
+                            float const rotDeltaY = last.rotDeltaY;
                             bool const rotChanged = rotDeltaX != 0.f || rotDeltaY != 0.f;
                             bool const scaleChanged = (newScaleX - sclX) != 0.f || (newScaleY - sclY) != 0.f;
                             if (!rotChanged && !scaleChanged) continue;
@@ -852,13 +971,27 @@ namespace ap::sim {
                         if (o.cls == 1 && o.type == Modifier && !o.touchTriggered) return;
                         double baseXd, baseYd;
                         realPosBase(g, idx, baseXd, baseYd);
+                        AreaOff const* prevOff = work->find(idx);
+                        bool const movedThisTick = prevOff && prevOff->stamp == now;
+                        float const lastDx = prevOff ? prevOff->pdx : 0.f;
+                        float const lastDy = prevOff ? prevOff->pdy : 0.f;
+                        float const shownX = static_cast<float>(baseXd + static_cast<double>(lastDx));
+                        float const shownY = static_cast<float>(baseYd + static_cast<double>(lastDy));
+                        if (movedThisTick) {
+                            baseXd += static_cast<double>(prevOff->dx);
+                            baseYd += static_cast<double>(prevOff->dy);
+                        }
                         float const bx = static_cast<float>(baseXd);
                         float const by = static_cast<float>(baseYd);
-                        bool const nearPlayer = std::fabs(bx - p1->x) < 900.f;
-                        int const cellX = World::cellOfF(bx);
-                        int const cellY = w->cellYOfF(by);
+                        int const cellX = World::cellOfF(movedThisTick ? bx : shownX);
+                        int const cellY = w->cellYOfF(movedThisTick ? by : shownY);
                         bool const inRange = cellX0 <= cellX && cellX <= cellX1 && cellY0 <= cellY && cellY <= cellY1;
-                        if (!inRange && !nearPlayer) return;
+                        if (!inRange) {
+                            if (view.on) {
+                                if (!view.shows(o, shownX, shownY)) return;
+                            } else if (std::fabs(bx - p1->x) >= 900.f)
+                                return;
+                        }
                         auto randomOf = [&](int k) {
                             return (o.areaRi >= 0 && static_cast<size_t>(o.areaRi + k) < w->areaRand.size()) ? w->areaRand[static_cast<size_t>(o.areaRi + k)] : 0.f;
                         };
@@ -1339,6 +1472,8 @@ namespace ap::sim {
                     std::vector<uint8_t> own[3];
                     std::vector<uint8_t> ownSel[3];
                     std::vector<int> sObjs;
+                    std::vector<short> oGroups;
+                    std::vector<int> oObjs;
                 };
                 uint64_t sig = mix64(0x243f6a8885a308d3ull, playerSet ? playerSet->sig : 0u);
                 for (int k = 0; k < 3; ++k) {
@@ -1490,6 +1625,34 @@ namespace ap::sim {
                             info->ownSel[k][i] = any ? 1 : 0;
                         }
                     }
+                    for (size_t i = 0; i < wordCount; ++i) {
+                        for (uint64_t bits = ownBits[i]; bits; bits &= bits - 1)
+                            info->oObjs.push_back(static_cast<int>(i * 64 + static_cast<size_t>(__builtin_ctzll(bits))));
+                    }
+                    for (int k = 0; k < 3; ++k) {
+                        for (size_t i = 0; i < H->areas[k].size(); ++i) {
+                            AreaInst const& inst = H->areas[k][i];
+                            if (inst.paused || !info->ownSel[k][i]) continue;
+                            auto const& def = w->areaDefs[static_cast<size_t>(inst.def)];
+                            forTouched(inst, [&](int idx) {
+                                if (idx >= 0) info->oObjs.push_back(idx);
+                            });
+                            int const center = def.special != 0 ? def.special : inst.center;
+                            if (center >= 0) {
+                                int const centerIdx = w->mainObjectOf(center);
+                                if (centerIdx >= 0) info->oObjs.push_back(centerIdx);
+                            }
+                            for (short group : spatialOfGroup(*w, inst.target).groups)
+                                if (group >= 0) info->oGroups.push_back(group);
+                        }
+                    }
+                    std::sort(info->oObjs.begin(), info->oObjs.end());
+                    info->oObjs.erase(std::unique(info->oObjs.begin(), info->oObjs.end()), info->oObjs.end());
+                    for (int idx : info->oObjs)
+                        for (short group : w->objs[static_cast<size_t>(idx)].groups)
+                            if (group >= 0) info->oGroups.push_back(group);
+                    std::sort(info->oGroups.begin(), info->oGroups.end());
+                    info->oGroups.erase(std::unique(info->oGroups.begin(), info->oGroups.end()), info->oGroups.end());
                     for (size_t i = 0; i < wordCount; ++i) {
                         for (uint64_t bits = sharedBits[i]; bits; bits &= bits - 1) {
                             info->sObjs.push_back(
@@ -1695,8 +1858,9 @@ namespace ap::sim {
                                 }
                             }
                             if (!hit) {
-                                uint64_t hash = 0x3d1b58baull;
-                                auto const& dynItems = dyn.objDyn.items;
+                                uint64_t lane[4] = {0x3d1b58baull, 0x507ed7abull, 0x2eb141f2ull, 0x41b71efbull};
+                                unsigned q = 0;
+                                auto const& dynItems = dyn.objDyn.view();
                                 auto const& sharedObjs = split->sObjs;
                                 size_t i = 0;
                                 size_t j = 0;
@@ -1706,11 +1870,13 @@ namespace ap::sim {
                                     else if (sharedObjs[j] < dynItems[i].first)
                                         ++j;
                                     else {
-                                        hash = hashPod(mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(dynItems[i].first))), dynItems[i].second);
+                                        uint64_t& l = lane[q++ & 3u];
+                                        l = hashPod(mix64(l, static_cast<uint64_t>(static_cast<uint32_t>(dynItems[i].first))), dynItems[i].second);
                                         ++i;
                                         ++j;
                                     }
                                 }
+                                uint64_t const hash = mix64(mix64(mix64(mix64(q, lane[0]), lane[1]), lane[2]), lane[3]);
                                 sharedDynHash = hash;
                                 if (dyn.ver != 0) {
                                     dc[dcNext & 7u] = DC{dyn.ver, split->sig, hash};
@@ -1742,7 +1908,7 @@ namespace ap::sim {
                             kernel2([&](int k, AreaInst const& inst) { return !ownInst(k, inst); }, notOwn);
                             sharedOut = finishWork();
                             sharedVer = sharedOut ? canonVer(sharedOut->items, all) : kEmptyVer;
-                            if (sm.e.size() < 32) {
+                            if (sm.e.size() < 512) {
                                 sm.e.push_back(SM::E{sharedInVer, sharedHash, sharedDynHash, split->sig, sharedVer, dtSec, g.p1.x, sKeyX2, sKeyCamX, sKeyZoom, sKeyDual, sharedOut, sharedGroupsHash, sharedInstHash, nullptr});
                             }
                         }
@@ -1776,6 +1942,69 @@ namespace ap::sim {
                     uint64_t ownVer = kEmptyVer;
                     uint64_t ownKeyParts[6] = {0, 0, 0, 0, 0, 0};
                     YM::E const* ownHit = nullptr;
+                    auto ownStateHash = [&](SplitInfo const& sp) -> uint64_t {
+                        struct C {
+                            uint64_t ver = 0, ah = 0, sig = 0, h = 0;
+                        };
+                        static thread_local C cache[8];
+                        static thread_local unsigned next = 0;
+                        TrigMotion const& motion = H->M();
+                        uint64_t const areasHash = trigAreasHash(*H);
+                        if (motion.ver != 0)
+                            for (auto const& c : cache)
+                                if (c.ver == motion.ver && c.ah == areasHash && c.sig == sp.sig) return c.h;
+                        uint64_t h = mix64(0x0e5a7e11ull, motion.pset ? motion.pset->sig : 0u);
+                        size_t const wordCount = motion.movedGroups.size();
+                        for (short group : sp.oGroups) {
+                            size_t const word = static_cast<size_t>(static_cast<unsigned short>(group)) >> 6;
+                            bool const moved = word < wordCount && ((motion.movedGroups[word] >> (group & 63)) & 1u);
+                            GroupOff const* off = motion.groupOff.find(group);
+                            if (!moved && !off) continue;
+                            h = mix64(h, (static_cast<uint64_t>(static_cast<uint16_t>(group)) << 1) | (moved ? 1u : 0u));
+                            if (off) h = hashPod(h, *off);
+                        }
+                        if (!motion.kfSnap.empty()) h = mix64(hashVec(h, motion.kfSnap), 0x2f1d6b07ull);
+                        for (int k : {2, 1, 0}) {
+                            for (size_t i = 0; i < H->areas[k].size(); ++i) {
+                                AreaInst const& inst = H->areas[k][i];
+                                if (inst.paused || !sp.ownSel[k][i]) continue;
+                                h = hashPod(mix64(h, static_cast<uint64_t>(k)), inst);
+                            }
+                        }
+                        if (motion.ver != 0) {
+                            cache[next & 7u] = C{motion.ver, areasHash, sp.sig, h};
+                            ++next;
+                        }
+                        return h;
+                    };
+                    auto ownDynHash = [&](SplitInfo const& sp) -> uint64_t {
+                        if (!T->d) return 0u;
+                        struct C {
+                            uint64_t ver = 0, sig = 0, h = 0;
+                        };
+                        static thread_local C cache[8];
+                        static thread_local unsigned next = 0;
+                        TrigDyn const& dyn = *T->d;
+                        if (dyn.ver != 0)
+                            for (auto const& c : cache)
+                                if (c.ver == dyn.ver && c.sig == sp.sig) return c.h;
+                        uint64_t lane[4] = {0x1d2b58baull, 0x5f7ed7abull, 0x2fb141f2ull, 0x47b71efbull};
+                        unsigned q = 0;
+                        size_t hint = 0;
+                        for (int idx : sp.oObjs) {
+                            if (!dyn.objDyn.mayContain(idx)) continue;
+                            size_t const k = dyn.objDyn.indexHint(idx, hint);
+                            if (k >= dyn.objDyn.size()) continue;
+                            uint64_t& l = lane[q++ & 3u];
+                            l = hashPod(mix64(l, static_cast<uint64_t>(static_cast<uint32_t>(idx))), dyn.objDyn.at(k).second);
+                        }
+                        uint64_t const h = mix64(mix64(mix64(mix64(q, lane[0]), lane[1]), lane[2]), lane[3]);
+                        if (dyn.ver != 0) {
+                            cache[next & 7u] = C{dyn.ver, sp.sig, h};
+                            ++next;
+                        }
+                        return h;
+                    };
                     if (ownMemoOn) {
                         if (ym.stamp != now || ym.w != g.world) {
                             ym.stamp = now;
@@ -1785,8 +2014,8 @@ namespace ap::sim {
                         uint64_t const ownInVer = (T->areaSplitSig == split->sig && T->areaVerY != 0) ? T->areaVerY : canonVer(T->areaOff().items, isOwn);
                         ownKeyParts[0] = mix64(split->sig, sharedVer);
                         ownKeyParts[1] = ownInVer;
-                        ownKeyParts[2] = trigHeavyHash(*H);
-                        ownKeyParts[3] = T->d ? trigDynHash(*T->d) : 0u;
+                        ownKeyParts[2] = ownStateHash(*split);
+                        ownKeyParts[3] = ownDynHash(*split);
                         ownKeyParts[4] = (split->ownPO && T->pv) ? pvHash(*T->pv) : 0u;
                         uint64_t posHash = mix64(bits64(dtSec), bits64(g.p1.x));
                         if (needY) posHash = mix64(posHash, bits64(g.p1.y));
@@ -1894,7 +2123,7 @@ namespace ap::sim {
                     } else {
                         T->areaVer = T->areaOffEmpty() ? 0 : (ownVer != kEmptyVer ? mix64(mix64(sharedVer, ownVer), 0x7e11a5ull) : mix64(sharedVer, 0x5ab1e5ull));
                         finishState();
-                        if (ownMemoOn && ym.e.size() < 64) {
+                        if (ownMemoOn && ym.e.size() < 512) {
                             ym.e.push_back(YM::E{ownKey,
                                                 ownVer,
                                                 T->areaVer,
@@ -2034,6 +2263,7 @@ namespace ap::sim {
         }
 
         void trigAreaActionsImpl(Game& g, double dtSec) {
+            DynIndexScope const dynIndexScope;
             AreaStep areas(g, dtSec);
             areas.run();
         }

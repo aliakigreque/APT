@@ -2,6 +2,8 @@
 
 #pragma once
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 
 namespace ap::sim {
 #if defined(_WIN32) || defined(AP_SIM_CRT_TRIG)
@@ -19,6 +21,27 @@ namespace ap::sim {
     // cos with the same float result as the game, outside windows
     inline float gcos(float x) { return static_cast<float>(gdmath_detail::g_cos(static_cast<double>(x))); }
 #endif
+    // computes the cosine and sine of an angle
+    inline void gcosSin(float x, float& c, float& s) {
+        struct Entry {
+            uint32_t key;
+            bool used;
+            float c;
+            float s;
+        };
+        static thread_local Entry table[4096] = {};
+        uint32_t bits;
+        std::memcpy(&bits, &x, sizeof bits);
+        Entry& e = table[(bits * 2654435761u) >> 20];
+        if (!e.used || e.key != bits) {
+            e.key = bits;
+            e.used = true;
+            e.c = gcos(x);
+            e.s = gsin(x);
+        }
+        c = e.c;
+        s = e.s;
+    }
     // sin in double precision
     inline double gsin(double x) { return std::sin(x); }
     // cos in double precision

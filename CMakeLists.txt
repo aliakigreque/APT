@@ -1,12 +1,9 @@
-# Builds the mod with the Geode SDK: src/ and sim/ in one dll, without FMA or fast math so the simulator matches the game
-# bit for bit, and with the bindings pinned to the last 2.2081 commit (the CI uses the same one).
-
 cmake_minimum_required(VERSION 3.21)
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 
-project(AutoPathingTool VERSION 1.0.1)
+project(AutoPathingTool VERSION 1.1.0)
 
 add_library(${PROJECT_NAME} SHARED
     src/main.cpp
@@ -78,7 +75,7 @@ if (NOT DEFINED ENV{GEODE_BINDINGS_REPO_PATH} AND NOT GEODE_BINDINGS_REPO_PATH)
     include(FetchContent)
     FetchContent_Declare(ap_bindings
         GIT_REPOSITORY https://github.com/geode-sdk/bindings.git
-        GIT_TAG 1605f500d053f8de122bf5c7dc6d17c24866e02e
+        GIT_TAG 0458ad657dd4ff7ba5c9da85dee38c6fc82dc1ed
         SOURCE_SUBDIR no-cmake-here
     )
     FetchContent_MakeAvailable(ap_bindings)

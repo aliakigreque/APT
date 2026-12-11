@@ -20,6 +20,11 @@ namespace ap::sim {
     auto SearchRun::spanReplay(Span& span, Game const& g) -> void {
         if (g.died || g.isPlatformer || !(g.p1.x < cues.endZoneX)) return;
         if (g.trig.on) span.touchCheck(trigTouchSig(g), g.tick);
+        if (g.p1.controlsDisabled && span.tick >= 0) span.tick = g.tick;
+        if (!g.p1.controlsDisabled)
+            span.cdFrom = -1;
+        else if (span.cdFrom < 0)
+            span.cdFrom = g.tick;
         if (opt.stuckKill > 0) span.step(g.p1.x, g.p1.y, g.tick, opt.stuckKill, opt.stuckMargin, g.p1.isGoingLeft);
         span.tpNote(g);
         if (opt.escapeKill > 0 || opt.escapeCost > 0) span.escStep(escapedNow(g, span), 0);
@@ -293,16 +298,50 @@ namespace ap::sim {
         std::vector<uint8_t> prefix(full.begin(), full.begin() + static_cast<long>(cutDepth));
         if (opt.playedTicks && !decisionZones.empty()) {
             size_t const allowed = decisionCut(hard.back().g, prefix);
-            if (opt.holding) opt.holding->store(allowed < prefix.size(), std::memory_order_relaxed);
+            zoneHold = allowed < prefix.size();
+            if (opt.holding) opt.holding->store(zoneHold || choiceHeld, std::memory_order_relaxed);
             if (allowed == 0) return false;
             prefix.resize(allowed);
             cutDepth = allowed;
         }
-        Game g = hard.back().g;
-        if (revisitOn) visitPurge(g.tick + 1);
-        Span span = hard.back().span;
-        for (uint8_t act : prefix) {
-            stepTick(g, act);
+        if (revisitOn) visitPurge(hard.back().g.tick + 1);
+        Game const* fromG = nullptr;
+        Span const* fromSpan = nullptr;
+        size_t fromK = 0;
+        {
+            size_t const pubLen = inputs.size() + prefix.size();
+            for (auto it = pubSnaps.rbegin(); it != pubSnaps.rend() && !fromG; ++it) {
+                size_t const absLen = it->path.size();
+                if (absLen <= inputs.size() || absLen > pubLen) continue;
+                if (revisitOn && !(it->span.cdFrom >= 0 && it->span.cdFrom <= hard.back().tick + 1)) continue;
+                if (!std::equal(inputs.begin(), inputs.end(), it->path.begin())) continue;
+                size_t const k = absLen - inputs.size();
+                if (!std::equal(prefix.begin(), prefix.begin() + static_cast<long>(k), it->path.begin() + static_cast<long>(inputs.size()))) continue;
+                if (it->g.tick != hard.back().tick + static_cast<int>(k)) continue;
+                fromG = &it->g;
+                fromSpan = &it->span;
+                fromK = k;
+            }
+        }
+        if (!fromG && !revisitOn) {
+            for (auto it = soft.rbegin(); it != soft.rend() && !fromG; ++it) {
+                int const softTick = it->tick;
+                if (softTick <= hard.back().tick || softTick > hard.back().tick + static_cast<int>(prefix.size())) continue;
+                size_t const k = static_cast<size_t>(softTick - hard.back().tick);
+                for (auto const& state : it->states)
+                    if (state.tail.size() == k && std::equal(state.tail.begin(), state.tail.end(), prefix.begin())) {
+                        fromG = &state.g;
+                        fromSpan = &state.span;
+                        fromK = k;
+                        break;
+                    }
+            }
+        }
+        Game g = fromG ? *fromG : hard.back().g;
+        Span span = fromSpan ? *fromSpan : hard.back().span;
+        if (fromG) visitAdd(g);
+        for (size_t k = fromK; k < prefix.size(); ++k) {
+            stepTick(g, prefix[k]);
             visitAdd(g);
             spanReplay(span, g);
         }
@@ -318,9 +357,20 @@ namespace ap::sim {
                             rootTails.empty() ? size_t{0} : rootTails[0].size(), history.size());
         }
 
-        if (hard.size() >= 3 && hard[hard.size() - 2].tick - hard[hard.size() - 3].tick < 120)
+        if (g.p1.controlsDisabled && hard.size() >= 2 && !hard[hard.size() - 2].g.p1.controlsDisabled) {
+            for (auto& point : hard) point.keep = false;
+            for (size_t k = hard.size() - 1; k-- > 1;) {
+                if (hard[k].tick < g.tick - kStallKeep) break;
+                hard[k].keep = true;
+            }
+        }
+        if (hard.size() >= 3 && !hard[hard.size() - 2].keep && hard[hard.size() - 2].tick - hard[hard.size() - 3].tick < 120)
             hard.erase(hard.end() - 2);
-        if (hard.size() > 64) hard.erase(hard.begin() + 1);
+        if (hard.size() > 64) {
+            size_t k = 1;
+            while (k + 1 < hard.size() && hard[k].keep) ++k;
+            hard.erase(hard.begin() + static_cast<long>(k));
+        }
         size_t const rootLen = rootTails.empty() ? 0 : rootTails[0].size();
 
         auto keepLive = [&](auto&& keep) {
@@ -445,8 +495,58 @@ namespace ap::sim {
                 capLiftedAt = widenedAtTick;
             if (widenedAtTick >= 0 && tick <= widenedAtTick + 480 && ladderRoot >= 0 && capLiftedAt != widenedAtTick)
                 cut = std::min(cut, ladderRoot - publishedTo);
+            int const holdTick = choiceHoldTick();
+            choiceHeld = holdTick - publishedTo < cut;
+            cut = std::min(cut, holdTick - publishedTo);
             if (cut > 0) publish(static_cast<size_t>(cut));
+            if (opt.holding) opt.holding->store(choiceHeld || zoneHold, std::memory_order_relaxed);
         }
+    }
+
+    // returns the last tick the plan may reach while the controls are off
+    auto SearchRun::choiceHoldTick() -> int {
+        if (!start.trig.on || live.empty()) return std::numeric_limits<int>::max();
+        int const bestIdx = bestOf(false);
+        if (bestIdx < 0) return std::numeric_limits<int>::max();
+        Node const& best = *live[static_cast<size_t>(bestIdx)];
+        if (best.span.cdFrom < 0 || (best.g && best.g->completed)) return std::numeric_limits<int>::max();
+        if (!history.empty() && history.back().size() == live.size()) {
+            size_t const depthN = history.size();
+            std::vector<int> anc(depthN);
+            {
+                int a = bestIdx;
+                for (size_t d = depthN; d-- > 0;) {
+                    anc[d] = a;
+                    a = history[d][static_cast<size_t>(a)].first;
+                }
+            }
+            std::vector<std::pair<uint64_t, int>> sigs;
+            for (size_t i = 0; i < live.size(); ++i) {
+                Node const& alt = *live[i];
+                if (!alt.g || alt.span.choiceSig == best.span.choiceSig) continue;
+                int b = static_cast<int>(i);
+                int diverge = rootTick;
+                for (size_t d = depthN; d-- > 0;) {
+                    if (b == anc[d]) {
+                        diverge = rootTick + static_cast<int>(d) + 1;
+                        break;
+                    }
+                    b = history[d][static_cast<size_t>(b)].first;
+                }
+                auto it = std::find_if(sigs.begin(), sigs.end(), [&](auto const& e) { return e.first == alt.span.choiceSig; });
+                if (it == sigs.end())
+                    sigs.emplace_back(alt.span.choiceSig, diverge);
+                else
+                    it->second = std::max(it->second, diverge);
+            }
+            if (!sigs.empty()) {
+                int holdAt = std::numeric_limits<int>::max();
+                for (auto const& e : sigs) holdAt = std::min(holdAt, e.second);
+                return std::max(holdAt, best.span.cdFrom - kStallKeep);
+            }
+        }
+        if (best.span.cdFrom - kStallKeep <= hard.front().tick) return std::numeric_limits<int>::max();
+        return best.span.cdFrom - kStallKeep;
     }
 
     auto SearchRun::makeSoft() -> void {

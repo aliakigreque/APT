@@ -12,6 +12,7 @@
 #include <cmath>
 #include <filesystem>
 #include <limits>
+#include "paths.hpp"
 
 using namespace geode::prelude;
 
@@ -49,14 +50,34 @@ namespace ap {
 #endif
         }
 
-        // number of search threads, live leaves more cores to the game
-        int searchThreads(bool live) {
-            int const cores = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
-            if (!live) return std::max(1, cores - 1);
-            if (Settings::get().fastSearch) return std::max(std::max(1, cores / 2), cores - 2);
-            int const physical = physicalCores();
-            if (physical <= 0) return std::max(1, cores / 2 - 1);
-            return std::max(1, physical - 1);
+        struct ThreadPlan {
+            int threads = 1;
+            std::vector<int> choices;
+        };
+
+        // chooses how many search threads to use
+        ThreadPlan searchThreads(bool live) {
+            int const logical = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+            int physical = physicalCores();
+            if (physical <= 0) physical = std::max(1, logical / 2);
+            physical = std::min(physical, logical);
+            ThreadPlan plan;
+            if (live && !Settings::get().fastSearch) {
+                plan.threads = std::max(1, physical - 1);
+                return plan;
+            }
+            plan.threads = std::max(physical, logical - (live ? 2 : 1));
+            plan.choices = {std::max(1, physical - 1), physical, plan.threads};
+            std::sort(plan.choices.begin(), plan.choices.end());
+            plan.choices.erase(std::unique(plan.choices.begin(), plan.choices.end()), plan.choices.end());
+            if (plan.choices.size() < 2) plan.choices.clear();
+            return plan;
+        }
+
+        std::string choicesText(std::vector<int> const& choices) {
+            std::string text;
+            for (int choice : choices) text += (text.empty() ? "" : ", ") + std::to_string(choice);
+            return text;
         }
     }
 
@@ -80,10 +101,10 @@ namespace ap {
         }
     }
 
-    // the single planner
+    // returns the single planner
     SimPlanner& SimPlanner::get() {
-        static SimPlanner p;
-        return p;
+        static SimPlanner* const p = new SimPlanner();
+        return *p;
     }
 
     // sets the status line, called from several threads
@@ -131,10 +152,15 @@ namespace ap {
             int const generation = m_generation.load();
             if (m_giveUpGen == generation) return false;
             auto const now = std::chrono::steady_clock::now();
+            double step = 0;
             if (m_frozenSince != std::chrono::steady_clock::time_point{} && m_frozenGen == generation)
-                m_frozenFor += std::min(0.1, std::chrono::duration<double>(now - m_frozenSince).count());
-            else
+                step = std::min(0.1, std::chrono::duration<double>(now - m_frozenSince).count());
+            else {
                 m_frozenFor = 0;
+                m_frozenNoHold = 0;
+                m_frozenHeld = false;
+            }
+            m_frozenFor += step;
             m_frozenSince = now;
             m_frozenGen = generation;
             if (m_frozenFor > 0.75) m_starving = true;
@@ -143,11 +169,18 @@ namespace ap {
                 m_holdSeenAt = now;
             }
             bool const holdOn = m_holding.load() && std::chrono::duration<double>(now - m_holdSeenAt).count() < 30.0;
-            double const limit = holdOn ? 300.0 : 4.0;
-            if (m_frozenFor > limit) {
+            if (holdOn) {
+                m_frozenHeld = true;
+                m_frozenNoHold = 0;
+            } else
+                m_frozenNoHold += step;
+            double const limit = holdOn ? 300.0 : m_frozenHeld ? 30.0 : 4.0;
+            if ((holdOn ? m_frozenFor : m_frozenNoHold) > limit) {
                 m_giveUpGen = generation;
                 m_frozenSince = {};
                 m_frozenFor = 0;
+                m_frozenNoHold = 0;
+                m_frozenHeld = false;
                 Log::printf(
                         "live: the search has not advanced for {} s at tick {} (plan published up to {}, search at "
                         "tick {}); the attempt goes on without a plan, the search goes on for the next one.",
@@ -228,7 +261,7 @@ namespace ap {
     // writes the world to levels/ so a failure can be reproduced with apsim
     void SimPlanner::exportForDebug(PlayLayer* pl, char const* why) {
         if (!pl || !m_world) return;
-        auto dir = Mod::get()->getSaveDir() / "levels";
+        auto dir = ap::saveDir() / "levels";
         std::string name = pl->m_level ? std::string(pl->m_level->m_levelName) : "level";
         int const id = pl->m_level ? static_cast<int>(pl->m_level->m_levelID.value()) : 0;
         for (auto& ch : name)
@@ -236,7 +269,7 @@ namespace ap {
         std::string const tag = fmt::format("{}_{}", name, id);
         auto result = writeWorld(*m_world, pl, dir, tag);
         if (result)
-            Log::printf("export ({}): {}", why, geode::utils::string::pathToString(result.unwrap()));
+            Log::printf("export ({}): {}", why, ap::pathText(result.unwrap()));
         else
             Log::printf("export ({}) failed: {}", why, result.unwrapErr());
     }
@@ -267,9 +300,9 @@ namespace ap {
     void SimPlanner::readLeft(PlayerObject* player, sim::PlayerLeftover& leftover) {
         leftover.valid = true;
         leftover.snapDistance = player->m_snapDistance;
-        leftover.isOnGround3 = player->m_isOnGround3;
-        leftover.maybeIsFalling = player->m_maybeIsFalling;
-        leftover.padRingRelated = player->m_padRingRelated;
+        leftover.isOnGround3 = player->m_landedSinceFlip;
+        leftover.maybeIsFalling = player->m_hasStartedFalling;
+        leftover.padRingRelated = player->m_ringJumpedSincePress;
         leftover.fallStartY = player->m_fallStartY;
         leftover.hasExtra = true;
         leftover.touchedPad = player->m_touchedPad;
@@ -289,7 +322,7 @@ namespace ap {
         m_optSync = !m_optGroups.empty();
         m_world->useModFrames(sim::kModCadence);
         m_world->camUnk322a = false;
-        m_world->startLastMaxPortalY = pl->m_gameState.m_unkUint17;
+        m_world->startLastMaxPortalY = pl->m_gameState.m_maxPortalY;
         m_world->tpRngKnown = true;
         m_world->tpRngSeed = Engine::kTpSeed;
         m_hasWorld = !m_world->objs.empty();
@@ -311,8 +344,16 @@ namespace ap {
             if (pl->m_player2) readLeft(pl->m_player2, m_p2l);
         }
         int draws = -1;
-        if (m_hasWorld) std::thread([this, &draws] { draws = freshGame().resetDraws(); }).join();
+        double resetTotalTime = 0.0;
+        if (m_hasWorld) {
+            std::thread([this, &draws, &resetTotalTime] {
+                sim::Game const g = freshGame();
+                draws = g.resetDraws();
+                resetTotalTime = g.time2;
+            }).join();
+        }
         Engine::s_simResetDraws = draws;
+        Engine::s_simResetTotalTime = resetTotalTime;
         if (pl->m_player1) {
             auto const pos = pl->m_player1->getPosition();
             std::lock_guard<std::mutex> lock(m_startMx);
@@ -368,6 +409,7 @@ namespace ap {
     // level left: stop everything and drop the world
     void SimPlanner::onLayerGone() {
         Engine::s_simResetDraws = -1;
+        Engine::s_simResetTotalTime = 0.0;
         stop();
         m_layer = nullptr;
         m_hasWorld = false;
@@ -555,7 +597,13 @@ namespace ap {
         options.minPressGap = settings.minGapTicks();
         options.horizonTicks = 0;
         options.timeLimit = settings.timeLimit > 0 ? static_cast<double>(settings.timeLimit) : 0.0;
-        options.threads = searchThreads(false);
+        ThreadPlan const plan = searchThreads(false);
+        options.threads = plan.threads;
+        options.threadChoices = plan.choices;
+        Log::printf("offline search: {} threads at most (CPU: {} logical threads, {} physical cores){}",
+                    plan.threads, std::thread::hardware_concurrency(), physicalCores(),
+                    plan.choices.empty() ? std::string()
+                                        : fmt::format(", the search measures the fastest of {}", choicesText(plan.choices)));
         sim::Game g = freshGame();
         auto progress = [this](int tick, int layer) {
             setStatus(fmt::format("Auto Pathing Tool: searching... tick {} ({:.1f} s of level), {} states", tick, tick / 240.0, layer));
@@ -1073,13 +1121,19 @@ namespace ap {
                 options.maxBeamWidth = std::max(options.beamWidth * 16, 6000);
                 options.minPressGap = settings.minGapTicks();
                 options.horizonTicks = 0;
-                options.threads = searchThreads(true);
+                ThreadPlan const plan = searchThreads(true);
+                options.threads = plan.threads;
+                options.threadChoices = plan.choices;
                 options.threadInit = lowerThreadPriority;
                 if (m_liveThreads.exchange(options.threads) != options.threads) {
                     Log::printf(
-                            "live: {} search threads (CPU: {} logical threads, {} physical cores), below the game's "
-                            "priority",
-                            options.threads, std::thread::hardware_concurrency(), physicalCores());
+                            "live: {} search threads{} (CPU: {} logical threads, {} physical cores), below the game's "
+                            "priority{}",
+                            options.threads, plan.choices.empty() ? "" : " at most", std::thread::hardware_concurrency(),
+                            physicalCores(),
+                            plan.choices.empty() ? std::string()
+                                                : fmt::format("; fastest search: the search measures the fastest of {}",
+                                                                choicesText(plan.choices)));
                 }
                 options.commitInterval = 120;
                 options.playedTicks = &m_consumed;
@@ -1145,8 +1199,8 @@ namespace ap {
                 if (result.success) {
                     publishPlan(result.inputs, true);
                     m_searchComplete = true;
-                    Log::printf("live: full plan ({} ticks, {} presses) found in {:.1f} s", result.inputs.size(),
-                                result.presses, result.stats.seconds);
+                    Log::printf("live: full plan ({} ticks, {} presses) found in {:.1f} s ({} threads in use)",
+                                result.inputs.size(), result.presses, result.stats.seconds, result.stats.threadsUsed);
                     setStatus(
                             fmt::format("Auto Pathing Tool: live - full plan to the end of the level ({} presses, "
                                         "{:.1f} s of search)",
@@ -1236,9 +1290,10 @@ namespace ap {
             if (result.success) {
                 m_phase = Phase::OfflineDone;
                 Log::printf(
-                        "search finished: {} ({:.2f} s, {} ticks simulated, {} presses, max layer {}, {} widenings)",
+                        "search finished: {} ({:.2f} s, {} ticks simulated, {} presses, max layer {}, {} widenings, {} "
+                        "threads in use)",
                         result.why, result.stats.seconds, result.stats.ticksSimulated, result.presses,
-                        result.stats.maxLayer, result.stats.widenings);
+                        result.stats.maxLayer, result.stats.widenings, result.stats.threadsUsed);
                 if (result.menuDone) {
                     setStatus(
                             fmt::format("Auto Pathing Tool: settings menu - this plan sets the settings and ends in "
@@ -1251,10 +1306,10 @@ namespace ap {
                 }
                 if (!result.menuDone && pl && pl->m_level) {
                     auto saved = m_macro.exportGDR(
-                            Mod::get()->getSaveDir() / "macros", std::string(pl->m_level->m_levelName),
+                            ap::saveDir() / "macros", std::string(pl->m_level->m_levelName),
                             static_cast<int>(pl->m_level->m_levelID.value()), Mod::get()->getVersion().toVString());
                     if (saved)
-                        Log::printf("macro saved: {}", geode::utils::string::pathToString(saved.unwrap().filename()));
+                        Log::printf("macro saved: {}", ap::pathText(saved.unwrap().filename()));
                     else
                         Log::printf("macro not saved: {}", saved.unwrapErr());
                 }

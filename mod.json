@@ -1,9 +1,9 @@
 {
-	"geode": "5.11.2",
+	"geode": "6.1.0",
 	"gd": {
-		"win": "2.2081"
+		"win": "2.2091"
 	},
-	"version": "v1.0.1",
+	"version": "v1.1.0",
 	"id": "aliaky.auto-pathing-tool",
 	"name": "Auto Pathing Tool",
 	"developer": "aliaky",
@@ -47,7 +47,7 @@
 		},
 		"key-offline": {
 			"name": "Find the whole path first",
-			"description": "In a level: the game waits while the bot searches the whole level in the simulator, then plays the path it found. Press again to stop.",
+			"description": "In a level: the game waits while the bot searches the whole level in the simulator, as fast as your CPU allows (like Fastest search), then plays the path it found. Press again to stop.",
 			"type": "keybind",
 			"default": "F4"
 		},
@@ -133,7 +133,7 @@
 		},
 		"fast-search": {
 			"name": "Fastest search",
-			"description": "Off (default): in live mode, the search uses one thread per physical core of your CPU but one, so the game keeps a whole core and stays smooth. On: it uses every logical thread but two; the search goes further ahead, but the game can lose FPS on heavy levels.",
+			"description": "Off (default): in live mode, the search uses one thread per physical core of your CPU but one, so the game keeps a whole core and stays smooth. On: it can use every logical thread but two, and while it searches it measures which thread count is really the fastest on your CPU (one per physical core but one, one per physical core, or all of them) and keeps that one, so it is never slower than Off; the game can lose FPS on heavy levels. The search of the whole path (Find the whole path first) always works this way, since the game waits for it.",
 			"type": "bool",
 			"default": false
 		},

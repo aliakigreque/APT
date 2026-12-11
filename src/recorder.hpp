@@ -26,6 +26,8 @@ namespace ap {
         void onPreReset(PlayLayer* pl);
         void onReset(PlayLayer* pl);
         void onTick(PlayLayer* pl, int step, bool lastTick);
+        // records the inputs queued for this tick
+        void onQueuedInputs(GJBaseGameLayer* layer);
         void onDeath(PlayLayer* pl, PlayerObject* player, GameObject* killer, int step);
         void onComplete(int step);
         void onLayerGone();
@@ -58,6 +60,8 @@ namespace ap {
         int m_objEvents = 0;
         std::vector<int> m_hist;
         int m_histLast = -1;
+        uint8_t m_inputBits = 0;
+        bool m_twoPlayer = false;
         bool m_histValid = false;
         // empties the input history
         void clearHistory(bool valid) {

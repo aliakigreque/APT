@@ -11,7 +11,8 @@ namespace ap::sim {
         World const& w = *g.world;
         if (!w.hasAreaEffects || !w.areaTarget[static_cast<size_t>(idx)]) return nullptr;
         AreaOff const* off = areaOffFind(g, idx);
-        if (!off || (off->dx == 0.f && off->dy == 0.f && off->rot == 0.f && !off->sclOn)) return nullptr;
+        if (!off || (off->dx == 0.f && off->dy == 0.f && off->rot == 0.f && !off->sclOn)) off = nullptr;
+        if (tl_areaRecOn) tl_areaReads.push_back(AreaRead{idx, off != nullptr, off ? *off : AreaOff{}});
         return off;
     }
 
@@ -70,7 +71,7 @@ namespace ap::sim {
             }
         }
 
-        // position of an optimized keyframe object: group offsets saved at the start of the frame
+        // returns the position of an optimized object
         void kfOptPos(Game const& g, Obj const& o, double& x, double& y) {
             auto const& kfGroups = g.world->kfOptGroups;
             PSet const* const pset = psetOf(g);
@@ -90,7 +91,17 @@ namespace ap::sim {
             y = o.posY;
             for (short gr : o.groups) {
                 auto const it = std::lower_bound(kfGroups.begin(), kfGroups.end(), gr);
-                if (it == kfGroups.end() || *it != gr) continue;
+                if (it == kfGroups.end() || *it != gr) {
+                    TrigMotion const& motion = g.trig.r().M();
+                    size_t const word = static_cast<size_t>(static_cast<unsigned short>(gr)) >> 6;
+                    if (gr < 0 || word >= motion.movedGroups.size() || !((motion.movedGroups[word] >> (gr & 63)) & 1u))
+                        continue;
+                    if (auto* off = offFind(g, gr)) {
+                        if (!o.lockX) x += off->x;
+                        y += off->y;
+                    }
+                    continue;
+                }
                 size_t const i = static_cast<size_t>(it - kfGroups.begin());
                 std::pair<double, double> offset{0.0, 0.0};
                 if (pset && bitOf(pset->groupBits, gr)) {
@@ -128,11 +139,9 @@ namespace ap::sim {
 
     }
 
-    // saves the group offsets of optimized keyframes at the start of each frame
-    void trigFrameSnap(Game& g) {
+    // saves the offsets of the groups of optimized objects
+    static void snapOptimizedOffsets(Game& g, int phase) {
         World const& w = *g.world;
-        if (w.kfOptGroups.empty() || !g.trig.on || !g.trig.h) return;
-        if (w.frameStartOf(g.tick) != g.tick) return;
         size_t const groupCount = w.kfOptGroups.size();
         if (PSet const* pset = psetOf(g)) {
             bool anyPlayer = false;
@@ -183,7 +192,8 @@ namespace ap::sim {
             WKey w;
             std::vector<std::pair<std::shared_ptr<TrigHeavy>, std::shared_ptr<TrigHeavy>>> e;
         };
-        static thread_local FM fm;
+        static thread_local FM fms[2];
+        FM& fm = fms[phase];
         if (fm.tick != g.tick || fm.w != g.world) {
             fm.tick = g.tick;
             fm.w = g.world;
@@ -197,6 +207,29 @@ namespace ap::sim {
         std::shared_ptr<TrigHeavy> const before = g.trig.h;
         g.trig.w().Mw().kfSnap = cur;
         if (fm.e.size() < 64) fm.e.emplace_back(before, g.trig.h);
+    }
+
+    // saves the optimized objects' offsets at the start of a frame
+    void trigFrameSnap(Game& g) {
+        World const& w = *g.world;
+        if (w.kfOptGroups.empty() || !g.trig.on || !g.trig.h) return;
+        if (w.frameStartOf(g.tick) != g.tick) return;
+        snapOptimizedOffsets(g, 0);
+    }
+
+    // saves the optimized objects' offsets while loading a start position
+    void trigLoadSnap(Game& g, int phase) {
+        World const& w = *g.world;
+        if (w.kfOptGroups.empty() || !g.trig.on || !g.trig.h) return;
+        snapOptimizedOffsets(g, phase);
+    }
+
+    // saves the optimized objects' offsets after the visible step
+    void trigVisibleSnap(Game& g) {
+        World const& w = *g.world;
+        if (w.kfOptGroups.empty() || !g.trig.on || !g.trig.h) return;
+        if (w.frameStartOf(g.tick + 1) != g.tick + 1) return;
+        snapOptimizedOffsets(g, 1);
     }
 
     // debug: prints the position data of an object
@@ -462,6 +495,53 @@ namespace ap::sim {
         ccy = w.cellYOf(y);
     }
 
+    // computes the area cells of an object using a hint
+    void trigAreaCellsHint(Game const& g, int idx, int& gcx, int& gcy, int& ccx, int& ccy, AreaCellsHint& hint) {
+        World const& w = *g.world;
+        if (isPO(g, idx) || tl_areaWork.owner == &g.trig) {
+            trigAreaCells(g, idx, gcx, gcy, ccx, ccy);
+            return;
+        }
+        ObjDyn const* entry = nullptr;
+        if (w.mayHaveDyn[static_cast<size_t>(idx)]) {
+            dynDep(2);
+            fyCheck(idx, 6);
+            auto const& map = g.trig.rd().objDyn;
+            if (map.mayContain(idx)) {
+                size_t const k = map.indexHint(idx, hint.dyn);
+                if (k < map.size()) entry = &map.at(k).second;
+            }
+        }
+        double storedX, storedY, x, y;
+        if (entry) {
+            storedX = entry->secX;
+            storedY = entry->secY;
+            x = entry->x;
+            y = entry->y;
+        } else {
+            groupPosCanon(g, objAt(g, idx), storedX, storedY);
+            x = storedX;
+            y = storedY;
+        }
+        gcx = World::cellOf(storedX);
+        gcy = w.cellYOf(storedY);
+        if (w.hasAreaEffects && w.areaTarget[static_cast<size_t>(idx)] && !g.trig.areaOffEmpty()) {
+            auto const& map = g.trig.areaOff();
+            if (map.mayContain(idx)) {
+                size_t const k = map.indexHint(idx, hint.off);
+                if (k < map.items.size()) {
+                    AreaOff const& off = map.items[k].second;
+                    if (!(off.dx == 0.f && off.dy == 0.f && off.rot == 0.f && !off.sclOn)) {
+                        x += static_cast<double>(off.dx);
+                        y += static_cast<double>(off.dy);
+                    }
+                }
+            }
+        }
+        ccx = World::cellOf(x);
+        ccy = w.cellYOf(y);
+    }
+
     // current scale of the object, returns true if it comes from a trigger
     bool trigScaleAbs(Game const& g, int idx, float& sx, float& sy) {
         Obj const& o = objAt(g, idx);
@@ -560,8 +640,9 @@ namespace ap::sim {
         return false;
     }
 
-    // true if one of the object's groups was ever moved
+    // true if the object was moved
     bool trigObjMoved(Game const& g, Obj const& o) {
+        if (o.linkedMove) return true;
         auto const& bits = g.trig.r().M().movedGroups;
         if (bits.empty()) return false;
         for (short gr : o.groups) {

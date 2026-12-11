@@ -178,6 +178,12 @@ namespace ap::sim {
             }
 
             if (opt.bandCost > 0) buildBands(*start.world, cues.bands);
+            for (size_t k = 0; k < start.world->objs.size(); ++k) {
+                Obj const& o = start.world->objs[k];
+                if ((o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) && o.targetGroup > 0)
+                    choiceObjs.emplace_back(o.x, static_cast<int>(k));
+            }
+            std::sort(choiceObjs.begin(), choiceObjs.end());
             if (opt.emptyCost > 0) buildEmpty(*start.world, cues.empty);
             if (opt.extentCost > 0) buildExtent(*start.world, cues.extent, 105.f);
 
@@ -327,7 +333,6 @@ namespace ap::sim {
                 if (!std::isnan(x)) playerSources[o.itemID].push_back(x);
             }
         }
-        if (playerSources.empty()) return;
         auto firstEffectX = [&](int group, float fromX) {
             float best = std::numeric_limits<float>::infinity();
             std::vector<char> seen(10000, 0);
@@ -352,7 +357,42 @@ namespace ap::sim {
             }
             return best;
         };
+        auto addZone = [&](float x0, float x1, bool choice) {
+            for (auto& z : decisionZones)
+                if (x0 <= z.x1 && x1 >= z.x0) {
+                    z.x0 = std::min(z.x0, x0);
+                    z.x1 = std::max(z.x1, x1);
+                    z.choice = z.choice || choice;
+                    return;
+                }
+            if (decisionZones.size() < 32) decisionZones.push_back(DecisionZone{x0, x1, -1, false, choice});
+        };
+        auto turnsControlsOff = [&](int group) {
+            std::vector<char> seen(10000, 0);
+            std::vector<int> todo{group};
+            for (int depth = 0; depth < 3 && !todo.empty(); ++depth) {
+                std::vector<int> next;
+                for (int g : todo) {
+                    if (g <= 0 || g >= 10000 || seen[static_cast<size_t>(g)]) continue;
+                    seen[static_cast<size_t>(g)] = 1;
+                    for (int i : w.allOfGroup(g)) {
+                        Obj const& m = w.objs[static_cast<size_t>(i)];
+                        if (m.cls != 1) continue;
+                        if (m.id == ObjId::OptionsTrigger && m.optValues >= 0 && (m.optFlags & 2) && (m.optValues & 2))
+                            return true;
+                        if (causeSpawns(m)) next.push_back(m.targetGroup);
+                    }
+                }
+                todo = std::move(next);
+            }
+            return false;
+        };
+        for (auto const& o : w.objs)
+            if ((o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) && o.targetGroup > 0 && causeSpawns(o) &&
+                turnsControlsOff(o.targetGroup))
+                addZone(o.x - kChoiceZoneBefore, o.x + 300.f, true);
         for (auto const& c : w.objs) {
+            if (playerSources.empty()) break;
             if (c.cls != 1 || c.spawnTriggered || c.touchTriggered) continue;
             bool const counter = c.id == ObjId::CountTrigger || c.id == ObjId::InstantCountTrigger;
             if (!counter && c.id != ObjId::ItemCompareTrigger) continue;
@@ -367,24 +407,15 @@ namespace ap::sim {
             float x1 = firstEffectX(c.targetGroup, c.x);
             if (c.id == ObjId::ItemCompareTrigger) x1 = std::min(x1, firstEffectX(c.centerGroup, c.x));
             if (!std::isfinite(x1) || x1 - x0 > 15000.f || x1 - x0 < 1000.f) continue;
-            x0 -= 300.f;
-            x1 += 300.f;
-            bool merged = false;
-            for (auto& z : decisionZones)
-                if (x0 <= z.x1 && x1 >= z.x0) {
-                    z.x0 = std::min(z.x0, x0);
-                    z.x1 = std::max(z.x1, x1);
-                    merged = true;
-                    break;
-                }
-            if (!merged && decisionZones.size() < 32) decisionZones.push_back(DecisionZone{x0, x1});
+            addZone(x0 - 300.f, x1 + 300.f, false);
         }
         if (debugOptions().check)
             for (auto const& z : decisionZones)
                 std::fprintf(stderr,
-                            "[decision] x %.0f .. %.0f : the inputs here decide what happens there ; the plan only "
-                            "goes past x %.0f once the search has lived past x %.0f\n",
-                            z.x0, z.x1, z.x0, z.x1);
+                            "[decision] x %.0f .. %.0f : %s ; the plan only goes past x %.0f once the search has lived "
+                            "past x %.0f%s\n",
+                            z.x0, z.x1, z.choice ? "a toggle orb here turns the controls off" : "the inputs here decide what happens there",
+                            z.x0, z.x1, z.choice ? " with the controls on" : "");
     }
 
     // updates the settled state of the decision zones: a zone is settled once the search has lived past its end
@@ -393,7 +424,7 @@ namespace ap::sim {
             if (lastLiveX < z.x0) {
                 z.settled = false;
                 z.crossTick = -1;
-            } else if (lastLiveX >= z.x1) {
+            } else if (lastLiveX >= z.x1 && (!z.choice || (!live.empty() && live[0]->g && !live[0]->g->p1.controlsDisabled))) {
                 if (z.crossTick < 0) z.crossTick = tick;
                 if (tick - z.crossTick >= kDecisionSettle) z.settled = true;
             } else if (!z.settled)
@@ -417,6 +448,10 @@ namespace ap::sim {
     // the rest of the state: checkpoints, beam ladder, kill and revisit tables, worker pool and buffers
     auto SearchRun::initState() -> void {
         hard.push_back(Checkpoint{start, start.tick, 0});
+        {
+            std::lock_guard<std::mutex> lock(g_missRectMx);
+            g_missRects.clear();
+        }
         lastLiveX = 0.f;
         rootTick = start.tick;
         beam = opt.beamWidth;
@@ -451,6 +486,18 @@ namespace ap::sim {
         zoneX1 = -1e30f;
         zoneSet = Passed{0.f, 0, 0.f, 0.f, 0};
         nThreads = opt.threads > 0 ? opt.threads : std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+        useThreads = nThreads;
+        tune = WorkerTune{};
+        for (int choice : opt.threadChoices)
+            if (choice >= 1 && choice <= nThreads) tune.choices.push_back(choice);
+        std::sort(tune.choices.begin(), tune.choices.end());
+        tune.choices.erase(std::unique(tune.choices.begin(), tune.choices.end()), tune.choices.end());
+        if (tune.choices.size() < 2) tune.choices.clear();
+        tune.wall.assign(tune.choices.size(), 0.0);
+        tune.nodes.assign(tune.choices.size(), 0);
+        tune.layers.assign(tune.choices.size(), 0);
+        tune.best = tune.choices.empty() ? 0 : static_cast<int>(tune.choices.size()) - 1;
+        res.stats.threadsUsed = tune.choices.empty() ? nThreads : tune.choices[static_cast<size_t>(tune.best)];
         killersOf.resize(static_cast<size_t>(nThreads));
         awayKillsOf.resize(static_cast<size_t>(nThreads));
         stuckKillsOf.resize(static_cast<size_t>(nThreads));
@@ -524,6 +571,7 @@ namespace ap::sim {
             pruneLayer();
             traceTracked();
             advanceTick();
+            predictMovingPortals();
             checkReplay();
             keepSoftPoint();
             publishPrefix();

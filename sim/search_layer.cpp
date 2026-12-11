@@ -2,6 +2,8 @@
 
 #include "search_internal.hpp"
 
+#include <cstring>
+
 namespace ap::sim {
     // stops when the caller cancels; in live mode, also takes back the unplayed path when the player loses an attempt
     auto SearchRun::checkCancelled() -> Flow {
@@ -127,17 +129,18 @@ namespace ap::sim {
         for (auto& v : revisitKillsOf) v.clear();
         for (auto& v : loopStartsOf) v.clear();
         for (auto& v : loopZonesOf) v.clear();
+        tuneWorkers();
         if (nThreads > 1) {
             for (size_t i = 0; i < nLive; ++i) {
                 Game const* game = live[i]->g;
                 uint64_t const hash = (game && game->trig.on && game->trig.h) ? trigHeavyHash(*game->trig.h) : static_cast<uint64_t>(i);
-                part[static_cast<size_t>((hash * 0x9e3779b97f4a7c15ull) >> 40) % static_cast<size_t>(nThreads)].push_back(i);
+                part[static_cast<size_t>((hash * 0x9e3779b97f4a7c15ull) >> 40) % static_cast<size_t>(useThreads)].push_back(i);
             }
         } else
             for (size_t i = 0; i < nLive; ++i)
                 part[live[i]->owner < static_cast<uint8_t>(nThreads) ? live[i]->owner : 0].push_back(i);
         for (int w = 0; w < nThreads; ++w) partCursor[static_cast<size_t>(w)].store(0, std::memory_order_relaxed);
-        chunk = std::max<size_t>(4, nLive / (static_cast<size_t>(nThreads) * 12));
+        chunk = std::max<size_t>(4, nLive / (static_cast<size_t>(useThreads) * 12));
     }
 
     // adds the kills the workers counted to the stats and remembers where the last kill of each kind happened
@@ -329,7 +332,7 @@ namespace ap::sim {
     // beam width of this tick: smaller when far ahead of the player in live mode, adapted to recent widenings
     auto SearchRun::chooseWidth() -> void {
         beamEff = beam;
-        if (opt.playedTicks && beam == opt.beamWidth && tick >= noReduceUntil) {
+        if (opt.playedTicks && beam == opt.beamWidth && tick >= noReduceUntil && !zoneHold && !choiceHeld) {
             int const played = opt.playedTicks->load();
             int const lead = tick - played;
             if (played > res.startTick) {
@@ -364,6 +367,11 @@ namespace ap::sim {
             if (adaptK > 0 && !liveNext.empty() && liveNext[0]->g) {
                 Player const& front = liveNext[0]->g->p1;
                 if (front.isShip || front.isBird || front.isDart || front.isSwing) inNoAdapt = true;
+                for (auto const& a : cues.attract)
+                    if (a.cone && a.x > front.x && a.x - front.x < 1500.f) {
+                        inNoAdapt = true;
+                        break;
+                    }
             }
             if (adaptK > 0 && !inNoAdapt && beam == opt.beamWidth && tick >= noReduceUntil &&
                 static_cast<int>(liveNext.size()) > adaptMin) {
@@ -401,6 +409,52 @@ namespace ap::sim {
 
     // keeps the best beam-width states, with quotas per state class and lineage so the layer stays varied
     auto SearchRun::pruneLayer() -> void {
+        if (liveNext.size() > 1) {
+            bool allOff = true;
+            for (Node* node : liveNext)
+                if (!node->g || node->span.cdFrom < 0 || node->g->tick - node->span.cdFrom < kCutsceneTicks ||
+                    (node->g->isDualMode && !node->g->p2.controlsDisabled)) {
+                    allOff = false;
+                    break;
+                }
+            if (allOff) {
+                std::sort(liveNext.begin(), liveNext.end(), [](Node* a, Node* b) { return nodeLess(*a, *b); });
+                std::vector<uint64_t> seen;
+                auto mix64 = [](uint64_t h, uint64_t v) {
+                    h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+                    h *= 0xff51afd7ed558ccdull;
+                    return h ^ (h >> 33);
+                };
+                auto bits64 = [](float f) {
+                    uint32_t u;
+                    std::memcpy(&u, &f, sizeof u);
+                    return static_cast<uint64_t>(u);
+                };
+                size_t writePos = 0;
+                static TrigHeavy const noTrig;
+                for (Node* node : liveNext) {
+                    TrigHeavy const& H = (node->g->trig.on && node->g->trig.h) ? node->g->trig.r() : noTrig;
+                    Key bare = node->key;
+                    bare.extra = 0;
+                    bool const still = node->span.held >= kCutsceneTicks;
+                    uint64_t sig = still ? 0x2545f4914f6cdd1dull : mix64(static_cast<uint64_t>(KeyHash{}(bare)), static_cast<uint64_t>(H.offCount));
+                    sig = mix64(sig, node->span.choiceSig);
+                    if (!still) {
+                        for (uint64_t bits : H.offBits) sig = mix64(sig, bits);
+                        for (uint64_t bits : H.actBits) sig = mix64(sig, bits);
+                    }
+                    sig = mix64(sig, bits64(node->g->p1.x));
+                    sig = mix64(sig, bits64(node->g->p1.y));
+                    if (std::find(seen.begin(), seen.end(), sig) != seen.end()) {
+                        node->kept = false;
+                        continue;
+                    }
+                    seen.push_back(sig);
+                    liveNext[writePos++] = node;
+                }
+                liveNext.resize(writePos);
+            }
+        }
         if (static_cast<int>(liveNext.size()) > beamEff) {
             int const maxKeep = beamEff;
 
@@ -522,6 +576,38 @@ namespace ap::sim {
             }
             if (static_cast<int>(liveNext.size()) < maxKeep)
                 liveNext.insert(liveNext.end(), variantsBuf.begin(), variantsBuf.end());
+            if (static_cast<int>(liveNext.size()) > maxKeep && maxKeep >= 16) {
+                size_t replace = static_cast<size_t>(maxKeep);
+                size_t const replaceMin = static_cast<size_t>(maxKeep - std::max(4, maxKeep / 10));
+                auto reserve = [&](auto&& sigOf) {
+                    std::vector<uint64_t> keptSigs;
+                    for (size_t i = 0; i < static_cast<size_t>(maxKeep); ++i) {
+                        uint64_t const sig = sigOf(liveNext[i]);
+                        if (std::find(keptSigs.begin(), keptSigs.end(), sig) == keptSigs.end()) keptSigs.push_back(sig);
+                    }
+                    for (size_t i = static_cast<size_t>(maxKeep); i < liveNext.size() && keptSigs.size() < 8 &&
+                        replace > replaceMin; ++i) {
+                        uint64_t const sig = sigOf(liveNext[i]);
+                        if (std::find(keptSigs.begin(), keptSigs.end(), sig) != keptSigs.end()) continue;
+                        keptSigs.push_back(sig);
+                        --replace;
+                        std::swap(liveNext[replace], liveNext[i]);
+                    }
+                };
+                reserve([&](Node const* node) {
+                    return node->g->tick - node->span.choiceTick <= kChoiceFresh && node->span.cdFrom >= 0 ? node->span.choiceSig : 0;
+                });
+                reserve([](Node const* node) {
+                    if (!node->g->trig.on || !node->g->trig.h) return uint64_t{0};
+                    TrigHeavy const& H = node->g->trig.r();
+                    uint64_t sig = 0x6c62272e07bb0142ull ^ static_cast<uint64_t>(H.offCount);
+                    for (uint64_t bits : H.offBits) {
+                        sig ^= bits + 0x9e3779b97f4a7c15ull + (sig << 6) + (sig >> 2);
+                        sig *= 0xff51afd7ed558ccdull;
+                    }
+                    return sig;
+                });
+            }
             liveNext.resize(std::min(liveNext.size(), static_cast<size_t>(maxKeep)));
         }
     }
@@ -673,7 +759,7 @@ namespace ap::sim {
         curBuckets.swap(nextBuckets);
         live.swap(liveNext);
         ++tick;
-        if (progress && (tick & 255) == 0) progress(tick, static_cast<int>(live.size()));
+        if (progress && (tick & 31) == 0) progress(tick, static_cast<int>(live.size()));
     }
 
     // debug (APSIM_CHECK >= 2): replays the best path from the start and compares it with its state
@@ -713,6 +799,19 @@ namespace ap::sim {
 
     // saves a soft restart point when the layer narrowed to one state
     auto SearchRun::keepSoftPoint() -> void {
+        if (tick % 48 == 0 && !live.empty() && live.size() <= 4) {
+            for (size_t i = 0; i < live.size(); ++i) {
+                Node const* node = live[i];
+                if (!node->g) continue;
+                bool const off = node->span.cdFrom >= 0 && node->g->tick - node->span.cdFrom >= kCutsceneTicks;
+                if (!off && !(live.size() == 1 && !revisitOn)) continue;
+                pubSnaps.push_back(PubSnap{*node->g, pathTo(static_cast<int>(i)), node->span});
+            }
+            while (pubSnaps.size() > 160) pubSnaps.pop_front();
+        }
+        if (opt.playedTicks && !live.empty() && live[0]->g && live[0]->span.cdFrom >= 0 &&
+            tick - live[0]->span.cdFrom >= kStallKeep)
+            return;
         if (live.size() == 1 && static_cast<int>(history.size()) >= 64 && tick - lastSoft >= 64 &&
             tick >= noSoftBefore) {
             makeSoft();
@@ -730,9 +829,11 @@ namespace ap::sim {
         if (opt.commitInterval > 0 && tick - lastPublishCheck >= opt.commitInterval) {
             lastPublishCheck = tick;
             int const depthAvail = tick - hard.back().tick;
-            int cut = depthAvail - opt.commitLag;
+            int lag = opt.commitLag;
+            int cut = depthAvail - lag;
             if (cut > 0) cut = std::min(cut, convergenceDepth());
             cut = std::min(cut, depthAvail - 32);
+            if (opt.playedTicks) cut = std::min(cut, choiceHoldTick() - hard.back().tick);
             if (cut > 0) publish(static_cast<size_t>(cut));
         }
         if (opt.playedTicks && (tick & 7) == 0) livePublish();

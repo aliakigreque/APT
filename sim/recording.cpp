@@ -35,6 +35,7 @@ namespace ap::sim {
                 rec.platformer = v.boolOr("platformer");
                 rec.cbs = v.boolOr("cbs");
                 rec.cos = v.boolOr("cos");
+                if (v.get("u322a")) rec.unk322a = v.intOr("u322a") != 0 ? 1 : 0;
                 rec.startX = static_cast<float>(v.numOr("startX"));
                 rec.startY = static_cast<float>(v.numOr("startY"));
                 rec.groundP1 = static_cast<float>(v.numOr("groundP1", 105.0));
@@ -87,7 +88,7 @@ namespace ap::sim {
                 rec.deathKillerId = v.intOr("killerId");
                 rec.deathX = static_cast<float>(v.numOr("x"));
                 rec.deathY = static_cast<float>(v.numOr("y"));
-                rec.deathHeld = v.get("h") ? v.intOr("h") : -1;
+                rec.deathHeld = v.get("in") ? v.intOr("in") : (v.get("h") ? v.intOr("h") : -1);
                 continue;
             }
             if (event == "complete") {
@@ -128,6 +129,7 @@ namespace ap::sim {
             row.t = v.intOr("t");
             row.p = v.intOr("p", 1);
             row.held = v.intOr("h") != 0;
+            if (v.get("in")) row.input = v.intOr("in");
             row.x = static_cast<float>(v.numOr("x"));
             row.y = static_cast<float>(v.numOr("y"));
             row.nx = static_cast<float>(v.numOr("nx"));

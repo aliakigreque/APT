@@ -13,6 +13,7 @@
 #include <cmath>
 #include <ctime>
 #include <filesystem>
+#include "paths.hpp"
 
 using namespace geode::prelude;
 
@@ -176,8 +177,8 @@ namespace ap {
         if (auto* p1 = pl->m_player1) {
             if (auto it = p1->m_holdingButtons.find(1); it != p1->m_holdingButtons.end()) held = it->second;
         }
-        m_file << fmt::format(R"({{"ev":"death","t":{},"p":{},"killer":{},"killerId":{},"x":{},"y":{},"h":{}}})" "\n", step, (player == pl->m_player2) ? 2 : 1, uid(killer), killer ? killer->m_objectID : 0,
-                                f32(player ? player->m_position.x : 0.f), f32(player ? player->m_position.y : 0.f), held ? 1 : 0);
+        m_file << fmt::format(R"({{"ev":"death","t":{},"p":{},"killer":{},"killerId":{},"x":{},"y":{},"h":{},"in":{}}})" "\n", step, (player == pl->m_player2) ? 2 : 1, uid(killer), killer ? killer->m_objectID : 0,
+                                f32(player ? player->m_position.x : 0.f), f32(player ? player->m_position.y : 0.f), held ? 1 : 0, m_inputBits & 1);
         endAttempt("death");
     }
 
@@ -201,7 +202,7 @@ namespace ap {
     void Recorder::beginAttempt(PlayLayer* pl) {
         if (!pl) return;
         ++m_attempt;
-        auto dir = Mod::get()->getSaveDir() / "recordings";
+        auto dir = ap::saveDir() / "recordings";
         std::error_code error;
         std::filesystem::create_directories(dir, error);
         m_path = dir / fmt::format("{}_{}_a{}.jsonl", levelTag(pl), m_stamp, m_attempt);
@@ -211,7 +212,7 @@ namespace ap {
         m_objEvents = 0;
         if (m_watch.candidates() == 0) m_watch.reset(pl);
         if (!m_file.is_open()) {
-            Log::printf("recording: cannot open {}", geode::utils::string::pathToString(m_path));
+            Log::printf("recording: cannot open {}", ap::pathText(m_path));
             return;
         }
         auto* p = pl->m_player1;
@@ -220,7 +221,7 @@ namespace ap {
                 R"({{"ev":"start","level":"{}","levelId":{},"attempt":{},"length":{},"dual":{},"practice":{})"
                 R"(,"platformer":{},"cbs":{},"cos":{},"startX":{},"startY":{},"groundP1":{},"gravity":{})"
                 R"(,"yStart":{},"speed":{},"vehicleSize":{},"objWin":{},"p2snap":{},"p2og3":{},"p2mf":{})"
-                R"(,"p2prr":{},"p2fsy":{},"rng":{},"gatt":{},"pitems":[{}],"ptimers":[{}]{}}})"
+                R"(,"p2prr":{},"p2fsy":{},"rng":{},"gatt":{},"u322a":{},"pitems":[{}],"ptimers":[{}]{}}})"
                 "\n",
                 pl->m_level ? safeName(std::string(pl->m_level->m_levelName)) : "",
                 pl->m_level ? static_cast<int>(pl->m_level->m_levelID.value()) : 0, m_attempt, f32(pl->m_levelLength),
@@ -228,10 +229,10 @@ namespace ap {
                 pl->m_clickOnSteps, f32(p ? p->m_position.x : 0.f), f32(p ? p->m_position.y : 0.f),
                 f32(pl->getGroundHeightForMode(0)), f64(p ? p->m_gravity : 0.0), f64(p ? p->m_yStart : 0.0),
                 f32(p ? p->m_playerSpeed : 0.f), f32(p ? p->m_vehicleSize : 1.f), kObjWindow,
-                f64(p2 ? p2->m_snapDistance : 0.0), p2 ? static_cast<int>(p2->m_isOnGround3) : 0,
-                p2 ? static_cast<int>(p2->m_maybeIsFalling) : 0, p2 ? static_cast<int>(p2->m_padRingRelated) : 0,
+                f64(p2 ? p2->m_snapDistance : 0.0), p2 ? static_cast<int>(p2->m_landedSinceFlip) : 0,
+                p2 ? static_cast<int>(p2->m_hasStartedFalling) : 0, p2 ? static_cast<int>(p2->m_ringJumpedSincePress) : 0,
                 f32(p2 ? p2->m_fallStartY : 0.f), static_cast<uint32_t>(Engine::rng()), pl->m_attempts,
-                persistItems(pl), persistTimers(pl),
+                pl->m_unk322a ? 1 : 0, persistItems(pl), persistTimers(pl),
                 (m_hasRng0 ? fmt::format(R"(,"rng0":{})", static_cast<uint32_t>(m_rng0)) : std::string()) +
                         fmt::format(R"(,"mp":{})", (Engine::get().playing() || ap::SimPlanner::get().phase() == ap::SimPlanner::Phase::Live) ? 1 : 0) +
                         fmt::format(R"(,"rngs":{})", static_cast<uint32_t>(Engine::attemptSeed(pl))) +
@@ -248,7 +249,20 @@ namespace ap {
         m_file.close();
         ++m_files;
         m_totalRows += m_rows;
-        Log::printf("recording: {} ticks -> {} ({})", m_rows, geode::utils::string::pathToString(m_path.filename()), why);
+        Log::printf("recording: {} ticks -> {} ({})", m_rows, ap::pathText(m_path.filename()), why);
+    }
+
+    // records the inputs queued for this tick
+    void Recorder::onQueuedInputs(GJBaseGameLayer* layer) {
+        auto* pl = PlayLayer::get();
+        if (!pl || layer != static_cast<GJBaseGameLayer*>(pl)) return;
+        m_twoPlayer = pl->m_levelSettings && pl->m_levelSettings->m_twoPlayerMode;
+        bool const flip = m_twoPlayer && GameManager::sharedState()->getGameVariable("0010");
+        for (auto const& command : layer->m_queuedButtons) {
+            if (command.m_button != PlayerButton::Jump) continue;
+            uint8_t const bit = (m_twoPlayer && command.m_isPlayer2 != flip) ? 2 : 1;
+            m_inputBits = command.m_isPush ? static_cast<uint8_t>(m_inputBits | bit) : static_cast<uint8_t>(m_inputBits & ~bit);
+        }
     }
 
     // tracks the inputs, then writes the player lines and the moved objects of this tick
@@ -295,9 +309,9 @@ namespace ap {
             if (value) flags |= (1u << index);
         };
         bit(p->m_isOnGround, 0);
-        bit(p->m_isOnGround2, 1);
-        bit(p->m_isOnGround3, 2);
-        bit(p->m_isOnGround4, 3);
+        bit(p->m_touchingGround, 1);
+        bit(p->m_landedSinceFlip, 2);
+        bit(p->m_wasTouchingGround, 3);
         bit(p->m_isOnSlope, 4);
         bit(p->m_wasOnSlope, 5);
         bit(p->m_isUpsideDown, 6);
@@ -309,11 +323,11 @@ namespace ap {
         bit(p->m_wasJumpBuffered, 12);
         bit(p->m_touchedRing, 13);
         bit(p->m_touchedPad, 14);
-        bit(p->m_maybeIsBoosted, 15);
+        bit(p->m_isRising, 15);
         bit(p->m_isLocked, 16);
         bit(p->m_isSliding, 17);
         bit(p->m_isDead, 18);
-        bit(p->m_ringJumpRelated, 19);
+        bit(p->m_usedRingThisStep, 19);
         bit(p->m_hasEverJumped, 20);
         bit(p->m_isGoingLeft, 21);
         bit(p->m_isSideways, 22);
@@ -321,9 +335,9 @@ namespace ap {
         bit(p->m_touchedCustomRing, 24);
         bit(p->m_touchedGravityPortal, 25);
         bit(p->m_isCollidingWithSlope, 26);
-        bit(p->m_stateRingJump2, 27);
-        bit(p->m_padRingRelated, 28);
-        bit(p->m_maybeIsFalling, 29);
+        bit(p->m_statePreJump, 27);
+        bit(p->m_ringJumpedSincePress, 28);
+        bit(p->m_hasStartedFalling, 29);
         bit(p->m_isCurrentSlopeTop, 30);
         bit(p->m_hasEverHitRing, 31);
 
@@ -335,7 +349,7 @@ namespace ap {
                 R"(,"clmx":{},"crmx":{},"lap":{},"gyv":{},"csyv":{},"tw":{},"ta":{},"dual":{},"hb":{},"pw":{})"
                 R"(,"ph":{},"rs":{},"aos":{},"fsy":{},"lpx":{},"lpy":{},"ci":{},"so":{},"sna":{},"shh":{})"
                 R"(,"sfg":{},"sds":{},"ucol":[{},{},{},{}],"unk":[{},{}],"ia":{},"rj":{},"cz":{},"coy":{},"cs":{})"
-                R"(,"pmin":{},"pmax":{},"zc":{},"cam":[{},{},{},{},{},{},{},{}],"rng":{},"lt":{}}})"
+                R"(,"pmin":{},"pmax":{},"zc":{},"cam":[{},{},{},{},{},{},{},{}],"rng":{},"lt":{},"in":{}}})"
                 "\n",
                 step, which, held ? 1 : 0, f32(p->m_position.x), f32(p->m_position.y), f32(pos.x), f32(pos.y),
                 f32(p->getRotation()), f64(p->m_yVelocity), f32(p->m_playerSpeed), f64(p->m_speedMultiplier),
@@ -351,24 +365,25 @@ namespace ap {
                 f32(p->m_rotationSpeed), f64(p->m_accelerationOrSpeed), f32(p->m_fallStartY), f32(p->m_lastPortalPos.x),
                 f32(p->m_lastPortalPos.y), pl->m_gameState.m_commandIndex, p->m_stateOnGround, p->m_stateNoAutoJump,
                 p->m_stateHitHead, p->m_stateFlipGravity, p->m_stateDartSlide, p->m_lastCollisionBottom,
-                p->m_lastCollisionTop, p->m_lastCollisionLeft, p->m_lastCollisionRight, p->m_unk50C, p->m_unk510,
-                p->m_isAccelerating ? 1 : 0, p->m_ringJumpRelated ? 1 : 0, f32(pl->m_gameState.m_cameraZoom),
+                p->m_lastCollisionTop, p->m_lastCollisionLeft, p->m_lastCollisionRight, p->m_prevCollisionBottom, p->m_prevCollisionTop,
+                p->m_isAccelerating ? 1 : 0, p->m_usedRingThisStep ? 1 : 0, f32(pl->m_gameState.m_cameraZoom),
                 f32(pl->m_gameState.m_cameraOffset.y),
-                (pl->m_gameState.m_unkPoint17.y != 0.f && !pl->m_gameState.m_unkBool1) ? 1 : 0,
+                (pl->m_gameState.m_staticCameraActive.y != 0.f && !pl->m_gameState.m_dualStaticCamera) ? 1 : 0,
                 f32(pl->getMinPortalY()), f32(pl->getMaxPortalY()),
                 pl->m_gameState.m_cameraZoom != pl->m_gameState.m_targetCameraZoom ? 1 : 0,
                 f32(pl->m_gameState.m_cameraPosition.x), f32(pl->m_gameState.m_cameraPosition.y),
                 f32(pl->m_gameState.m_cameraStepDiff.x), f32(pl->m_gameState.m_cameraStepDiff.y),
-                f32(pl->m_gameState.m_cameraOffset.x), f32(pl->m_gameState.m_unkPoint17.x),
-                f32(pl->m_gameState.m_unkPoint17.y), f32(pl->m_gameState.m_cameraAngle),
-                static_cast<uint32_t>(Engine::rng()), lastTick ? 1 : 0);
+                f32(pl->m_gameState.m_cameraOffset.x), f32(pl->m_gameState.m_staticCameraActive.x),
+                f32(pl->m_gameState.m_staticCameraActive.y), f32(pl->m_gameState.m_cameraAngle),
+                static_cast<uint32_t>(Engine::rng()), lastTick ? 1 : 0,
+                (which == 2 && m_twoPlayer) ? ((m_inputBits >> 1) & 1) : (m_inputBits & 1));
     }
 
     // exports the level objects once per level
     void Recorder::dumpLevel(PlayLayer* pl) {
         if (m_levelDumped || !pl || !pl->m_objects) return;
         m_levelDumped = true;
-        auto dir = Mod::get()->getSaveDir() / "levels";
+        auto dir = ap::saveDir() / "levels";
         auto const tag = levelTag(pl);
         sim::World world = buildWorld(pl);
         auto result = writeWorld(world, pl, dir, tag);

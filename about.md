@@ -10,7 +10,7 @@ The mod is free. If it saves you a few hundred attempts, you can support it on
 
 ## Requirements
 
-- Geometry Dash **2.2081** on Windows, with Geode **5.11.2**.
+- Geometry Dash **2.2091** on Windows, with Geode **6.1.0**.
 - A kinda good computer
 
 ## Keys
@@ -40,6 +40,10 @@ messages in game always show the keys you chose.
 
 - **F7 - Record the game (bug reports).** Writes the exact player state tick by tick in `recordings/` and the level in
   `levels/`. Attach these files to a bug report.
+
+Start positions work: everything starts from the start position the game uses (a start position switcher too), with
+the triggers before it loaded the same way as the game. When the bot plays or records from a start position, every
+attempt loads up to it again instead of reusing the first one.
 
 ## Progress and leaderboards
 

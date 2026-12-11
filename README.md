@@ -2,7 +2,7 @@
 
 Free download : https://github.com/aliakigreque/APT/releases/latest/download/aliaky.auto-pathing-tool.geode
 
-A free Geode mod for Geometry Dash 2.2081 (Windows) that finds by itself how to beat a level. It simulates the game's
+A free Geode mod for Geometry Dash 2.2091 (Windows) that finds by itself how to beat a level. It simulates the game's
 physics, searches the simulation for the clicks that beat the level, and plays them in the real game. A tick by tick
 path editor (F3) lets you correct the bot and let it go on from there.
 
@@ -10,21 +10,12 @@ How to use it: [about.md](about.md). Changes: [changelog.md](changelog.md).
 
 ## Installation
 
-### Go back to GD 2.2081 (skip if you're already on it)
-Save your data to the cloud first: Settings > Account > Save.
-Type steam://open/console in your browser's address bar and let it open Steam.
-In the Steam console, enter:
-download_depot 322170 322171 3816559102876907245
+### Update GD to 2.2091
+The mod is made for the current Steam version of the game (2.2091). If you had blocked Steam updates to stay on
+2.2081: in C:\Program Files (x86)\Steam\steamapps, right click appmanifest_322170.acf > Properties > untick
+Read-only > OK, then let Steam update the game (or use Verify integrity of game files).
 
-Wait for the download to finish (if you get a permission error, run Steam as administrator).
-Copy everything from
-C:\Program Files (x86)\Steam\steamapps\content\app_322170\depot_322171
-into
-C:\Program Files (x86)\Steam\steamapps\common\Geometry Dash
-and replace the existing files.
-To stop Steam from updating the game: in C:\Program Files (x86)\Steam\steamapps, right click appmanifest_322170.acf > Properties > tick Read-only > OK.
-
-### Install Geode 5.11.2
+### Install Geode 6.1.0
 Use the installer from https://geode-sdk.org/, then launch the game once.
 
 ### Install the mod
@@ -35,9 +26,6 @@ and restart the game. Open a level and press F1 to open the menu.
 ### Good to know
 • Don't use other mods that change the physics or the inputs at the same time (TPS bypass, Click Between Frames, speedhack, noclip, other bots).
 
-• To get the latest GD back later: untick Read-only, then use Verify integrity of game files in Steam.
-
-The paths above are for a default Steam install.
 Questions or problems? Feel free to join the Discord server!
 
 ## Terms and conditions

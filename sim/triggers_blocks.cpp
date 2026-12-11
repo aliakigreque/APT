@@ -694,6 +694,7 @@ namespace ap::sim {
                         ch, (g.reversedChannels.contains(ch)) ? " reversed" : "", cursor - 1, o.uid, o.id, o.startX, o.startY, px, py);
             }
             if (!trigGroupDisabled(g, o)) triggerObject(g, idx, 0);
+            if (T.spawnAbuse) break;
         }
         tl_memoComp = false;
         if (!tl_sideEffect && !tl_pHit && memoActive) memoCommit(key, T, keysBefore, fullBefore);
@@ -770,9 +771,9 @@ namespace ap::sim {
     }
 
     // end of trigger tick: collision exits, player y history, camera tweens, mirror, timewarp
-    void trigEndTick(Game& g, double dtSec) {
+    void trigEndTick(Game& g, double dtSec, bool collisionExits, bool yHistory, bool timeWarp) {
         TrigState& T = g.trig;
-        for (size_t i = 0; i < T.collided.items.size();) {
+        for (size_t i = 0; collisionExits && i < T.collided.items.size();) {
             auto e = T.collided.items[i];
             if (e.second) {
                 ++i;
@@ -785,7 +786,8 @@ namespace ap::sim {
             handleObjectCollision(g, false, a, b);
             i = 0;
         }
-        if (g.world && (g.world->fyDelayAlways || !g.world->fyDelayX.empty())) {
+        if (!yHistory) {
+        } else if (g.world && (g.world->fyDelayAlways || !g.world->fyDelayX.empty())) {
             T.yHistAcc += static_cast<float>(dtSec);
             if (0.01f <= T.yHistAcc) {
                 T.yHistAcc -= 0.01f;
@@ -856,7 +858,7 @@ namespace ap::sim {
             g.mirrorDir = -1.f;
         else if (g.mirrorT == 0.f)
             g.mirrorDir = 1.f;
-        if (0.f < T.queuedTimeWarp) {
+        if (timeWarp && 0.f < T.queuedTimeWarp) {
             float v = T.queuedTimeWarp;
             if (2.f <= v) v = 2.f;
             if (!(0.1f <= v)) v = 0.1f;

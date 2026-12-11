@@ -7,6 +7,7 @@
 #include "log.hpp"
 #include "settings.hpp"
 #include "simplanner.hpp"
+#include "paths.hpp"
 
 using namespace geode::prelude;
 
@@ -88,9 +89,9 @@ namespace ap {
         int const percent = pl->m_player1 ? static_cast<int>(pl->m_player1->getPositionX() / length * 100.f) : 0;
         std::string const levelName = pl->m_level ? std::string(pl->m_level->m_levelName) : "level";
         int const levelId = pl->m_level ? static_cast<int>(pl->m_level->m_levelID.value()) : 0;
-        auto result = SimPlanner::get().macro().exportGDR(Mod::get()->getSaveDir() / "macros", levelName, levelId, Mod::get()->getVersion().toVString(), fmt::format("_death_{}pct", std::clamp(percent, 0, 100)));
+        auto result = SimPlanner::get().macro().exportGDR(ap::saveDir() / "macros", levelName, levelId, Mod::get()->getVersion().toVString(), fmt::format("_death_{}pct", std::clamp(percent, 0, 100)));
         if (result) {
-            Log::printf("recorded attempt saved on death: {}", geode::utils::string::pathToString(result.unwrap()));
+            Log::printf("recorded attempt saved on death: {}", ap::pathText(result.unwrap()));
             Notification::create(fmt::format("Auto Pathing Tool: attempt saved ({}%, macros/)", percent), NotificationIcon::Success)->show();
         }
     }

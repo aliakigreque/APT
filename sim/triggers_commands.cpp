@@ -466,49 +466,9 @@ namespace ap::sim {
 
         // rotateTargetAngle of the game: rotation that turns the target toward the aim, clamped by min / max objects
         float rotateTargetAngle(Game& g, Obj const& trig, int center, int target, int aim, int mnx, int mny, int mxx, int mxy) {
-            Point const centerPos = refPos(g, center);
-            Point aimPos = refPos(g, aim);
-            float current;
-            if (center == target)
-                current = refRot(g, target);
-            else {
-                Point const targetPos = refPos(g, target);
-                float const dx = targetPos.x - centerPos.x;
-                float const dy = targetPos.y - centerPos.y;
-                float const len = std::sqrt(dx * dx + dy * dy);
-                if (0.01 <= static_cast<double>(len))
-                    current = 90.f - std::atan2(dy, dx) * 57.29578f;
-                else
-                    current = refRot(g, target);
-            }
-            float wanted = 0.f;
-            if (center != aim) {
-                if (!trig.tf(Obj::TF_UseMoveTarget))
-                    wanted = refRot(g, aim);
-                else {
-                    if (mnx != kRefNone) {
-                        float const bound = refPos(g, mnx).x;
-                        if (aimPos.x < bound) aimPos.x = bound;
-                    }
-                    if (mny != kRefNone) {
-                        float const bound = refPos(g, mny).y;
-                        if (aimPos.y < bound) aimPos.y = bound;
-                    }
-                    if (mxx != kRefNone) {
-                        float const bound = refPos(g, mxx).x;
-                        if (bound < aimPos.x) aimPos.x = bound;
-                    }
-                    if (mxy != kRefNone) {
-                        float const bound = refPos(g, mxy).y;
-                        if (bound < aimPos.y) aimPos.y = bound;
-                    }
-                    float const dx = aimPos.x - centerPos.x;
-                    float const dy = aimPos.y - centerPos.y;
-                    float const len = std::sqrt(dx * dx + dy * dy);
-                    if (0.01 <= static_cast<double>(len)) wanted = 90.f - std::atan2(dy, dx) * 57.29578f;
-                }
-            }
-            return wrapAngle((wanted - current) + trig.rotOffset, 180.f);
+            return rotateTargetAngleWith(
+                    trig, center, target, aim, mnx, mny, mxx, mxy, [&g](int ref) { return refPos(g, ref); },
+                    [&g](int ref) { return refRot(g, ref); });
         }
 
         // triggerDynamicRotateCommand of the game: center, target and aim resolved now, in that order
@@ -707,10 +667,12 @@ namespace ap::sim {
             }
             if (anyDynInGroup(g, o.targetGroup)) {
                 dynDep(2);
-                for (auto& e : g.trig.wd().objDyn) {
-                    Obj const& member = objAt(g, e.first);
+                auto& dynMap = g.trig.wd().objDyn;
+                for (size_t k = 0; k < dynMap.size(); ++k) {
+                    Obj const& member = objAt(g, dynMap.keyAt(k));
                     for (short gr : member.groups)
                         if (gr == o.targetGroup) {
+                            auto& e = dynMap.mut(k);
                             fyCheck(e.first, 5);
                             e.second.lastX = static_cast<float>(e.second.x);
                             e.second.lastY = static_cast<float>(e.second.y);

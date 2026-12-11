@@ -17,7 +17,7 @@ namespace ap {
 
         s.m_rotateObjectsRelated = p->m_rotateObjectsRelated;
         s.m_playerFollowFloats = p->m_playerFollowFloats;
-        s.m_ringRelatedSet = p->m_ringRelatedSet;
+        s.m_usedRings = p->m_usedRings;
         s.m_touchedRings = p->m_touchedRings;
         s.touchingRings.clear();
         if (p->m_touchingRings) {
@@ -45,7 +45,7 @@ namespace ap {
 
         p->m_rotateObjectsRelated = s.m_rotateObjectsRelated;
         p->m_playerFollowFloats = s.m_playerFollowFloats;
-        p->m_ringRelatedSet = s.m_ringRelatedSet;
+        p->m_usedRings = s.m_usedRings;
         p->m_touchedRings = s.m_touchedRings;
         if (p->m_touchingRings) {
             p->m_touchingRings->removeAllObjects();

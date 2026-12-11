@@ -1,3 +1,11 @@
+# v1.1.0
+- Updated for Geometry Dash 2.2091 and Geode 6.1.0 (2.2081 is no longer supported).
+- Levels fixed : Orbit (kinda), harvester, Sawdust and more.
+- The simulator follows the 2.2091 changes: timers that ignore time warp, timers with a speed other than 1, and group parents.
+- Simulator fixes: optimized objects, linked objects of area and advanced follow triggers, player groups, and the start camera rules of an attempt.
+- The new start options of 2.209 (vertical speed, start group, mirror, free mode, player 2 group) and the spawn limit are simulated.
+- Start positions: the bot, the search and the recordings start from the start position the game uses (a start position switcher works too).
+
 # v1.0.1
 - Level fixed : LIMBO, flamewall, Pixelated Kisses, forest of spikes, bell, green bullet, mystic and more.
 - The search can now detect far counters that turn obstacle on.

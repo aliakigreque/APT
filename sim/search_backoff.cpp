@@ -7,14 +7,28 @@ namespace ap::sim {
     // every state died: learns why (kills, traps, missed portals, items) and restarts wider or from an earlier point
     auto SearchRun::backOff() -> Flow {
         if (liveNext.empty()) {
+            if (Flow const flow = learnDeadChoice(); flow != Flow::Next) return flow;
             allowKilledZones();
             checkDeadPortals();
             findLoopImpasse();
             findTrapImpasse();
+            if (Flow const flow = learnSpeedAtDeadEnd(); flow != Flow::Next) return flow;
             if (Flow const flow = retryNominalBeam(); flow != Flow::Next) return flow;
             if (Flow const flow = restartBeforeTrap(); flow != Flow::Next) return flow;
             if (Flow const flow = learnCounterGoals(); flow != Flow::Next) return flow;
+            if (Flow const flow = learnTouchAvoid(); flow != Flow::Next) return flow;
             if (Flow const flow = learnItemTargets(); flow != Flow::Next) return flow;
+            {
+                deadEndsHere = 0;
+                for (auto& e : deadEndsAt)
+                    if (std::abs(e.first - tick) <= 48) deadEndsHere = ++e.second;
+                if (deadEndsHere == 0) {
+                    deadEndsAt.emplace_back(tick, 1);
+                    deadEndsHere = 1;
+                }
+            }
+            if (Flow const flow = learnOrbsOptional(); flow != Flow::Next) return flow;
+            if (Flow const flow = learnTeleports(); flow != Flow::Next) return flow;
             if (Flow const flow = learnRingGoals(); flow != Flow::Next) return flow;
             pickRung();
             learnPortalGoals();
@@ -96,8 +110,21 @@ namespace ap::sim {
         if (tick - lastAwayKillTick <= 480 && cues.presence.ok()) {
             bool covered = false;
             bool extended = false;
+            bool chained = false;
             float const killX = std::max(lastAwayKillX, lastLiveX);
-            for (auto& z : awayZones)
+            for (auto const& z : awayZones)
+                if (lastLiveX > z.second && lastLiveX <= z.second + kAwayChainGap && killX + 150.f > z.second) {
+                    covered = true;
+                    chained = true;
+                    if (debugOptions().check)
+                        std::fprintf(stderr,
+                                    "[off-level] tick %d (x~%.0f) : dead end again right after the relaxed zone "
+                                    "ending at x %.0f ; not relaxed further\n",
+                                    tick, lastLiveX, z.second);
+                    break;
+                }
+            for (auto& z : awayZones) {
+                if (covered) break;
                 if (lastLiveX >= z.first && lastLiveX <= z.second) {
                     if (killX + 150.f > z.second) {
                         z.second = killX + 900.f;
@@ -106,7 +133,8 @@ namespace ap::sim {
                     covered = true;
                     break;
                 }
-                if (covered && !extended) {
+            }
+            if (covered && !extended && !chained) {
                 size_t nDead = 0;
                 size_t nAway = 0;
                 for (auto const& v : killersOf)
@@ -390,8 +418,7 @@ namespace ap::sim {
         }
     }
 
-    // keeps the furthest path; in live mode, a dead end just after the beam was reduced retries at the nominal
-    // beam first
+    // keeps the furthest path; in live mode, a dead end just after the beam was reduced retries at the nominal beam first
     auto SearchRun::retryNominalBeam() -> Flow {
         if (static_cast<size_t>(tick - res.startTick) + 1 > furthest.size()) furthest = pathTo(bestOf(false));
         if (opt.playedTicks && lastReducedTick >= tick - 240 && tick >= noReduceUntil && !trapImpasse) {
@@ -747,6 +774,242 @@ namespace ap::sim {
         return Flow::Next;
     }
 
+    // learns the toggle orb choice that caused a stalemate and restarts before it
+    auto SearchRun::learnDeadChoice() -> Flow {
+        static bool const dbg = debugOptions().check != 0;
+        size_t nDead = 0;
+        size_t nStall = 0;
+        for (auto const& v : killersOf)
+            for (int u : v) {
+                ++nDead;
+                if (u == kStallKiller) ++nStall;
+            }
+        for (auto& choice : deadChoices) {
+            if (choice.off || tick < choice.tick - kStallKeep || tick > choice.tick + 600) continue;
+            if (++choice.fails < kChoiceTries) continue;
+            choice.off = true;
+            if (dbg)
+                std::fprintf(stderr, "[choice] tick %d : learned toggle orbs of group %d (x %.0f..%.0f) cannot be avoided ; given up\n", tick, choice.group, choice.x0, choice.x1);
+        }
+        if (nDead == 0 || nStall * 2 < nDead || live.empty() || !start.trig.on) return Flow::Next;
+        int const bestIdx = bestOf(false);
+        if (bestIdx < 0 || !live[static_cast<size_t>(bestIdx)]->g) return Flow::Next;
+        int const cdFrom = live[static_cast<size_t>(bestIdx)]->span.cdFrom;
+        if (cdFrom < 0 || deadChoices.size() >= static_cast<size_t>(kMaxDeadChoices)) {
+            if (dbg) std::fprintf(stderr, "[choice] tick %d : stalemate, nothing learned (%s)\n", tick, cdFrom < 0 ? "no stretch without controls" : "enough choices learned");
+            return Flow::Next;
+        }
+        size_t hardIdx = 0;
+        for (size_t k = 0; k < hard.size(); ++k) {
+            if (hard[k].tick >= cdFrom) break;
+            hardIdx = k;
+            if (hard[k].tick >= cdFrom - kStallKeep) break;
+        }
+        std::vector<uint8_t> acts(inputs.begin() + static_cast<long>(std::min(hard[hardIdx].inputsLen, inputs.size())), inputs.end());
+        {
+            std::vector<uint8_t> const tl = tailTo(bestIdx);
+            acts.insert(acts.end(), tl.begin(), tl.end());
+        }
+        Game g = hard[hardIdx].g;
+        World const& world = *start.world;
+        auto isChoiceObj = [](Obj const& o) { return (o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) && o.targetGroup > 0; };
+        auto modeOf = [](Obj const& o) { return o.ringSpawnOnly ? 2 : (o.tf(Obj::TF_ActivateGroup) ? 1 : 0); };
+        std::vector<int> cands;
+        for (size_t i = 0; i < world.objs.size(); ++i) {
+            Obj const& o = world.objs[i];
+            if (!isChoiceObj(o)) continue;
+            auto const* state = g.osFind(static_cast<int>(i));
+            if (state && state->activated) continue;
+            cands.push_back(static_cast<int>(i));
+        }
+        struct Take {
+            int idx;
+            int tick;
+        };
+        std::vector<Take> taken;
+        std::vector<char> wasTaken(cands.size(), 0);
+        for (uint8_t act : acts) {
+            if (g.tick >= cdFrom || g.died) break;
+            stepTick(g, act);
+            for (size_t j = 0; j < cands.size(); ++j) {
+                if (wasTaken[j]) continue;
+                Obj const& o = world.objs[static_cast<size_t>(cands[j])];
+                if (o.rect.maxX() < g.p1.x - 300.f || o.rect.x > g.p1.x + 300.f) continue;
+                if (auto const* state = g.osFind(cands[j]); state && state->activated) {
+                    wasTaken[j] = 1;
+                    taken.push_back(Take{cands[j], g.tick});
+                }
+            }
+        }
+        int pick = -1;
+        for (size_t j = taken.size(); j-- > 0 && pick < 0;) {
+            Obj const& o = world.objs[static_cast<size_t>(taken[j].idx)];
+            bool known = false;
+            for (auto const& choice : deadChoices)
+                if (choice.group == o.targetGroup && choice.mode == modeOf(o) && o.rect.x >= choice.x0 - 1.f && o.rect.x <= choice.x1 + 1.f) {
+                    known = true;
+                    break;
+                }
+            if (!known) pick = static_cast<int>(j);
+        }
+        if (pick < 0 || taken[static_cast<size_t>(pick)].tick <= hard.front().tick) {
+            if (dbg) std::fprintf(stderr, "[choice] tick %d : stalemate (controls off since tick %d), no toggle orb to learn on the best path since tick %d\n", tick, cdFrom, hard[hardIdx].tick);
+            return Flow::Next;
+        }
+        Take const take = taken[static_cast<size_t>(pick)];
+        Obj const& picked = world.objs[static_cast<size_t>(take.idx)];
+        DeadChoice choice;
+        choice.group = picked.targetGroup;
+        choice.mode = modeOf(picked);
+        choice.tick = take.tick;
+        choice.x0 = picked.rect.x;
+        choice.x1 = picked.rect.maxX();
+        for (size_t i = 0; i < world.objs.size(); ++i) {
+            Obj const& o = world.objs[i];
+            if (!isChoiceObj(o) || o.targetGroup != choice.group || modeOf(o) != choice.mode || std::fabs(o.rect.x - picked.rect.x) > 1200.f) continue;
+            choice.orbs.push_back(static_cast<int>(i));
+            choice.x0 = std::min(choice.x0, o.rect.x);
+            choice.x1 = std::max(choice.x1, o.rect.maxX());
+        }
+        if (dbg)
+            std::fprintf(stderr, "[choice] tick %d : stalemate (controls off since tick %d, %zu of %zu states) ; toggle orb uid %d (x %.0f y %.0f, used at tick %d, group %d) and %zu orb(s) of the same group lead to it - a lineage using one is dropped ; restart from before tick %d\n",
+                        tick, cdFrom, nStall, nDead, picked.uid, picked.x, picked.y, take.tick, choice.group, choice.orbs.size() - 1, take.tick - 240);
+        deadChoices.push_back(std::move(choice));
+        int const before = take.tick - 240;
+        while (!soft.empty() && soft.back().tick > before) {
+            soft.pop_back();
+            ++res.stats.softRestarts;
+        }
+        if (soft.empty())
+            while (hard.size() > 1 && hard.back().tick > before) {
+                hard.pop_back();
+                ++res.stats.hardPops;
+                inputs.resize(hard.back().inputsLen);
+                if (opt.onPrefix) opt.onPrefix(inputs);
+            }
+        bool const held = zoneHold || choiceHeld;
+        beam = opt.playedTicks && !held ? opt.beamWidth : std::min(opt.maxBeamWidth, opt.beamWidth * 4);
+        widenedAtTick = tick;
+        spotTick = tick;
+        if (!soft.empty())
+            restartFromSoft(soft.back());
+        else
+            restartFrom(hard.back().g, hard.back().tick, {}, hard.back().span);
+        tick = rootTick;
+        ladderRoot = rootTick;
+        lastPublishCheck = tick;
+        lastSoft = tick;
+        prevMinDebt = -1;
+        prevMinSDebt = -1;
+        return Flow::Continue;
+    }
+
+    // learns the touch trigger that armed the killers and restarts before it
+    auto SearchRun::learnTouchAvoid() -> Flow {
+        static bool const dbg = debugOptions().check != 0;
+        if (!start.trig.on || live.empty() || !live[0]->g || start.world->platformer) return Flow::Next;
+        World const& w = *start.world;
+        float const frontX = lastLiveX;
+        std::map<int, int> hist;
+        int total = 0;
+        int byAvoid = 0;
+        for (auto const& v : killersOf)
+            for (int u : v) {
+                ++hist[u];
+                ++total;
+                if (u == kAvoidTouchKiller) ++byAvoid;
+            }
+        if (total == 0) return Flow::Next;
+        if (byAvoid * 2 >= total)
+            for (auto& avoid : avoidTouches) {
+                if (avoid.off || std::fabs(avoid.x - frontX) > 900.f) continue;
+                if (++avoid.fails < 3) continue;
+                avoid.off = true;
+                if (dbg) std::fprintf(stderr, "[touch-avoid] tick %d (x~%.0f) : touch trigger uid %d (x %.0f) cannot be avoided ; given up\n", tick, frontX, w.objs[static_cast<size_t>(avoid.idx)].uid, avoid.x);
+            }
+        if (avoidTouches.size() >= static_cast<size_t>(kMaxAvoidTouches)) return Flow::Next;
+        Game const& bestGame = *live[0]->g;
+        causeIx.build(w);
+        std::vector<short> killerGroups;
+        for (auto const& e : hist) {
+            if (e.first <= 0 || e.second * 10 < total) continue;
+            int const killerIdx = w.indexOfUid(e.first);
+            if (killerIdx < 0) continue;
+            for (short group : w.objs[static_cast<size_t>(killerIdx)].groups)
+                if (group > 0 && group < 10000 && std::find(killerGroups.begin(), killerGroups.end(), group) == killerGroups.end())
+                    killerGroups.push_back(group);
+        }
+        std::vector<int> found;
+        std::vector<int> seen;
+        auto walkUp = [&](auto&& self, int i, int depth) -> void {
+            if (depth > 5 || std::find(seen.begin(), seen.end(), i) != seen.end()) return;
+            seen.push_back(i);
+            Obj const& o = w.objs[static_cast<size_t>(i)];
+            if (o.cls == 1 && o.touchTriggered) {
+                if (o.x < frontX && o.x > frontX - 9000.f && trigActivatedBit(bestGame, i) &&
+                    std::find(found.begin(), found.end(), i) == found.end())
+                    found.push_back(i);
+                return;
+            }
+            if (!o.spawnTriggered) return;
+            for (short group : o.groups) {
+                if (group <= 0 || group >= 10000) continue;
+                for (int s : causeIx.byTarget[static_cast<size_t>(group)]) {
+                    Obj const& spawner = w.objs[static_cast<size_t>(s)];
+                    if (spawner.id == ObjId::SpawnTrigger && spawner.cls == 1) self(self, s, depth + 1);
+                }
+            }
+        };
+        for (short killer : killerGroups)
+            for (int a : causeIx.byTarget[static_cast<size_t>(killer)]) {
+                Obj const& o = w.objs[static_cast<size_t>(a)];
+                if (o.cls != 1 || o.id != ObjId::ToggleTrigger || !causeActivates(o)) continue;
+                walkUp(walkUp, a, 0);
+            }
+        float minX = 1e30f;
+        for (int i : found) {
+            bool known = false;
+            for (auto const& avoid : avoidTouches)
+                if (avoid.idx == i) {
+                    known = true;
+                    break;
+                }
+            if (known) continue;
+            Obj const& o = w.objs[static_cast<size_t>(i)];
+            avoidTouches.push_back(AvoidTouch{i, o.rect.midX(), 0, false});
+            minX = std::min(minX, o.rect.x);
+            if (dbg)
+                std::fprintf(stderr, "[touch-avoid] tick %d (x~%.0f) : touch trigger uid %d (x %.0f y %.0f) starts the spawns that turn the killers' group on ; a lineage touching it is dropped, restart from before it\n", tick, frontX, o.uid, o.x, o.y);
+            if (avoidTouches.size() >= static_cast<size_t>(kMaxAvoidTouches)) break;
+        }
+        if (minX > 1e29f) return Flow::Next;
+        while (!soft.empty() && !soft.back().states.empty() && soft.back().states[0].g.p1.x > minX - 120.f) {
+            soft.pop_back();
+            ++res.stats.softRestarts;
+        }
+        if (soft.empty())
+            while (hard.size() > 1 && hard.back().g.p1.x > minX - 120.f) {
+                hard.pop_back();
+                ++res.stats.hardPops;
+                inputs.resize(hard.back().inputsLen);
+                if (opt.onPrefix) opt.onPrefix(inputs);
+            }
+        widenedAtTick = tick;
+        spotTick = tick;
+        spotX = std::max(spotX, lastLiveX);
+        if (!soft.empty())
+            restartFromSoft(soft.back());
+        else
+            restartFrom(hard.back().g, hard.back().tick, {}, hard.back().span);
+        tick = rootTick;
+        ladderRoot = rootTick;
+        lastPublishCheck = tick;
+        lastSoft = tick;
+        prevMinDebt = -1;
+        prevMinSDebt = -1;
+        return Flow::Continue;
+    }
+
     // remembers the toggle orbs and blocks just behind the front that change the killers
     auto SearchRun::learnRingGoals() -> Flow {
         if (opt.learnTouch && start.trig.on) {
@@ -768,6 +1031,7 @@ namespace ap::sim {
                 Obj const& o = w.objs[i];
                 bool const ring = (o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) && ringEffectMatters(w, o.targetGroup) && !std::binary_search(avoidUids.begin(), avoidUids.end(), o.uid);
                 if ((o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) && !ring) continue;
+                if (ring && inDeadChoice(static_cast<int>(i))) continue;
                 if (!ring &&
                     (o.cls != 1 || !o.touchTriggered || o.spawnTriggered || !hasSimEffect(o.id) || !touchMatters(w, o)))
                     continue;
@@ -851,6 +1115,115 @@ namespace ap::sim {
             }
         }
         return Flow::Next;
+    }
+
+    // goes back before x and restarts the search
+    auto SearchRun::restartBeforeX(float minX) -> Flow {
+        if (!opt.playedTicks)
+            while (soft.size() > 1 && !soft.back().states.empty() &&
+                   soft.back().states[0].g.p1.x > minX - 0.75f * kAttractAhead) {
+                soft.pop_back();
+                ++res.stats.softRestarts;
+            }
+        while (!soft.empty() && !soft.back().states.empty() && soft.back().states[0].g.p1.x > minX - 120.f) {
+            soft.pop_back();
+            ++res.stats.softRestarts;
+        }
+        if (soft.empty())
+            while (hard.size() > 1 && hard.back().g.p1.x > minX - 120.f) {
+                hard.pop_back();
+                ++res.stats.hardPops;
+                inputs.resize(hard.back().inputsLen);
+                if (opt.onPrefix) opt.onPrefix(inputs);
+            }
+        beam = opt.playedTicks ? opt.beamWidth : std::min(opt.maxBeamWidth, opt.beamWidth * 4);
+        widenedAtTick = tick;
+        spotTick = tick;
+        spotX = std::max(spotX, lastLiveX);
+        if (!soft.empty())
+            restartFromSoft(soft.back());
+        else
+            restartFrom(hard.back().g, hard.back().tick, {}, hard.back().span);
+        tick = rootTick;
+        ladderRoot = rootTick;
+        lastPublishCheck = tick;
+        lastSoft = tick;
+        prevMinDebt = -1;
+        prevMinSDebt = -1;
+        return Flow::Continue;
+    }
+
+    // makes the orbs taken before a flying dead end optional and goes back
+    auto SearchRun::learnOrbsOptional() -> Flow {
+        if (opt.missedOrbCost <= 0 || live.empty() || !live[0]->g || optionalOrbs.size() >= 32) return Flow::Next;
+        Game const& best = *live[0]->g;
+        if (!(best.p1.isShip || best.p1.isSwing || best.p1.isBird)) return Flow::Next;
+        World const& w = *start.world;
+        float const frontX = lastLiveX;
+        float minX = 1e30f;
+        for (auto const& e : best.objState.items) {
+            if (!(e.second.activatedByPlayer1 || e.second.activatedByPlayer2)) continue;
+            Obj const& o = w.objs[static_cast<size_t>(e.first)];
+            if (!o.isRing() || o.id == ObjId::GravityOrb || o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) continue;
+            if (!(o.rect.x > frontX - 1500.f && o.rect.x < frontX)) continue;
+            if (std::binary_search(optionalOrbs.begin(), optionalOrbs.end(), o.uid)) continue;
+            optionalOrbs.insert(std::lower_bound(optionalOrbs.begin(), optionalOrbs.end(), o.uid), o.uid);
+            minX = std::min(minX, o.rect.x);
+            if (debugOptions().check)
+                std::fprintf(stderr, "[orb] tick %d (x~%.0f) : orb uid %d (x %.0f) taken by the best state, leaving it is no longer a cost\n",
+                            tick, frontX, o.uid, o.x);
+            if (optionalOrbs.size() >= 32) break;
+        }
+        if (minX > 1e29f) return Flow::Next;
+        return restartBeforeX(minX);
+    }
+
+    // learns a teleport portal to try after repeated dead ends
+    auto SearchRun::learnTeleports() -> Flow {
+        if (!opt.learnTouch || deadEndsHere < 2 || live.empty() || !live[0]->g) return Flow::Next;
+        Game const& best = *live[0]->g;
+        World const& w = *start.world;
+        float const frontX = lastLiveX;
+        float minX = 1e30f;
+        for (auto const& cluster : w.portalClusters) {
+            if (cluster.speed || cluster.members.empty()) continue;
+            if (w.objs[static_cast<size_t>(cluster.members[0])].type != TeleportPortal) continue;
+            if (!(cluster.passX > frontX - 1800.f && cluster.passX - 15.f < frontX)) continue;
+            float const midY = 0.5f * (cluster.yLo + cluster.yHi);
+            if (std::fabs(midY - best.p1.y) > 900.f) continue;
+            bool taken = false;
+            bool anyActive = false;
+            for (int member : cluster.members) {
+                auto const* state = best.osFind(member);
+                if (state && (state->activatedByPlayer1 || state->activatedByPlayer2 || state->activated)) {
+                    taken = true;
+                    break;
+                }
+                if (!const_cast<Game&>(best).obj(member).disabled()) anyActive = true;
+            }
+            if (taken || !anyActive) continue;
+            bool known = false;
+            for (auto const& extra : cues.extra)
+                if (extra.learned && !extra.members.empty() && extra.members[0] == cluster.members[0]) {
+                    known = true;
+                    break;
+                }
+            if (known) continue;
+            World::PortalCluster learnedCluster = cluster;
+            learnedCluster.learned = true;
+            float leftX = 1e30f;
+            for (int member : cluster.members) leftX = std::min(leftX, w.objs[static_cast<size_t>(member)].rect.x);
+            cues.attract.push_back(Attract{leftX, cluster.yLo, cluster.yHi});
+            cues.extra.push_back(std::move(learnedCluster));
+            cues.passX.emplace_back(cluster.passX, -static_cast<int>(cues.extra.size()));
+            minX = std::min(minX, leftX);
+            if (debugOptions().check)
+                std::fprintf(stderr, "[portal] tick %d (x~%.0f) : teleport portal uid %d (x %.0f y %.0f) near the dead end, learned as a place to try\n",
+                            tick, frontX, w.objs[static_cast<size_t>(cluster.members[0])].uid, leftX, midY);
+        }
+        if (minX > 1e29f) return Flow::Next;
+        std::sort(cues.passX.begin(), cues.passX.end());
+        return restartBeforeX(minX);
     }
 
     // finds the widening rung of this spot (each new dead end at a spot climbs one rung)
@@ -1302,4 +1675,10 @@ namespace ap::sim {
         return Flow::Next;
     }
 
+    // true if the toggle orb is part of a learned dead choice
+    auto SearchRun::inDeadChoice(int idx) const -> bool {
+        for (auto const& choice : deadChoices)
+            if (!choice.off && std::find(choice.orbs.begin(), choice.orbs.end(), idx) != choice.orbs.end()) return true;
+        return false;
+    }
 }

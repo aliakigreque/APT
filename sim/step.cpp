@@ -643,7 +643,20 @@ namespace ap::sim {
         flipGravity(g.p1, w.startFlipped, true);
         doReversePlayer(g, g.p1, w.startReverse);
         g.p1.isSideways = w.rotateGameplay;
-        if (w.startDual) toggleDualMode(g, GObj{}, true, g.p1, true);
+        if (w.startDual) {
+            toggleDualMode(g, GObj{}, true, g.p1, true);
+            if (w.p2SpawnGroup > 0) {
+                auto const& objs = w.allOfGroup(w.p2SpawnGroup);
+                if (objs.size() == 1) {
+                    Point const pos = GObj{&w.objs[static_cast<size_t>(objs[0])], &g, objs[0]}.getRealPosition();
+                    g.p2.x = pos.x;
+                    g.p2.y = pos.y;
+                    playerMoved(g.p2);
+                    g.p2.lastX = g.p2.x;
+                    g.p2.lastY = g.p2.y;
+                }
+            }
+        }
         togglePlayerScale(g.p1, w.startMini, true);
         if (g.isDualMode) {
             togglePlayerScale(g.p2, w.startMini, true);
@@ -651,7 +664,9 @@ namespace ap::sim {
             doReversePlayer(g, g.p2, g.p1.isGoingLeft);
         }
         int type = 6;
-        switch (w.startMode) {
+        int startMode = w.startMode;
+        if (g.isPlatformer && (startMode == 4 || startMode == 7)) startMode = 0;
+        switch (startMode) {
         case 1:
             type = 5;
             break;
@@ -688,6 +703,8 @@ namespace ap::sim {
             toggleSwingMode(p, type == SwingPortal, true);
             if (!g.isDualMode) break;
         }
+        if (w.startFreeMode) g.isFreeMode = true;
+        if (w.startMirror && !g.isEditor) toggleFlipped(g, true, true);
         updateDualGround(g, g.p1, type, true);
         float speed = 0.f;
         switch (w.startSpeed) {
@@ -712,6 +729,117 @@ namespace ap::sim {
             updateTimeMod(g.p1, speed, false);
             if (g.isDualMode) updateTimeMod(g.p2, speed, false);
         }
+        if (w.startYVelocity != 0.f) {
+            float const yVelocity = std::max(-100.f, std::min(w.startYVelocity, 100.f));  // GD: setupLevelStart
+            setYVelocity(g.p1, static_cast<double>(yVelocity));
+            if (g.isDualMode) setYVelocity(g.p2, static_cast<double>(-yVelocity));
+        }
+        if (w.startSpawnGroupId > 0) trigSpawnGroup(g, w.startSpawnGroupId);
+    }
+
+    // runs the triggers up to the start position
+    static void loadUpToPosition(Game& g, StartPosLoad const& sp) {
+        float const tEnd = sp.loadTime;
+        int const iters = static_cast<int>(std::ceil(tEnd / 0.016666668f) + 1.f);  // GD: loadUpToPosition
+        size_t const pathSteps = sp.path.size() / 3;
+        float const homeX = g.p1.x;
+        float const homeY = g.p1.y;
+        float const homeLastX = g.p1.lastX;
+        float const homeLastY = g.p1.lastY;
+        float const camDx = g.cam.sdx;
+        float const camDy = g.cam.sdy;
+        g.startLoading = true;
+        if (g.trig.on) trigLoadSnap(g, 0);
+        g.levelTime = 0.0;
+        g.p1.x = 0.f;
+        g.p1.y = 0.f;
+        playerMoved(g.p1);
+        float elapsed = 0.f;
+        for (int i = 0; i < iters; ++i) {
+            float dt = 0.016666668f;
+            if (tEnd < elapsed + 0.016666668f) dt = tEnd - elapsed;
+            elapsed = elapsed + dt;
+            g.levelTime += static_cast<double>(dt);
+            g.time2 += static_cast<double>(dt);
+            float x = g.p1.x;
+            float y = g.p1.y;
+            int channel = g.currentChannel;
+            if (pathSteps > 0) {
+                size_t const k = std::min(static_cast<size_t>(i), pathSteps - 1) * 3;
+                x = sp.path[k];
+                y = sp.path[k + 1];
+                channel = static_cast<int>(sp.path[k + 2]);
+            }
+            float const dx = x - g.p1.x;
+            float const dy = y - g.p1.y;
+            g.p1.lastX = g.p1.x;
+            g.p1.lastY = g.p1.y;
+            g.p1.x = x;
+            g.p1.y = y;
+            playerMoved(g.p1);
+            if (!g.trig.on) {
+                g.currentChannel = channel;
+                continue;
+            }
+            unsigned const repeats = g.trig.spawnRepeats;
+            trigBeginTick(g, static_cast<double>(dt), true, true);
+            g.trig.spawnRepeats += repeats;
+            g.trig.spawnedThisTick.clear();
+            g.cam.sdx = -dx;
+            g.cam.sdy = -dy;
+            trigUpdateTimers(g, static_cast<double>(dt), 1.f);
+            trigMoveActions(g, static_cast<double>(dt), dt * 60.f);
+            if (i == iters - 1) trigLoadSnap(g, 1);
+            trigAreaActions(g, static_cast<double>(dt));
+            trigCollisionBlocks(g);
+            trigCheckSpawnObjects(g);
+            g.currentChannel = channel;
+            trigCheckSpawnObjects(g);
+            trigEndTick(g, static_cast<double>(dt), true, false, false);
+        }
+        g.startLoading = false;
+        g.p1.maybeReverseSpeed = 0.0;
+        g.p1.maybeReverseAcceleration = 0.0;
+        g.p1.yVelocity = 0.0;
+        enablePlayerControls(g, g.p1);
+        enablePlayerControls(g, g.p2);
+        g.cam.sdx = camDx;
+        g.cam.sdy = camDy;
+        g.p1.x = homeX;
+        g.p1.y = homeY;
+        g.p1.lastX = homeLastX;
+        g.p1.lastY = homeLastY;
+        playerMoved(g.p1);
+        g.commandIndex = static_cast<unsigned>(static_cast<int>((tEnd + tEnd) / 0.004166667f + 0.5f));  // GD: loadUpToPosition
+        if (g.trig.on && 0.f < g.trig.queuedTimeWarp) {
+            float warp = g.trig.queuedTimeWarp;
+            if (2.f <= warp) warp = 2.f;
+            if (!(0.1f <= warp)) warp = 0.1f;
+            g.timeWarp = warp;
+            g.trig.queuedTimeWarp = 0.f;
+        }
+    }
+
+    // loads the level up to the start position
+    static void loadStartPos(Game& g) {
+        World const& w = *g.world;
+        doReversePlayer(g, g.p1, false);
+        g.p1.isSideways = false;
+        loadUpToPosition(g, w.startPos);
+        g.cam.instX = true;
+        g.cam.instY = true;
+        if (g.trig.on) {
+            auto& tweens = g.trig.tweens.items;
+            tweens.erase(std::remove_if(tweens.begin(), tweens.end(), [](auto const& e) { return e.first == 0xc || e.first == 0xd; }),
+                        tweens.end());
+        }
+        if (w.startPos.resetCamera && g.cam.on) {
+            for (int& edge : g.cam.edge) edge = 0;
+            g.cam.s10[0] = 0.f;
+            g.cam.s10[1] = 0.f;
+            cameraResetStatic(g, true);
+        }
+        applyStartSettings(g);
     }
 
     // resets the game to the level start
@@ -778,7 +906,10 @@ namespace ap::sim {
         p2.touchedPad = true;
         lastMaxPortalY =
                 (world && world->startLastMaxPortalY >= 0.f) ? world->startLastMaxPortalY : getMaxPortalY(*this);
-        if (trig.on) trigCheckSpawnObjects(*this);
+        if (world && world->startPos.active)
+            loadStartPos(*this);
+        else if (trig.on)
+            trigCheckSpawnObjects(*this);
         if (cam.on) {
             cameraUpdate(*this, 0.f);
             cam.sdx = (world && !world->camUnk322a && world->winW > 0.f) ? 15.f - (75.f - world->winW * 0.5f) : 0.f;
@@ -962,8 +1093,8 @@ namespace ap::sim {
             if (trigDynHash(*ref.trig.d) != trigDynHash(*g.trig.d)) {
                 std::fprintf(stderr, "    differs : own state (%zu / %zu entries ; af %zu / %zu)\n",
                             ref.trig.d->objDyn.size(), g.trig.d->objDyn.size(), ref.trig.d->afPhys.size(), g.trig.d->afPhys.size());
-                auto const& refDyn = ref.trig.d->objDyn.items;
-                auto const& sharedDyn = g.trig.d->objDyn.items;
+                auto const& refDyn = ref.trig.d->objDyn.view();
+                auto const& sharedDyn = g.trig.d->objDyn.view();
                 int diffCount = 0;
                 for (size_t k = 0; k < std::min(refDyn.size(), sharedDyn.size()) && diffCount < 4; ++k)
                     if (refDyn[k].first != sharedDyn[k].first ||
@@ -1044,7 +1175,7 @@ namespace ap::sim {
         EventGameScope const evScope(&g);
         double const dSecF = static_cast<double>(static_cast<float>(static_cast<double>(dt) / 60.0));
         if (g.trig.on && !betweenSteps) trigFrameSnap(g);
-        if (g.trig.on) trigBeginTick(g, dSecF, false);
+        if (g.trig.on) trigBeginTick(g, dSecF, true, true);
         g.preDone = true;
     }
 
@@ -1065,11 +1196,15 @@ namespace ap::sim {
         bool const secondHalf = betweenSteps && g.splitHalf == 1;
         g.splitHalf = betweenSteps ? static_cast<uint8_t>(g.splitHalf ^ 1u) : 0;
         double const dSecF = static_cast<double>(static_cast<float>(dSec));
+        bool const gd2091 = g.world && g.world->gd2091();
+        bool const lastPart = !betweenSteps || secondHalf;
+        bool const runAll = !gd2091 || lastPart;
+        double const stepSecF = (gd2091 && betweenSteps) ? static_cast<double>(static_cast<float>(dSec * 2.0)) : dSecF;
         if (g.preDone) {
             g.preDone = false;
         } else {
             if (g.trig.on && !betweenSteps) trigFrameSnap(g);
-            if (g.trig.on) trigBeginTick(g, dSecF, secondHalf);
+            if (g.trig.on) trigBeginTick(g, stepSecF, gd2091 ? lastPart : !secondHalf, runAll);
         }
         g.commandIndex += betweenSteps ? 1 : 2;
         trigAfCommands(g, betweenSteps);
@@ -1088,7 +1223,7 @@ namespace ap::sim {
         }
         resetTouchedRingsForTick(g.p1);
         if (g.isDualMode) resetTouchedRingsForTick(g.p2);
-        if (g.trig.on) g.trig.spawnedThisTick.clear();
+        if (g.trig.on && runAll) g.trig.spawnedThisTick.clear();
         for (Player* pp : {&g.p1, &g.p2}) {
             Player& p = *pp;
             p.collisionLogTop.clear();
@@ -1103,9 +1238,10 @@ namespace ap::sim {
             p.lastCollisionRight = -1;
             if (!g.isDualMode) break;
         }
-        if (g.trig.on && !g.playerDied) trigUpdateTimers(g, dSecF);
+        if (g.trig.on && !g.playerDied && runAll) trigUpdateTimers(g, stepSecF);
         if (g.trig.on) {
             trigMoveActions(g, dSec, dt);
+            if (!betweenSteps || secondHalf) trigVisibleSnap(g);
             trigAreaActions(g, dSec);
         }
         if (g.spikeOn && !g.spikeVerified) {
@@ -1113,7 +1249,7 @@ namespace ap::sim {
             g.spikeX = g.p1.x;
             g.spikeY = g.p1.y;
         }
-        if (g.trig.on) trigCollisionBlocks(g);
+        if (g.trig.on && runAll) trigCollisionBlocks(g);
         if (!g.playerDied) {
             bool const ignore = g.isEditor || g.ignoreDamage;
             g.p2.maybeReverseSpeed = g.p1.maybeReverseSpeed;
@@ -1125,14 +1261,14 @@ namespace ap::sim {
                 playerUpdate(g, g.p2, dt);
                 if (!g.enable22Changes || !g.p2.isLocked) checkCollisions(g, g.p2, dt, ignore);
             }
-            if (g.trig.on) trigCheckSpawnObjects(g);
+            if (g.trig.on && runAll) trigCheckSpawnObjects(g);
             updateRotation(g, g.p1, dt);
             if (g.isDualMode) updateRotation(g, g.p2, dt);
             if (g.trig.on) trigAfRecord(g);
             g.lastMaxPortalY = getMaxPortalY(g);
             if (g.trig.on) {
                 float const warpBefore = g.timeWarp;
-                trigEndTick(g, dSec);
+                trigEndTick(g, dSec, runAll);
                 if (g.timeWarp != warpBefore && !g.camKey) {
                     double const ratio = static_cast<double>(std::min(g.timeWarp, 1.f)) / static_cast<double>(std::min(warpBefore, 1.f));
                     g.levelTime += dSec * (ratio - 1.0);
@@ -1140,9 +1276,9 @@ namespace ap::sim {
                     g.p2.totalTime = g.levelTime;
                 }
             }
-            checkRepellPlayer(g);
+            if (runAll) checkRepellPlayer(g);
             g.ringPrevCI = g.commandIndex;
-            if (g.trig.on) trigStateObjects(g);
+            if (g.trig.on && runAll) trigStateObjects(g);
             if (!g.activatedObjectIDs.items.empty()) {
                 auto& items = g.activatedObjectIDs.items;
                 unsigned const commandIndex = g.commandIndex;
@@ -1163,6 +1299,10 @@ namespace ap::sim {
             g.parkedSpeedNoEffects = false;
             updateTimeMod(g.p1, speed, noEffects);
             if (g.isDualMode) updateTimeMod(g.p2, speed, noEffects);
+        }
+        if (g.trig.spawnAbuse && !g.died) {
+            g.died = true;
+            g.killerUid = kSpawnAbuseKiller;
         }
         if (!betweenSteps) {
             ++g.tick;

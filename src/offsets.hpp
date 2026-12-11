@@ -1,4 +1,4 @@
-// Fields of Geometry Dash 2.2081 (Windows) that the Geode bindings don't name, read at fixed offsets. Each offset was
+// Fields of Geometry Dash 2.2091 (Windows) that the Geode bindings don't name, read at fixed offsets. Each offset was
 // found in the game's code with Ghidra, in the function named next to it; they change with every game version.
 
 #pragma once
@@ -6,21 +6,21 @@
 
 namespace ap::offsets {
     // in GeometryDash.exe: GameToolbox::fast_rand state, the rng of random triggers
-    inline constexpr uintptr_t kFastRandState = 0x6c2e90;
+    inline constexpr uintptr_t kFastRandState = 0x90bf68;
     //in GeometryDash.exe: second rng, used by teleport portals and the area trigger variance values
-    inline constexpr uintptr_t kTeleportRandState = 0x6c2ef8;
+    inline constexpr uintptr_t kTeleportRandState = 0x90bff0;
 
     // PlayLayer::m_randomSeed (uint64), the seed resetLevel picks for the attempt
-    inline constexpr uintptr_t kPlayLayerRandomSeed = 0x32e0;
+    inline constexpr uintptr_t kPlayLayerRandomSeed = 0x33e0;
 
     // GJBaseGameLayer: m_gameState.m_commandIndex (int), counts the steps; GJBaseGameLayer::processCommands
     inline constexpr uintptr_t kLayerCommandIndex = 0x3e0;
     // GJBaseGameLayer: objects moved by area triggers this step (GameObject* array) and their count (int);
     // GJBaseGameLayer::processAreaActions only copies them to their nodes on the visible frame
-    inline constexpr uintptr_t kLayerAreaObjects = 0xe40;
-    inline constexpr uintptr_t kLayerAreaObjectCount = 0xee8;
+    inline constexpr uintptr_t kLayerAreaObjects = 0xe60;
+    inline constexpr uintptr_t kLayerAreaObjectCount = 0xf08;
     // GJBaseGameLayer::m_varianceValues (2000 floats), the random values of the area triggers
-    inline constexpr uintptr_t kLayerVarianceValues = 0x10cc;
+    inline constexpr uintptr_t kLayerVarianceValues = 0x11ac;
 
     // GameObject::m_varianceIndex (short), which of the variance values the object uses
     inline constexpr uintptr_t kObjVarianceIndex = 0x3f4;

@@ -492,6 +492,8 @@ namespace ap::sim {
             std::vector<std::pair<int, int>> remapEdges;
             template <class T1>
             auto forRemapped(int gr, T1&& f);
+            // marks an object moved as a linked object
+            void markLinked(int idx, int group);
             std::vector<char> strongCenter;
             std::unordered_map<int, std::vector<int>> byKfGroup;
             std::vector<std::pair<int, int>> kfUses;
@@ -1670,11 +1672,20 @@ namespace ap::sim {
         }
     }
 
+    // marks an object moved as a linked object
+    void TriggerAnalysis::markLinked(int idx, int group) {
+        Obj& o = w.objs[static_cast<size_t>(idx)];
+        for (short gr : o.groups)
+            if (gr == group) return;
+        o.linkedMove = true;
+    }
+
     // definitions of the area triggers and of the objects they target (areaDefs)
     auto TriggerAnalysis::buildAreas() -> void {
         w.areaDefs.clear();
         w.areaDefOf.assign(w.objs.size(), -1);
         w.areaTarget.assign(w.objs.size(), 0);
+        for (auto& o : w.objs) o.linkedMove = false;
         w.hasAreaEffects = false;
         for (size_t i = 0; i < w.objs.size(); ++i) {
             Obj const& o = w.objs[i];
@@ -1745,7 +1756,10 @@ namespace ap::sim {
                     for (int idx : w.allOfGroup(gr)) mark(idx);
                     if (auto const* targets = w.targetGroupsOf(gr, area.ignoreGroupParent, area.ignoreLinked)) {
                         for (auto const& rep : targets->reps)
-                            for (int idx : rep.children) mark(idx);
+                            for (int idx : rep.children) {
+                                mark(idx);
+                                markLinked(idx, gr);
+                            }
                     }
                 });
             }
@@ -1757,6 +1771,14 @@ namespace ap::sim {
                     if (!w.decoLikeAt(c) || w.centerLike[static_cast<size_t>(c)]) rep.phys.push_back(c);
                 }
             }
+        w.areaTexHalf = 0.f;
+        for (size_t i = 0; i < w.areaTarget.size() && i < w.objs.size(); ++i) {
+            if (!w.areaTarget[i]) continue;
+            Obj const& o = w.objs[i];
+            float const tw = (o.texW > 0.f ? o.texW : std::max(30.f, o.width)) * std::fabs(o.scaleX);
+            float const th = (o.texH > 0.f ? o.texH : std::max(30.f, o.height)) * std::fabs(o.scaleY);
+            w.areaTexHalf = std::max(w.areaTexHalf, 0.5f * std::sqrt(tw * tw + th * th));
+        }
     }
 
     // definitions of the advanced follow triggers (advDefs) and their rings of saved positions (afRings)
@@ -1855,6 +1877,7 @@ namespace ap::sim {
                             w.areaTarget[static_cast<size_t>(idx)] = 1;
                             w.objs[static_cast<size_t>(idx)].movable = true;
                             w.mayHaveDyn[static_cast<size_t>(idx)] = 1;
+                            markLinked(idx, gr);
                         }
                 }
             });
@@ -2023,12 +2046,39 @@ namespace ap::sim {
                     break;
                 }
             }
+            std::vector<uint8_t> moverKind(static_cast<size_t>(w.maxGroup) + 1, 0);
+            for (auto const& t : w.objs) {
+                if (t.cls != 1 || t.targetGroup <= 0) continue;
+                uint8_t bit = 0;
+                switch (t.id) {
+                case 901:
+                case 3033:
+                    bit = 1;
+                    break;
+                case 1347:
+                case 1814:
+                case 3016:
+                    bit = 2;
+                    break;
+                default:
+                    break;
+                }
+                if (!bit) continue;
+                forRemapped(t.targetGroup, [&](int gr) {
+                    if (gr > 0 && gr <= w.maxGroup) moverKind[static_cast<size_t>(gr)] |= bit;
+                });
+            }
+            auto followOnly = [&](short gr) { return gr > 0 && gr <= w.maxGroup && moverKind[static_cast<size_t>(gr)] == 2; };
             for (size_t k = 0; k < w.objs.size(); ++k) {
                 if (!kfCandidate[k] || deopt[k]) continue;
                 Obj& o = w.objs[k];
+                bool deferred = false;
+                for (short gr : o.groups)
+                    if (gr > 0 && !followOnly(gr)) deferred = true;
+                if (!deferred) continue;
                 o.kfOpt = true;
                 for (short gr : o.groups)
-                    if (gr > 0) w.kfOptGroups.push_back(gr);
+                    if (gr > 0 && !followOnly(gr)) w.kfOptGroups.push_back(gr);
             }
             std::sort(w.kfOptGroups.begin(), w.kfOptGroups.end());
             w.kfOptGroups.erase(std::unique(w.kfOptGroups.begin(), w.kfOptGroups.end()), w.kfOptGroups.end());
@@ -2239,6 +2289,7 @@ namespace ap::sim {
                 if ((o.id == ObjId::StaticCameraTrigger || o.id == ObjId::EdgeCameraTrigger) && o.ext < 0)
                     camOld = true;
             }
+            if (w.hasAreaEffects) cam = true;
             if (camOld) cam = false;
             w.needsCamera = cam;
         }

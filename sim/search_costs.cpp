@@ -230,6 +230,8 @@ namespace ap::sim {
                 if (taken || !anyActive) continue;
                 float yLo = c.yLo;
                 float yHi = c.yHi;
+                float leftX = 1e30f;
+                MissRect rects{};
                 if (c.dyn) {
                     yLo = 1e30f;
                     yHi = -1e30f;
@@ -241,14 +243,48 @@ namespace ap::sim {
                         if (std::fabs((r.x + r.w * 0.5f) - (startRect.x + startRect.w * 0.5f)) > 90.f) continue;
                         yLo = std::min(yLo, r.y);
                         yHi = std::max(yHi, r.y + r.h);
+                        leftX = std::min(leftX, r.x);
+                        if (rects.n < 4) {
+                            rects.x[rects.n] = r.x;
+                            rects.yLo[rects.n] = r.y;
+                            rects.yHi[rects.n] = r.y + r.h;
+                            ++rects.n;
+                        }
                     }
                     if (!(yLo <= yHi)) continue;
                 }
                 float const y = g.p1.y;
                 float const dy = y < yLo ? yLo - y : (y > yHi ? y - yHi : 0.f);
+                auto recordMiss = [&]() {
+                    if (!c.dyn || rects.n <= 0) return;
+                    rects.cluster = it->second;
+                    rects.playerY = g.p1.y;
+                    std::lock_guard<std::mutex> lock(g_missRectMx);
+                    for (auto& e : g_missRects)
+                        if (e.cluster == it->second) {
+                            e = rects;
+                            return;
+                        }
+                    if (g_missRects.size() < 256) g_missRects.push_back(rects);
+                };
                 if (c.learned)
                     cost += opt.missedSpeedCost;
                 else if (c.speed) {
+                    bool sameSpeed = true;
+                    for (int m : c.members) {
+                        int const id = g.world->objs[static_cast<size_t>(m)].id;
+                        float const speed = id == ObjId::SpeedSlow      ? 0.7f
+                                            : id == ObjId::SpeedFast    ? 1.1f
+                                            : id == ObjId::SpeedFaster  ? 1.3f
+                                            : id == ObjId::SpeedFastest ? 1.6f
+                                            : id == ObjId::SpeedNormal  ? 0.9f
+                                                                        : -1.f;
+                        if (std::fabs(speed - g.p1.playerSpeed) > 0.01f) {
+                            sameSpeed = false;
+                            break;
+                        }
+                    }
+                    if (sameSpeed) continue;
                     bool const ground = !(g.p1.isShip || g.p1.isBird || g.p1.isDart || g.p1.isSwing);
                     bool otherFloor = opt.speedSepGround && ground && dy > 0.f && cues.structure.separated(it->first, y, yLo, yHi);
                     if (otherFloor && y < yLo && cues.structure.freeAt(it->first, y).first < -1e29f) otherFloor = false;
@@ -269,6 +305,7 @@ namespace ap::sim {
                         cost += opt.missedSpeedCost;
                         ++speedMisses;
                         g_lastMissX = it->first;
+                        recordMiss();
                     }
                 } else if (isPrepaid) {
                     bool reach = dy <= portalReach(g.p1, c) || outside;
@@ -299,6 +336,7 @@ namespace ap::sim {
                         ++speedMisses;
                         ++g_portalMisses;
                         g_lastMissX = -it->first;
+                        recordMiss();
                     }
                 } else if (dy <= 90.f || outside)
                     cost += opt.missedPortalCost;
@@ -347,12 +385,14 @@ namespace ap::sim {
         }
 
         // cost of orbs touched last tick (prevRings1/2), left this tick without being taken
-        int missedOrbsCost(Game const& g, RingList const& prevRings1, RingList const& prevRings2, SearchOptions const& opt) {
+        int missedOrbsCost(Game const& g, RingList const& prevRings1, RingList const& prevRings2, SearchOptions const& opt,
+                            std::vector<int> const* optional) {
             int cost = 0;
             auto check = [&](RingList const& prev, Player const& p) {
                 if (p.isDart) return;
                 for (int uid : prev) {
                     if (p.touchingRings.contains(uid)) continue;
+                    if (optional && std::binary_search(optional->begin(), optional->end(), uid)) continue;
                     int const idx = g.world->indexOfUid(uid);
                     if (idx < 0) continue;
                     Obj const& o = g.world->objs[static_cast<size_t>(idx)];
@@ -364,7 +404,7 @@ namespace ap::sim {
             };
             check(prevRings1, g.p1);
             if (g.isDualMode) check(prevRings2, g.p2);
-            return cost;
+            return std::min(cost, opt.missedOrbCost);
         }
 
     }

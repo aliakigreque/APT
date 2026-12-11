@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <functional>
 #include <vector>
+#include "../paths.hpp"
 
 using namespace geode::prelude;
 
@@ -119,7 +120,7 @@ namespace ap::ui {
         }
 
         // macros folder in the save dir
-        std::filesystem::path macrosDir() { return Mod::get()->getSaveDir() / "macros"; }
+        std::filesystem::path macrosDir() { return ap::saveDir() / "macros"; }
 
         class SettingsPopup : public Window {
             struct NumberRow {
@@ -155,7 +156,7 @@ namespace ap::ui {
                         {"search-beam", 100, 2400, 50},
                         {"search-time-limit", 0, 3600, 10},
                 };
-                char const* names[] = {"Max clicks per second", "Beam (states per tick) Offline time budget (s, 0 = none)"};
+                char const* names[] = {"Max clicks per second", "Beam (states per tick)", "Offline time budget (s, 0 = none)"};
                 for (size_t i = 0; i < m_rows.size(); ++i) {
                     float const y = 90.f - 32.f * static_cast<float>(i);
                     auto* name = label(names[i], .35f);
@@ -392,7 +393,8 @@ namespace ap::ui {
                         }
                     }
                 }
-                Mod::get()->setSettingValue<std::vector<Keybind>>(actionSettingKey(action), value);
+                if (auto setting = geode::cast::typeinfo_pointer_cast<KeybindSettingV3>(Mod::get()->getSetting(actionSettingKey(action))))
+                    setting->setValue(value);
                 refreshKeyNames();
                 stopCapture();
             }
@@ -476,7 +478,7 @@ namespace ap::ui {
                 for (; !error && it != end; it.increment(error)) {
                     std::error_code fileError;
                     if (!it->is_regular_file(fileError)) continue;
-                    auto const name = geode::utils::string::pathToString(it->path().filename());
+                    auto const name = ap::pathText(it->path().filename());
                     if (name.ends_with(".gdr.json") || name.ends_with(".gdr") || name.ends_with(".json")) {
                         m_files.push_back(it->path());
                     }
@@ -490,7 +492,7 @@ namespace ap::ui {
 
             // file name without extension, spaces instead of _, cut to 34 characters
             static std::string displayName(std::filesystem::path const& path) {
-                std::string name = geode::utils::string::pathToString(path.filename());
+                std::string name = ap::pathText(path.filename());
                 for (char const* suffix : {".gdr.json", ".gdr", ".json"}) {
                     std::string_view const extension = suffix;
                     if (name.size() > extension.size() && name.ends_with(extension)) {
@@ -543,7 +545,7 @@ namespace ap::ui {
             void onFolder(CCObject*) {
                 std::error_code error;
                 std::filesystem::create_directories(macrosDir(), error);
-                file::openFolder(macrosDir());
+                file::openFolder(ap::geodePath(macrosDir()));
             }
 
             // loads the macro and plays it once the menu is closed

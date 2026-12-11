@@ -111,8 +111,7 @@ namespace ap::sim {
                 }
             }
             if (!any) return;
-            auto& entries = g.trig.wd().objDyn.items;
-            entries.erase(std::remove_if(entries.begin(), entries.end(), [&](auto const& e) { return prunable(e); }), entries.end());
+            g.trig.wd().objDyn.eraseIf([&](auto const& e) { return prunable(e); });
         }
 
         // current position of the followed key (-1 p1, -2 p2, -3 camera, else a group), false if unknown or (0, 0)

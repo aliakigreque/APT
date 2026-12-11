@@ -1,5 +1,4 @@
-// Core of the simulator: the Game state, object handles (GObj) and the declarations of the physics, important!
-// collision, trigger and step functions.
+// Core of the simulator: the Game state, object handles (GObj) and the declarations of the physics collision, trigger and step functions.
 
 #pragma once
 
@@ -20,6 +19,8 @@
 #include <vector>
 
 namespace ap::sim {
+    inline constexpr int kSpawnAbuseKiller = -30;
+
     extern bool g_trace;
 #if defined(__GNUC__) || defined(__clang__)
 #define AP_RET_ADDR() __builtin_return_address(0)
@@ -176,9 +177,7 @@ namespace ap::sim {
         bool rotationAligned() const;
         Rect getObjectRectWH(float width, float height) const;
         float circleRadius() const;
-        // object type (block, hazard, portal...)
         int getType() const { return o->type; }
-        // unique id of the object in the level
         int uid() const { return o->uid; }
         bool hasOrientedBox() const;
         bool isFacingDown() const;
@@ -376,6 +375,7 @@ namespace ap::sim {
         TrigState trig;
         CameraState cam;
 
+        bool startLoading = false;
         bool died = false;
         int killerUid = 0;
         int deadPlayer = 0;
@@ -705,8 +705,7 @@ namespace ap::sim {
     bool collidedWithObject(Game& g, Player& p, float dt, GObj object, Rect rect, bool skipCheck);
     bool collidedWithObjectInternal(Game& g, Player& p, float dt, GObj object, Rect rect, bool skipCheck);
     void rotateGameplayObject(Game& g, Player& p, GObj object);
-    bool handleRotatedCollisionInternal(Game& g, Player& p, float dt, GObj object, Rect rect, bool skipCheck,
-                                        bool skipPre, bool slope);
+    bool handleRotatedCollisionInternal(Game& g, Player& p, float dt, GObj object, Rect rect, bool skipCheck, bool skipPre, bool slope);
     void collidedWithSlopeInternal(Game& g, Player& p, float dt, GObj object, bool forced);
     bool preSlopeCollision(Game& g, Player& p, float dt, GObj object);
     double slopeYPos(GObj slope, float x);

@@ -28,6 +28,7 @@
 #include <Geode/modify/PlayerObject.hpp>
 
 #include <algorithm>
+#include "paths.hpp"
 
 using namespace geode::prelude;
 using ap::Engine;
@@ -35,6 +36,8 @@ using ap::SimPlanner;
 
 namespace {
     std::vector<geode::Ref<CCNode>> s_pausedNodes;
+
+    StartPosObject* g_worldStartPos = nullptr;
 
     // adds node and all its children to out
     void collectNodes(CCNode* node, std::vector<geode::Ref<CCNode>>& out) {
@@ -209,9 +212,9 @@ namespace {
         }
         std::string levelName = pl->m_level ? std::string(pl->m_level->m_levelName) : "level";
         int levelId = pl->m_level ? static_cast<int>(pl->m_level->m_levelID.value()) : 0;
-        auto result = macro.exportGDR(Mod::get()->getSaveDir() / "macros", levelName, levelId, Mod::get()->getVersion().toVString());
+        auto result = macro.exportGDR(ap::saveDir() / "macros", levelName, levelId, Mod::get()->getVersion().toVString());
         if (result) {
-            ap::Log::printf("macro exported: {}", geode::utils::string::pathToString(result.unwrap()));
+            ap::Log::printf("macro exported: {}", ap::pathText(result.unwrap()));
             Notification::create("Auto Pathing Tool: macro exported (mod save folder, macros/)", NotificationIcon::Success)
                     ->show();
         } else {
@@ -288,6 +291,31 @@ void setupHasCompleted(){
     ap::Editor::get().onLevelLoaded(this);
     ap::InputRecorder::get().onLevelLoaded(this);
     g_safe = SafeState{this};
+    g_worldStartPos = m_startPosObject;
+}
+
+// sets everything up again for a new start position
+void restartFromNewStart() {
+    auto& engine = Engine::get();
+    SimPlanner::get().stop();
+    engine.endEdit();
+    engine.stopPlayback();
+    g_worldStartPos = m_startPosObject;
+    PlayLayer::resetLevel();
+    Engine::s_rngAligned = false;
+    ap::applyAreaRandom(this);
+    engine.captureFresh(this);
+    ap::Recorder::get().onLevelLoaded(this);
+    SimPlanner::get().onLevelLoaded(this);
+    ap::Editor::get().onLevelLoaded(this);
+    ap::InputRecorder::get().onLevelLoaded(this);
+    g_safe = SafeState{this};
+    engine.onResetLevel(this);
+    if (m_startPosObject) {
+        auto const pos = m_startPosObject->getPosition();
+        ap::Log::printf("start position changed: the simulator now starts at x {:.1f}, y {:.1f}", pos.x, pos.y);
+    } else
+        ap::Log::print("start position removed: the simulator now starts at the level start");
 }
 
 //new attempt: keep the rng and the start state in sync with the simulator
@@ -307,6 +335,15 @@ void resetLevel() {
         if (m_level) m_level->m_attempts = levelAttempts;
         engine.onResetLevel(this);
         return;
+    }
+    if (m_startPosObject != g_worldStartPos) {
+        restartFromNewStart();
+        return;
+    }
+    bool const controlledReset = engine.playing() || SimPlanner::get().phase() == SimPlanner::Phase::Live;
+    if (m_startPosObject && (controlledReset || ap::InputRecorder::get().enabled() || ap::Recorder::get().enabled())) {
+        if (m_checkpointsDict) m_checkpointsDict->removeAllObjects();
+        if (controlledReset) m_gameState.m_totalTime = 0.0;
     }
     engine.onPreResetLevel(this);
     SimPlanner::get().onPreRealReset(this);
@@ -653,6 +690,7 @@ void processQueuedButtons(float dt, bool clearInputQueue) {
     ap::InputRecorder::get().onQueuedButtons(this, Engine::get().curStep());
     Engine::get().onProcessQueuedButtons(this);
     SimPlanner::get().onQueuedButtons(this, Engine::get().curStep());
+    ap::Recorder::get().onQueuedInputs(this);
     GJBaseGameLayer::processQueuedButtons(dt, clearInputQueue);
 }
 }
@@ -691,14 +729,14 @@ EnhancedGameObject::updateSyncedAnimation(totalTime, frameIndex);
 ;
 
 class $modify(APFMOD, FMODAudioEngine){
-    int playEffectAdvanced(gd::string path, float speed, float unknown, float volume, float pitch, bool fastFourierTransform, bool reverb, int startMillis, int endMillis, int fadeIn,
+    int playEffectAdvanced(std::string path, float speed, float unknown, float volume, float pitch, bool fastFourierTransform, bool reverb, int startMillis, int endMillis, int fadeIn,
                             int fadeOut, bool loopEnabled, int effectID, bool override, bool noPreload, int channelID, int uniqueID, float minInterval, int sfxGroup){
         if (Engine::get().active()) return 0;
         return FMODAudioEngine::playEffectAdvanced(path, speed, unknown, volume, pitch, fastFourierTransform, reverb, startMillis, endMillis, fadeIn, fadeOut, loopEnabled, effectID, override, noPreload, channelID, uniqueID, minInterval, sfxGroup);
 }
 
 // same as playEffectAdvanced
-    int playEffect(gd::string path) {
+    int playEffect(std::string path) {
         if (Engine::get().active()) return 0;
         return FMODAudioEngine::playEffect(path);
     }

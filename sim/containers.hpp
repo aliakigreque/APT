@@ -2,6 +2,9 @@
 
 #pragma once
 #include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <memory>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -131,14 +134,12 @@ namespace ap::sim {
 
         // first item not below key
         auto lower(K const& key) const {
-            return std::lower_bound(items.begin(), items.end(), key,
-                                    [](auto const& a, K const& b) { return a.first < b; });
+            return std::lower_bound(items.begin(), items.end(), key, [](auto const& a, K const& b) { return a.first < b; });
         }
 
         // first entry with a key not below key (const)
         auto lower(K const& key) {
-            return std::lower_bound(items.begin(), items.end(), key,
-                                    [](auto const& a, K const& b) { return a.first < b; });
+            return std::lower_bound(items.begin(), items.end(), key, [](auto const& a, K const& b) { return a.first < b; });
         }
 
         // value of key, nullptr if missing
@@ -209,6 +210,252 @@ namespace ap::sim {
             auto it = lower(key);
             if (it != items.end() && it->first == key) items.erase(it);
         }
+    };
+
+    template <typename K, typename V, int CH = 32, int BW = 16>
+    struct ChunkMap {
+        using Item = std::pair<K, V>;
+
+        struct HashSlot {
+            std::atomic<uint64_t> v{0};
+            HashSlot() = default;
+            HashSlot(HashSlot const&) : v(0) {}
+            HashSlot& operator=(HashSlot const&) {
+                v.store(0, std::memory_order_relaxed);
+                return *this;
+            }
+        };
+
+        struct Chunk {
+            Item e[CH];
+            HashSlot hash;
+            HashSlot keys;
+        };
+
+        std::vector<std::shared_ptr<Chunk>> chunks;
+        size_t n = 0;
+        typename FlatMap<K, V, BW>::Bloom bloom;
+
+        // number of entries
+        size_t size() const { return n; }
+        // true if the map has no entries
+        bool empty() const { return n == 0; }
+        // false means the key is surely missing
+        bool mayContain(K const& key) const { return bloom.test(FlatMap<K, V, BW>::bloomHash(key)); }
+
+        // removes every entry
+        void clear() {
+            chunks.clear();
+            n = 0;
+            bloom.clear();
+        }
+
+        // returns entry i
+        Item const& at(size_t i) const { return chunks[i / CH]->e[i % CH]; }
+        // returns the key of entry i
+        K const& keyAt(size_t i) const { return chunks[i / CH]->e[i % CH].first; }
+        // number of entries in chunk c
+        size_t chunkCount(size_t c) const { return std::min<size_t>(CH, n - c * CH); }
+
+        // returns chunk c, copying it first if it is shared
+        Chunk& uniq(size_t c) {
+            auto& ptr = chunks[c];
+            if (ptr.use_count() > 1) ptr = std::make_shared<Chunk>(*ptr);
+            ptr->hash.v.store(0, std::memory_order_relaxed);
+            ptr->keys.v.store(0, std::memory_order_relaxed);
+            return *ptr;
+        }
+
+        // returns the cached hash of chunk c, computing it if needed
+        template <class F>
+        uint64_t chunkHash(size_t c, F compute) const {
+            auto& slot = chunks[c]->hash.v;
+            uint64_t h = slot.load(std::memory_order_relaxed);
+            if (h == 0) {
+                h = compute(static_cast<Item const*>(chunks[c]->e), chunkCount(c)) | 1u;
+                slot.store(h, std::memory_order_relaxed);
+            }
+            return h;
+        }
+
+        // returns the cached key hash of chunk c, computing it if needed
+        template <class F>
+        uint64_t chunkKeysHash(size_t c, F compute) const {
+            auto& slot = chunks[c]->keys.v;
+            uint64_t h = slot.load(std::memory_order_relaxed);
+            if (h == 0) {
+                h = compute(static_cast<Item const*>(chunks[c]->e), chunkCount(c)) | 1u;
+                slot.store(h, std::memory_order_relaxed);
+            }
+            return h;
+        }
+
+        // returns entry i for writing
+        Item& mut(size_t i) { return uniq(i / CH).e[i % CH]; }
+
+        // finds the first index whose key is not below key
+        size_t lowerIdx(K const& key) const {
+            size_t lo = 0;
+            size_t hi = chunks.size();
+            while (lo < hi) {
+                size_t const mid = (lo + hi) / 2;
+                if (!(key < chunks[mid]->e[0].first)) lo = mid + 1;
+                else hi = mid;
+            }
+            if (lo == 0) return 0;
+            size_t const c = lo - 1;
+            Item const* first = chunks[c]->e;
+            Item const* last = first + chunkCount(c);
+            Item const* it = std::lower_bound(first, last, key, [](Item const& a, K const& b) { return a.first < b; });
+            return c * CH + static_cast<size_t>(it - first);
+        }
+
+        // finds the index of key
+        size_t indexOf(K const& key) const {
+            if (!mayContain(key)) return n;
+            size_t const i = lowerIdx(key);
+            return (i < n && keyAt(i) == key) ? i : n;
+        }
+
+        // value of key, nullptr if missing
+        V const* find(K const& key) const {
+            size_t const i = indexOf(key);
+            return i < n ? &at(i).second : nullptr;
+        }
+
+        // finds the value of key for writing
+        V* find(K const& key) {
+            size_t const i = indexOf(key);
+            return i < n ? &mut(i).second : nullptr;
+        }
+
+        // 1 if the key is in the map, 0 otherwise
+        size_t count(K const& key) const { return indexOf(key) < n ? 1 : 0; }
+
+        // finds the index of key starting from a hint
+        size_t indexHint(K const& key, size_t& hint) const {
+            if (n == 0) return 0;
+            if (hint >= n || key < keyAt(hint)) hint = 0;
+            size_t lo = hint;
+            size_t step = 1;
+            size_t hi = hint;
+            while (hi < n && keyAt(hi) < key) {
+                lo = hi;
+                hi += step;
+                step <<= 1;
+            }
+            if (hi > n) hi = n;
+            while (lo < hi) {
+                size_t const mid = (lo + hi) / 2;
+                if (keyAt(mid) < key) lo = mid + 1;
+                else hi = mid;
+            }
+            hint = lo;
+            return (lo < n && keyAt(lo) == key) ? lo : n;
+        }
+
+        // finds the value of key for writing starting from a hint
+        V* findHint(K const& key, size_t& hint) {
+            size_t const i = indexHint(key, hint);
+            return i < n ? &mut(i).second : nullptr;
+        }
+
+        // inserts an item at position p
+        void insertAt(size_t p, Item const& item) {
+            if (n % CH == 0) chunks.push_back(std::make_shared<Chunk>());
+            ++n;
+            size_t const last = (n - 1) / CH;
+            size_t const pc = p / CH;
+            for (size_t c = last; c > pc; --c) {
+                Chunk& chunk = uniq(c);
+                size_t const cnt = chunkCount(c);
+                for (size_t k = cnt - 1; k > 0; --k) chunk.e[k] = chunk.e[k - 1];
+                chunk.e[0] = chunks[c - 1]->e[CH - 1];
+            }
+            Chunk& chunk = uniq(pc);
+            size_t const off = p - pc * CH;
+            size_t const cnt = chunkCount(pc);
+            for (size_t k = cnt - 1; k > off; --k) chunk.e[k] = chunk.e[k - 1];
+            chunk.e[off] = item;
+        }
+
+        // removes the entry at position p
+        void eraseAt(size_t p) {
+            size_t const last = (n - 1) / CH;
+            for (size_t c = p / CH; c <= last; ++c) {
+                Chunk& chunk = uniq(c);
+                size_t const cnt = chunkCount(c);
+                size_t const start = c == p / CH ? p - c * CH : 0;
+                for (size_t k = start; k + 1 < cnt; ++k) chunk.e[k] = chunk.e[k + 1];
+                if (c < last)
+                    chunk.e[CH - 1] = chunks[c + 1]->e[0];
+                else
+                    chunk.e[cnt - 1] = Item{};
+            }
+            --n;
+            if (n % CH == 0) chunks.pop_back();
+        }
+
+        // value of key, inserted with V{} if missing
+        V& operator[](K const& key) {
+            bloom.set(FlatMap<K, V, BW>::bloomHash(key));
+            size_t const i = lowerIdx(key);
+            if (i < n && keyAt(i) == key) return mut(i).second;
+            insertAt(i, Item(key, V{}));
+            return mut(i).second;
+        }
+
+        // removes key from the map
+        void erase(K const& key) {
+            size_t const i = indexOf(key);
+            if (i < n) eraseAt(i);
+        }
+
+        // removes every entry matching pred
+        template <class Pred>
+        void eraseIf(Pred pred) {
+            size_t first = 0;
+            while (first < n && !pred(at(first))) ++first;
+            if (first == n) return;
+            std::vector<Item> kept;
+            kept.reserve(n - first);
+            for (size_t i = first; i < n; ++i)
+                if (!pred(at(i))) kept.push_back(at(i));
+            size_t const c0 = first / CH;
+            std::vector<Item> tail(chunks[c0]->e, chunks[c0]->e + (first - c0 * CH));
+            tail.insert(tail.end(), kept.begin(), kept.end());
+            chunks.resize(c0);
+            n = c0 * CH;
+            for (Item const& item : tail) {
+                if (n % CH == 0) chunks.push_back(std::make_shared<Chunk>());
+                chunks.back()->e[n % CH] = item;
+                ++n;
+            }
+        }
+
+        struct ConstIter {
+            ChunkMap const* m;
+            size_t i;
+            Item const& operator*() const { return m->at(i); }
+            Item const* operator->() const { return &m->at(i); }
+            ConstIter& operator++() {
+                ++i;
+                return *this;
+            }
+            bool operator!=(ConstIter const& o) const { return i != o.i; }
+            bool operator==(ConstIter const& o) const { return i == o.i; }
+        };
+        ConstIter begin() const { return {this, 0}; }
+        ConstIter end() const { return {this, n}; }
+
+        struct View {
+            ChunkMap const* m;
+            Item const& operator[](size_t i) const { return m->at(i); }
+            size_t size() const { return m->n; }
+            ConstIter begin() const { return m->begin(); }
+            ConstIter end() const { return m->end(); }
+        };
+        View view() const { return View{this}; }
     };
 
     template <typename K>

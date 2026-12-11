@@ -16,8 +16,8 @@ namespace ap::sim {
 
     // brings every object back to its start state and builds the grid, collision index and portal clusters
     void World::build() {
-        if (!platformer) startX = 0.f;
-        if (spawnGroup > 0) {
+        if (!platformer && !startPos.active) startX = 0.f;
+        if (spawnGroup > 0 && !startPos.active) {
             int const mainIdx = mainObjectOf(spawnGroup);
             if (mainIdx >= 0) {
                 Obj const& spawnObj = objs[static_cast<size_t>(mainIdx)];
@@ -621,6 +621,12 @@ namespace ap::sim {
                 world.camClampA = json.boolOr("kA23");
                 world.camClampB = json.boolOr("kA24");
                 world.camUnk322a = json.boolOr("unk322a");
+                world.gdVersion = json.intOr("gdv", 22081);
+                world.startYVelocity = static_cast<float>(json.numOr("startYVel"));
+                world.startSpawnGroupId = json.intOr("startSpawnId");
+                world.startMirror = json.boolOr("startMirror");
+                world.startFreeMode = json.boolOr("startFree");
+                world.p2SpawnGroup = json.intOr("p2Spawn");
                 world.camTestMode = json.boolOr("testMode");
                 world.twoPlayer = json.boolOr("twoPlayer");
                 world.gridSnapOff = json.boolOr("gridSnapOff");
@@ -665,6 +671,17 @@ namespace ap::sim {
                     }
                 continue;
             }
+            if (json.strOr("ev") == "startpos") {
+                world.startPos.active = true;
+                world.startPos.order = json.intOr("order");
+                world.startPos.channel = json.intOr("channel");
+                world.startPos.resetCamera = json.boolOr("resetCamera");
+                world.startPos.loadTime = static_cast<float>(json.numOr("t"));
+                world.startPos.path.clear();
+                if (auto* values = json.get("path"); values && values->kind == jsonl::Value::Array)
+                    for (auto const& e : values->arr) world.startPos.path.push_back(static_cast<float>(e.num));
+                continue;
+            }
             if (json.strOr("ev") == "arearand") {
                 if (auto* values = json.get("v"); values && values->kind == jsonl::Value::Array) {
                     world.areaRand.clear();
@@ -693,6 +710,8 @@ namespace ap::sim {
             }
             o.width = static_cast<float>(json.numOr("w"));
             o.height = static_cast<float>(json.numOr("h"));
+            o.texW = static_cast<float>(json.numOr("cw"));
+            o.texH = static_cast<float>(json.numOr("ch"));
             if (auto* box = json.get("box"); box && box->arr.size() == 2) {
                 o.boxOffX = static_cast<float>(box->arr[0].num);
                 o.boxOffY = static_cast<float>(box->arr[1].num);

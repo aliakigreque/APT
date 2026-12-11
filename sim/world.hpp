@@ -412,6 +412,11 @@ namespace ap::sim {
         // true for a collision block (1816)
         bool isCollisionBlock() const { return id == ObjId::CollisionBlock; }
 
+        float texW = 0;
+        float texH = 0;
+
+        bool linkedMove = false;
+
         // true for every kind of orb
         bool isRing() const {
             return type == YellowJumpRing || type == PinkJumpRing || type == GravityRing || type == GreenRing ||
@@ -422,7 +427,7 @@ namespace ap::sim {
         // true for every kind of pad
         bool isPad() const {
             return type == YellowJumpPad || type == PinkJumpPad || type == GravityPad || type == RedJumpPad ||
-                   type == SpiderPad;
+                    type == SpiderPad;
         }
 
         // the five speed portals
@@ -513,6 +518,15 @@ namespace ap::sim {
         }
     };
 
+    struct StartPosLoad {
+        bool active = false;
+        int order = 0;
+        int channel = 0;
+        bool resetCamera = false;
+        float loadTime = 0.f;
+        std::vector<float> path;
+    };
+
     struct World {
         WorldSerial serial;
 
@@ -531,6 +545,14 @@ namespace ap::sim {
         bool camClampA = false;
         bool camClampB = false;
         bool camUnk322a = false;
+        int gdVersion = 22081;
+        float startYVelocity = 0.f;
+        int startSpawnGroupId = 0;
+        bool startMirror = false;
+        bool startFreeMode = false;
+        int p2SpawnGroup = 0;
+        StartPosLoad startPos;
+        bool gd2091() const { return gdVersion >= 22091; }
         bool camTestMode = false;
 
         uint64_t eventUsed[2] = {0, 0};
@@ -1068,6 +1090,7 @@ namespace ap::sim {
         std::vector<int> advDefOf;
         std::vector<int> areaDefOf;
         std::vector<char> areaTarget;
+        float areaTexHalf = 0.f;
         std::vector<float> areaRand;
         bool hasAreaEffects = false;
 

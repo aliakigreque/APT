@@ -14,6 +14,8 @@ namespace ap::sim {
         int t = 0;
         int p = 1;
         bool held = false;
+        int input = -1;
+        bool pressed() const { return input >= 0 ? input != 0 : held; }
         float x = 0;
         float y = 0;
         float nx = 0;
@@ -80,7 +82,6 @@ namespace ap::sim {
         uint32_t rng = 0;
         bool lt = false;
 
-        // reads flag number i
         bool flag(int i) const { return (flags >> i) & 1u; }
 
         enum : int {
@@ -129,6 +130,7 @@ namespace ap::sim {
         bool platformer = false;
         bool cbs = false;
         bool cos = false;
+        int unk322a = -1;
         float startX = 0;
         float startY = 0;
         float groundP1 = 105.f;

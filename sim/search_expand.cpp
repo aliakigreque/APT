@@ -106,6 +106,18 @@ namespace ap::sim {
             if ((buttons & 2) && !canPress2) continue;
             acts[nActs++] = static_cast<uint8_t>(buttons);
         }
+        if (nActs > 1 && acts[0] == 0 && parentGame->p1.controlsDisabled &&
+            (!parentGame->isDualMode || parentGame->p2.controlsDisabled) && nSpan.cdFrom >= 0 &&
+            parentGame->tick - nSpan.cdFrom >= kCutsceneTicks) {
+            bool listening = false;
+            if (parentGame->trig.on)
+                for (TouchAction const& a : parentGame->trig.r().touches)
+                    if (!a.stopped && !a.paused) {
+                        listening = true;
+                        break;
+                    }
+            if (!listening) nActs = 1;
+        }
         unsigned relItemDelta = ~0u;
         uint32_t deadTakenP = 0;
         if (!deadPortals.empty())
@@ -113,6 +125,23 @@ namespace ap::sim {
                 if (!deadPortals[q].off && std::fabs(deadPortals[q].x - parentGame->p1.x) < 160.f &&
                     portalTakenBy(*parentGame, deadPortals[q].idx))
                     deadTakenP |= 1u << q;
+        uint32_t deadChoiceP = 0;
+        for (size_t q = 0; q < deadChoices.size(); ++q) {
+            DeadChoice const& choice = deadChoices[q];
+            if (choice.off || parentGame->p1.x < choice.x0 - 150.f || parentGame->p1.x > choice.x1 + 150.f) continue;
+            for (int orb : choice.orbs)
+                if (auto const* state = parentGame->osFind(orb); state && state->activated) {
+                    deadChoiceP |= 1u << q;
+                    break;
+                }
+        }
+
+        uint32_t touchAvoidP = 0;
+        for (size_t q = 0; q < avoidTouches.size() && q < 32; ++q) {
+            AvoidTouch const& avoid = avoidTouches[q];
+            if (!avoid.off && std::fabs(avoid.x - parentGame->p1.x) < 600.f && trigActivatedBit(*parentGame, avoid.idx))
+                touchAvoidP |= 1u << q;
+        }
 
         ParentInfo pn{i,         parent,         parentGame, holdingBefore,   holding2Before,
                     nCost,       nFrag,          nLastPress, nLastRelease,    nDebt,
@@ -123,7 +152,18 @@ namespace ap::sim {
                     prevPersist, prevTraps,      itemV0,     paceV0,          countV0,
                     needMask,    prevObbFragile, prevHaz,    prevSpeed,       openPortals,
                     prevRotAmb,  prevRings1,     prevRings2, nRing,           acts,
-                    nActs,       segMode,        minSeg,     relItemDelta,    deadTakenP};
+                    nActs,       segMode,        minSeg,     relItemDelta,    deadTakenP,
+                    deadChoiceP, touchAvoidP};
+        if (!choiceObjs.empty()) {
+            float const px = parentGame->p1.x;
+            auto lo = std::lower_bound(choiceObjs.begin(), choiceObjs.end(), std::make_pair(px - 200.f, -1));
+            auto hi = std::lower_bound(lo, choiceObjs.end(), std::make_pair(px + 200.f, -1));
+            pn.choiceLo = static_cast<size_t>(lo - choiceObjs.begin());
+            pn.choiceHi = std::min(static_cast<size_t>(hi - choiceObjs.begin()), pn.choiceLo + 256);
+            for (size_t k = pn.choiceLo; k < pn.choiceHi; ++k)
+                if (auto const* state = parentGame->osFind(choiceObjs[k].second); state && state->activated)
+                    pn.choiceAct[(k - pn.choiceLo) >> 6] |= 1ull << ((k - pn.choiceLo) & 63);
+        }
         for (int ai = 0; ai < nActs; ++ai) {
             expandAction(wk, pn, ai);
         }
@@ -179,6 +219,31 @@ namespace ap::sim {
                     c.game->killerUid = kDeadPortalKiller;
                     break;
                 }
+            }
+
+        if (!c.game->died && !avoidTouches.empty())
+            for (size_t q = 0; q < avoidTouches.size() && q < 32; ++q) {
+                AvoidTouch const& avoid = avoidTouches[q];
+                if (avoid.off || (pn.touchAvoidP >> q) & 1u || std::fabs(avoid.x - c.game->p1.x) >= 600.f) continue;
+                if (trigActivatedBit(*c.game, avoid.idx)) {
+                    c.game->died = true;
+                    c.game->killerUid = kAvoidTouchKiller;
+                    break;
+                }
+            }
+
+        if (!c.game->died && !deadChoices.empty())
+            for (size_t q = 0; q < deadChoices.size() && !c.game->died; ++q) {
+                DeadChoice const& choice = deadChoices[q];
+                if (choice.off || (pn.deadChoiceP >> q) & 1u || c.game->p1.x < choice.x0 - 150.f ||
+                    c.game->p1.x > choice.x1 + 150.f)
+                    continue;
+                for (int orb : choice.orbs)
+                    if (auto const* state = c.game->osFind(orb); state && state->activated) {
+                        c.game->died = true;
+                        c.game->killerUid = kDeadChoiceKiller;
+                        break;
+                    }
             }
 
         if (!c.game->died && !avoidUids.empty()) {
@@ -294,9 +359,27 @@ namespace ap::sim {
     // stuck and must-take rules, menus and the menu goal
     auto SearchRun::checkStuckAndMenus(ExpandWorker& wk, ParentInfo& pn, int ai, ChildStep& c) -> void {
         c.cSpan = pn.nSpan;
+        for (size_t k = pn.choiceLo; k < pn.choiceHi; ++k) {
+            if ((pn.choiceAct[(k - pn.choiceLo) >> 6] >> ((k - pn.choiceLo) & 63)) & 1u) continue;
+            auto const* state = c.game->osFind(choiceObjs[k].second);
+            if (!state || !state->activated) continue;
+            Obj const& o = c.game->world->objs[static_cast<size_t>(choiceObjs[k].second)];
+            int const mode = o.ringSpawnOnly ? 2 : (o.tf(Obj::TF_ActivateGroup) ? 1 : 0);
+            c.cSpan.choiceSig += KeyHash::splitmix(static_cast<uint64_t>(o.targetGroup) * 4u + static_cast<uint64_t>(mode));
+            c.cSpan.choiceTick = c.game->tick;
+        }
         if (!c.game->isPlatformer && !c.inEndZone && c.game->trig.on)
             c.cSpan.touchCheck(trigTouchSig(*c.game), c.game->tick);
         c.escCostNow = 0;
+        if (c.game->p1.controlsDisabled && c.cSpan.tick >= 0) c.cSpan.tick = c.game->tick;
+        if (!c.game->p1.controlsDisabled)
+            c.cSpan.cdFrom = -1;
+        else if (c.cSpan.cdFrom < 0)
+            c.cSpan.cdFrom = c.game->tick;
+        else if (!c.game->died && !c.game->completed && c.game->tick - c.cSpan.cdFrom > kStallTicks) {
+            c.game->died = true;
+            c.game->killerUid = kStallKiller;
+        }
         if (!c.game->died && opt.stuckKill > 0 && !c.game->isPlatformer && !c.inEndZone &&
             c.cSpan.step(c.game->p1.x, c.game->p1.y, c.game->tick, opt.stuckKill, opt.stuckMargin, c.game->p1.isGoingLeft)) {
             c.game->died = true;
@@ -602,7 +685,8 @@ namespace ap::sim {
                 c.child->cost += lateSpeedCost(*c.game, pn.prevX, cues, opt);
             if (c.game->rotAmb && !pn.prevRotAmb) c.child->cost += opt.rotAmbCost;
             if (opt.missedOrbCost > 0 && (pn.prevRings1.n || pn.prevRings2.n) && !fineNow)
-                c.child->cost += missedOrbsCost(*c.game, pn.prevRings1, pn.prevRings2, opt);
+                c.child->cost += missedOrbsCost(*c.game, pn.prevRings1, pn.prevRings2, opt,
+                                                optionalOrbs.empty() ? nullptr : &optionalOrbs);
             if (pn.persistWatch && trigPersistChanged(*c.game) > pn.prevPersist) c.child->cost += opt.persistChangeCost;
             if (!cues.traps.empty() && trapsTouchedNear(*c.game, cues, pn.prevX) > pn.prevTraps)
                 c.child->cost += opt.trapTouchCost;
@@ -674,16 +758,16 @@ namespace ap::sim {
                 if (Game const* trackedGame = track.at(tick + 1))
                     if (makeKey(*trackedGame, qY, qV) == makeKey(*c.game, qY, qV))
                         std::fprintf(stderr,
-                                     "[track-cost] tick %d x %.0f y %.1f : +%d (press %d portals %d orbs %d attract %d "
-                                     "band %d empty %d obb %d)\n",
-                                     tick + 1, c.game->p1.x, c.game->p1.y, c.child->cost - pn.nCost, c.isPress ? 1 : 0,
-                                     missedPortalsCost(*c.game, pn.prevX, cues, opt, speedMisses),
-                                     (opt.missedOrbCost > 0 && (pn.prevRings1.n || pn.prevRings2.n))
-                                             ? missedOrbsCost(*c.game, pn.prevRings1, pn.prevRings2, opt)
-                                             : 0,
-                                     cues.attract.empty() ? 0 : attractCost(*c.game, cues),
-                                     outOfBand(*c.game, cues) ? 1 : 0, farFromLevel(*c.game, cues) ? 1 : 0,
-                                     (c.game->obbGap < opt.fragileObbGap && !pn.prevObbFragile) ? 1 : 0),
+                                    "[track-cost] tick %d x %.0f y %.1f : +%d (press %d portals %d orbs %d attract %d "
+                                    "band %d empty %d obb %d)\n",
+                                    tick + 1, c.game->p1.x, c.game->p1.y, c.child->cost - pn.nCost, c.isPress ? 1 : 0,
+                                    missedPortalsCost(*c.game, pn.prevX, cues, opt, speedMisses),
+                                    (opt.missedOrbCost > 0 && (pn.prevRings1.n || pn.prevRings2.n))
+                                            ? missedOrbsCost(*c.game, pn.prevRings1, pn.prevRings2, opt)
+                                            : 0,
+                                    cues.attract.empty() ? 0 : attractCost(*c.game, cues),
+                                    outOfBand(*c.game, cues) ? 1 : 0, farFromLevel(*c.game, cues) ? 1 : 0,
+                                    (c.game->obbGap < opt.fragileObbGap && !pn.prevObbFragile) ? 1 : 0),
                                 [&] {
                                     for (int u : pn.prevRings1) std::fprintf(stderr, "  orb uid %d\n", u);
                                 }();
@@ -704,7 +788,7 @@ namespace ap::sim {
         }
         {
             bool const ringNow = c.game->p1.touchedRing || c.game->p1.touchedCustomRing ||
-                                 (c.game->isDualMode && (c.game->p2.touchedRing || c.game->p2.touchedCustomRing));
+                                (c.game->isDualMode && (c.game->p2.touchedRing || c.game->p2.touchedCustomRing));
             c.child->ringSincePress = c.isPress ? ringNow : (pn.nRing || ringNow);
         }
 
@@ -749,8 +833,9 @@ namespace ap::sim {
         nNodes = live.size();
         expandStart = std::chrono::steady_clock::now();
         perThread = 24;
-        if (nodeCostUs > 0.0) perThread = std::clamp(static_cast<int>(250.0 / nodeCostUs), 6, 24);
-        nWorkers = std::min(nThreads, std::max(1, static_cast<int>(nNodes / static_cast<size_t>(perThread))));
+        if (nodeCostUs > 0.0) perThread = std::clamp(static_cast<int>(250.0 / nodeCostUs), 1, 24);
+        nWorkers = std::min(useThreads, std::max(1, static_cast<int>(nNodes / static_cast<size_t>(perThread))));
+        if (nWorkers > 1 && nodeCostUs > 100.0 && nNodes < static_cast<size_t>(useThreads) * 16) chunk = 1;
         if (nWorkers == 1) {
             for (int w = 1; w < nThreads; ++w) nextBuckets[static_cast<size_t>(w)].clear();
             expand(0);
@@ -779,7 +864,75 @@ namespace ap::sim {
             }
         }
         expandEnd = std::chrono::steady_clock::now();
-        res.stats.expandSeconds += std::chrono::duration<double>(expandEnd - expandStart).count();
+        double const expandSeconds = std::chrono::duration<double>(expandEnd - expandStart).count();
+        res.stats.expandSeconds += expandSeconds;
+        tuneRecord(expandSeconds);
+    }
+
+    auto SearchRun::tuneWorkers() -> void {
+        tune.current = -1;
+        if (tune.choices.empty()) {
+            useThreads = nThreads;
+            return;
+        }
+        useThreads = tune.choices[static_cast<size_t>(tune.best)];
+        auto const now = std::chrono::steady_clock::now();
+        if (!tune.measuring) {
+            bool const otherPart = tune.keptCostUs > 0.0 && nodeCostUs > 0.0 &&
+                                   (nodeCostUs > 4.0 * tune.keptCostUs || nodeCostUs < 0.25 * tune.keptCostUs);
+            if (!otherPart && std::chrono::duration<double>(now - tune.keptSince).count() < kTuneKeepSeconds) return;
+            tune.measuring = true;
+            tune.measureLayers = 0;
+            std::fill(tune.wall.begin(), tune.wall.end(), 0.0);
+            std::fill(tune.nodes.begin(), tune.nodes.end(), 0);
+            std::fill(tune.layers.begin(), tune.layers.end(), 0);
+        }
+        int const per = nodeCostUs > 0.0 ? std::clamp(static_cast<int>(250.0 / nodeCostUs), 1, 24) : 24;
+        if (nodeCostUs <= 0.0 || static_cast<int>(live.size()) / per < tune.choices.back() ||
+            static_cast<double>(live.size()) * nodeCostUs < kTuneThreadUs * tune.choices.back()) {
+            if (++tune.measureLayers > kTuneMaxLayers) {
+                tune.measuring = false;
+                tune.keptSince = now;
+                tune.keptCostUs = nodeCostUs;
+            }
+            return;
+        }
+        ++tune.measureLayers;
+        tune.current = tune.next;
+        tune.next = (tune.next + 1) % static_cast<int>(tune.choices.size());
+        useThreads = tune.choices[static_cast<size_t>(tune.current)];
+    }
+
+    auto SearchRun::tuneRecord(double seconds) -> void {
+        if (tune.current < 0) return;
+        size_t const k = static_cast<size_t>(tune.current);
+        tune.wall[k] += seconds;
+        tune.nodes[k] += static_cast<long>(nNodes);
+        ++tune.layers[k];
+        for (size_t c = 0; c < tune.choices.size(); ++c)
+            if (tune.layers[c] < kTuneLayers || tune.wall[c] < kTuneMinSeconds) return;
+        int best = 0;
+        double bestCost = 1e30;
+        for (size_t c = 0; c < tune.choices.size(); ++c) {
+            double const cost = tune.wall[c] / static_cast<double>(std::max(1L, tune.nodes[c]));
+            if (cost < bestCost * 0.98) {
+                best = static_cast<int>(c);
+                bestCost = cost;
+            }
+        }
+        if (debugOptions().check) {
+            std::fprintf(stderr, "[threads] tick %d :", tick);
+            for (size_t c = 0; c < tune.choices.size(); ++c)
+                std::fprintf(stderr, " %d threads %.1f us/state (%d layers)%s", tune.choices[c],
+                            tune.wall[c] * 1e6 / static_cast<double>(std::max(1L, tune.nodes[c])), tune.layers[c],
+                            static_cast<int>(c) == best ? " <-" : "");
+            std::fprintf(stderr, "\n");
+        }
+        tune.best = best;
+        tune.measuring = false;
+        tune.keptSince = std::chrono::steady_clock::now();
+        tune.keptCostUs = nodeCostUs;
+        res.stats.threadsUsed = tune.choices[static_cast<size_t>(best)];
     }
 
 }
