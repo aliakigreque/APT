@@ -9,8 +9,8 @@
 	"developer": "aliaky",
 	"description": "A free bot that finds by itself how to beat a level, using an exact simulation of Geometry Dash physics, with a tick by tick path editor.",
 	"links": {
-		"homepage": "https://github.com/aliakigreque/APT-files",
-		"source": "https://github.com/aliakigreque/APT-files",
+		"homepage": "https://github.com/aliakigreque/APT",
+		"source": "https://github.com/aliakigreque/APT",
 		"community": "https://discord.gg/S4QzXYf65G"
 	},
 	"issues": {
