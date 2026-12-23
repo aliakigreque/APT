@@ -32,8 +32,8 @@ namespace ap::sim {
                     heavy.items[item] = value;
             }
             bool const up = !(value < old);
+            static thread_local std::vector<size_t> pos;
             {
-                static thread_local std::vector<size_t> pos;
                 static thread_local std::vector<CountAction> ents;
                 pos.clear();
                 ents.clear();
@@ -56,19 +56,32 @@ namespace ap::sim {
                     for (size_t k = 0; k < pos.size(); ++k) writable[pos[k]] = ents[k];
                 }
             }
+            auto const& initCounts = g.trig.r().counts;
+            void const* countsPtr = initCounts.data();
+            size_t countsSize = initCounts.size();
+            size_t erasedBefore = 0;
             for (size_t k = 0;;) {
                 size_t foundIdx = SIZE_MAX;
                 {
                     auto const& counts = g.trig.r().counts;
-                    size_t seen = 0;
-                    for (size_t i = 0; i < counts.size(); ++i)
-                        if (counts[i].item == item) {
-                            if (seen == k) {
-                                foundIdx = i;
-                                break;
+                    if (counts.data() == countsPtr && counts.size() == countsSize && k < pos.size()) {
+                        foundIdx = pos[k] - erasedBefore;
+                        if (foundIdx >= counts.size() || counts[foundIdx].item != item) foundIdx = SIZE_MAX;
+                    }
+                    if (foundIdx == SIZE_MAX) {
+                        countsPtr = counts.data();
+                        countsSize = counts.size();
+                        erasedBefore = 0;
+                        size_t seen = 0;
+                        for (size_t i = 0; i < counts.size(); ++i)
+                            if (counts[i].item == item) {
+                                if (seen == k) {
+                                    foundIdx = i;
+                                    break;
+                                }
+                                ++seen;
                             }
-                            ++seen;
-                        }
+                    }
                 }
                 if (foundIdx == SIZE_MAX) break;
                 CountAction const action = g.trig.r().counts[foundIdx];
@@ -87,8 +100,14 @@ namespace ap::sim {
                             auto& writable = g.trig.w().counts;
                             writable.erase(writable.begin() + static_cast<long>(foundIdx));
                             erased = true;
+                            ++erasedBefore;
+                            --countsSize;
+                            countsPtr = writable.data();
                         }
                         toggleGroupTriggered(g, action.group, action.activate, action.uid, action.control, &action.keys);
+                        if (g.trig.r().counts.data() != countsPtr || g.trig.r().counts.size() != countsSize) {
+                            countsPtr = nullptr;
+                        }
                     }
                 }
                 if (!erased) ++k;
@@ -527,7 +546,7 @@ namespace ap::sim {
             int const center = o.centerGroup;
             int const control = o.controlID;
             if (!w.relevantGroup(target) && (areaDef.effectID <= 0 || !w.areaEffectLiveAt(areaDef.effectID))) return;
-            TrigHeavy& heavy = g.trig.w();
+            TrigHeavy& heavy = g.trig.wAreas();
             auto& list = heavy.areasW(areaDef.kind);
             for (auto& inst : list) {
                 if (inst.def == defIdx && inst.target == target && inst.center == center && inst.control == control) {
@@ -595,7 +614,7 @@ namespace ap::sim {
                             break;
                         }
                     if (!any) continue;
-                    for (auto& a : g.trig.w().areasW(kind))
+                    for (auto& a : g.trig.wAreas().areasW(kind))
                         if (a.def == areaDefIdx) areaLoadTransitions(w, a, editDef);
                 }
             } else {
@@ -603,7 +622,7 @@ namespace ap::sim {
                     auto const& list = g.trig.r().areas[kind];
                     for (size_t i = 0; i < list.size(); ++i) {
                         if (w.areaDefs[static_cast<size_t>(list[i].def)].effectID != target) continue;
-                        areaLoadTransitions(w, g.trig.w().areasW(kind)[i], editDef);
+                        areaLoadTransitions(w, g.trig.wAreas().areasW(kind)[i], editDef);
                         if (0 < target) break;
                     }
                 }
@@ -785,7 +804,7 @@ namespace ap::sim {
                     break;
                 }
             if (!any) return;
-            auto& list = g.trig.w().areasW(kind);
+            auto& list = g.trig.wAreas().areasW(kind);
             for (size_t i = 0; i < list.size();) {
                 if (list[i].def != defIdx) {
                     ++i;
@@ -810,7 +829,7 @@ namespace ap::sim {
                         break;
                     }
                 if (!any) continue;
-                auto& list = g.trig.w().areasW(kind);
+                auto& list = g.trig.wAreas().areasW(kind);
                 for (size_t i = 0; i < list.size();) {
                     if (list[i].control != control) {
                         ++i;

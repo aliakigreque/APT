@@ -639,7 +639,7 @@ namespace ap::sim {
                         off->py = off->y;
                     }
             } else if (g.trig.r().M().groupOff.find(static_cast<short>(o.targetGroup))) {
-                auto* off = g.trig.w().Mw().groupOff.find(static_cast<short>(o.targetGroup));
+                auto* off = g.trig.wm().Mw().groupOff.find(static_cast<short>(o.targetGroup));
                 off->px = off->x;
                 off->py = off->y;
             }

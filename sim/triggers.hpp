@@ -483,7 +483,11 @@ namespace ap::sim {
         int areaCounter = 0;
         uint8_t areasUnsorted = 0;
         mutable uint64_t hashValue = 0;
+        mutable uint64_t bodyHash = 0;
+        mutable uint64_t offHash = 0;
         mutable bool hashValid = false;
+        mutable bool bodyHashValid = false;
+        mutable bool offHashValid = false;
         mutable uint64_t actHash = 0;
         mutable bool actHashValid = false;
         int owner = trigThreadId();
@@ -567,8 +571,66 @@ namespace ap::sim {
         // read heavy state
         TrigHeavy const& r() const { return *h; }
 
-        // write heavy state, copies it first if shared
+        // write heavy state, copies it first if shared (invalidates bodyHash + hash)
         TrigHeavy& w() {
+            if (h.use_count() > 1) {
+                h = std::make_shared<TrigHeavy>(*h);
+                h->owner = trigThreadId();
+                ++g_trigCounters[0];
+            }
+            h->hashValid = false;
+            h->bodyHashValid = false;
+            return *h;
+        }
+
+        // write motion-only fields (mo, anyMotion); preserves bodyHash, offHash, actHash
+        TrigHeavy& wm() {
+            if (h.use_count() > 1) {
+                h = std::make_shared<TrigHeavy>(*h);
+                h->owner = trigThreadId();
+                ++g_trigCounters[0];
+            }
+            h->hashValid = false;
+            return *h;
+        }
+
+        // write offBits/offCount/offBloom only; preserves bodyHash, actHash
+        TrigHeavy& wOff() {
+            if (h.use_count() > 1) {
+                h = std::make_shared<TrigHeavy>(*h);
+                h->owner = trigThreadId();
+                ++g_trigCounters[0];
+            }
+            h->hashValid = false;
+            h->offHashValid = false;
+            return *h;
+        }
+
+        // write actBits only; preserves bodyHash, offHash
+        TrigHeavy& wAct() {
+            if (h.use_count() > 1) {
+                h = std::make_shared<TrigHeavy>(*h);
+                h->owner = trigThreadId();
+                ++g_trigCounters[0];
+            }
+            h->hashValid = false;
+            h->actHashValid = false;
+            return *h;
+        }
+
+        // write spawnCursor only; preserves bodyHash, offHash, actHash
+        TrigHeavy& wCur() {
+            if (h.use_count() > 1) {
+                h = std::make_shared<TrigHeavy>(*h);
+                h->owner = trigThreadId();
+                ++g_trigCounters[0];
+            }
+            h->hashValid = false;
+            return *h;
+        }
+
+        // write areas/areaCounter/areasUnsorted only; preserves bodyHash, offHash, actHash
+        TrigHeavy& wAreas() {
             if (h.use_count() > 1) {
                 h = std::make_shared<TrigHeavy>(*h);
                 h->owner = trigThreadId();
@@ -596,6 +658,84 @@ namespace ap::sim {
 
         // true if a group moved
         bool anyMotion() const { return h && h->anyMotion; }
+
+        TrigState() = default;
+        TrigState(TrigState&&) noexcept = default;
+        TrigState& operator=(TrigState&&) noexcept = default;
+
+        TrigState(TrigState const& o) { copyFrom(o); }
+        TrigState& operator=(TrigState const& o) {
+            if (this != &o) copyFrom(o);
+            return *this;
+        }
+
+        // Slim copy: skips inactive trigger state and avoids copying empty vectors/maps.
+        void copyFrom(TrigState const& o) {
+            on = o.on;
+            if (!on) {
+                camTrack = false;
+                h.reset();
+                d.reset();
+                areaOffP.reset();
+                areaYBits.reset();
+                pv.reset();
+                if (!yHist.empty()) yHist.clear();
+                if (!afRing.empty()) afRing.clear();
+                if (!afRingH.empty()) afRingH.clear();
+                if (!collided.items.empty()) collided.clear();
+                if (!spawnedThisTick.items.empty()) spawnedThisTick.clear();
+                if (!tweens.items.empty()) tweens.clear();
+                if (!evStamps.empty()) evStamps.clear();
+                if (!areaMoved.empty()) areaMoved.clear();
+                if (!stateBlk.empty()) stateBlk.clear();
+                return;
+            }
+            camTrack = o.camTrack;
+            if (h.get() != o.h.get()) h = o.h;
+            if (d.get() != o.d.get()) d = o.d;
+            if (areaOffP.get() != o.areaOffP.get()) areaOffP = o.areaOffP;
+            if (areaYBits.get() != o.areaYBits.get()) areaYBits = o.areaYBits;
+            if (pv.get() != o.pv.get()) pv = o.pv;
+
+            yHistIdx = o.yHistIdx;
+            yHistAcc = o.yHistAcc;
+            afU5 = o.afU5;
+            afU6 = o.afU6;
+            afN = o.afN;
+            afHashObj = o.afHashObj;
+            afHashP = o.afHashP;
+            spawnRepeats = o.spawnRepeats;
+            spawnAbuse = o.spawnAbuse;
+            queuedTimeWarp = o.queuedTimeWarp;
+            cameraOffsetX = o.cameraOffsetX;
+            targetOffX = o.targetOffX;
+            targetOffY = o.targetOffY;
+            playerDx = o.playerDx;
+            playerDy = o.playerDy;
+            areaVer = o.areaVer;
+            areaVerS = o.areaVerS;
+            areaSplitSig = o.areaSplitSig;
+            areaVerY = o.areaVerY;
+
+            if (!o.yHist.empty()) yHist = o.yHist;
+            else if (!yHist.empty()) yHist.clear();
+            if (!o.afRing.empty()) afRing = o.afRing;
+            else if (!afRing.empty()) afRing.clear();
+            if (!o.afRingH.empty()) afRingH = o.afRingH;
+            else if (!afRingH.empty()) afRingH.clear();
+            if (!o.collided.items.empty()) collided = o.collided;
+            else if (!collided.items.empty()) collided.clear();
+            if (!o.spawnedThisTick.items.empty()) spawnedThisTick = o.spawnedThisTick;
+            else if (!spawnedThisTick.items.empty()) spawnedThisTick.clear();
+            if (!o.tweens.items.empty()) tweens = o.tweens;
+            else if (!tweens.items.empty()) tweens.clear();
+            if (!o.evStamps.empty()) evStamps = o.evStamps;
+            else if (!evStamps.empty()) evStamps.clear();
+            if (!o.areaMoved.empty()) areaMoved = o.areaMoved;
+            else if (!areaMoved.empty()) areaMoved.clear();
+            if (!o.stateBlk.empty()) stateBlk = o.stateBlk;
+            else if (!stateBlk.empty()) stateBlk.clear();
+        }
     };
 
     bool isSpawnableTrigger(int id);

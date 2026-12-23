@@ -38,7 +38,13 @@ namespace ap::sim {
                 }
             }
             if (H.offCount) {
-                for (uint64_t x : H.offBits) h = mix64(h, x);
+                if (!H.offHashValid) {
+                    uint64_t oh = mix64(0x5a827999ull, static_cast<uint64_t>(static_cast<uint32_t>(H.offCount)));
+                    for (uint64_t x : H.offBits) oh = mix64(oh, x);
+                    H.offHash = oh;
+                    H.offHashValid = true;
+                }
+                h = mix64(h, H.offHash);
             }
             return h;
         }
@@ -63,31 +69,38 @@ namespace ap::sim {
             uint64_t mv = ~0ull;
             WKey w;
             std::vector<std::pair<int, int>> byCell;
-            std::vector<uint32_t> outStamp;
-            uint32_t stamp = 0;
         };
-        thread_local BlkIdx bix;
+        constexpr size_t kBlkIdxCap = 16;
+        thread_local std::array<BlkIdx, kBlkIdxCap> bixCache;
+        thread_local size_t bixEvict = 0;
+        thread_local BlkIdx* bixP = nullptr;
+        bixP = nullptr;
         TrigMotion const* motion = g.trig.h ? &g.trig.r().M() : nullptr;
         bool const anyBlkMoved = motion && !motion->blkCell.items.empty();
         bool const blkSmall = anyBlkMoved && motion->blkCell.items.size() <= 24;
-        if (anyBlkMoved && !blkSmall && (bix.mv != motion->ver || bix.w != &w || (g_noShare & 2))) {
-            if (bix.w != &w || bix.outStamp.size() != w.objs.size()) {
-                bix.outStamp.assign(w.objs.size(), 0);
-                bix.stamp = 0;
+        if (anyBlkMoved && !blkSmall) {
+            if (!(g_noShare & 2) && motion->ver != 0) {
+                for (auto& slot : bixCache) {
+                    if (slot.mv == motion->ver && slot.w == &w) {
+                        bixP = &slot;
+                        break;
+                    }
+                }
             }
-            bix.mv = motion->ver;
-            bix.w = &w;
-            bix.byCell.clear();
-            if (++bix.stamp == 0) {
-                std::fill(bix.outStamp.begin(), bix.outStamp.end(), 0u);
-                bix.stamp = 1;
+            if (!bixP || bixP->mv != motion->ver || bixP->w != &w || (g_noShare & 2)) {
+                bixP = &bixCache[bixEvict & (kBlkIdxCap - 1)];
+                bixEvict = (bixEvict + 1) & (kBlkIdxCap - 1);
+                bixP->mv = motion->ver;
+                bixP->w = &w;
+                bixP->byCell.clear();
+                bixP->byCell.reserve(motion->blkCell.items.size());
+                for (auto const& e : motion->blkCell.items) {
+                    bixP->byCell.emplace_back(e.second, e.first);
+                }
+                if (bixP->byCell.size() > 1) std::sort(bixP->byCell.begin(), bixP->byCell.end());
             }
-            for (auto const& e : motion->blkCell.items) {
-                bix.byCell.emplace_back(e.second, e.first);
-                bix.outStamp[static_cast<size_t>(e.first)] = bix.stamp;
-            }
-            if (bix.byCell.size() > 1) std::sort(bix.byCell.begin(), bix.byCell.end());
         }
+        BlkIdx const& bix = bixP ? *bixP : bixCache[0];
         auto const& areaMoved = g.trig.areaMoved;
         thread_local std::vector<int> mvArea;
         mvArea.clear();
@@ -131,7 +144,7 @@ namespace ap::sim {
                     auto const& col = w.blockMovCells[static_cast<size_t>(cx)];
                     for (int cy = cellY0; cy <= cellY1 && static_cast<size_t>(cy) < col.size(); ++cy) {
                         for (int idx : col[static_cast<size_t>(cy)]) {
-                            if (anyBlkMoved && (blkSmall ? motion->blkCell.find(idx) != nullptr : bix.outStamp[static_cast<size_t>(idx)] == bix.stamp))
+                            if (anyBlkMoved && motion->blkCell.find(idx) != nullptr)
                                 continue;
                             take(idx);
                         }
@@ -167,35 +180,37 @@ namespace ap::sim {
             return a.x <= b.x + b.w && b.x <= a.x + a.w && a.y <= b.y + b.h && b.y <= a.y + a.h;
         };
 
-        thread_local int bpWin = 0;
-        thread_local int bpReuse = 0;
-        thread_local int bpBuild = 0;
-        thread_local int bpCool = 0;
+        constexpr size_t kBlkPassCap = 16;
+        thread_local std::array<BlkPass, kBlkPassCap> bpPool;
+        thread_local KeySlotTable<6> bpIdx;
+        thread_local size_t bpEvict = 0;
+        thread_local size_t bpIdxAdds = 0;
         thread_local WKey bpW;
         if (bpW != &w) {
             bpW = &w;
-            bpWin = bpReuse = bpBuild = bpCool = 0;
+            bpIdx.clear();
+            bpIdxAdds = 0;
+            for (auto& bp : bpPool) bp.valid = false;
+            bpEvict = 0;
         }
-        bool const cool = bpCool > 0;
-        if (cool) --bpCool;
-        bool const cacheOn = !cool && !(g_noShare & 2) && dynCount >= 30 && g.trig.h && g.trig.d && g.rotOvN == 0;
+        bool const cacheOn = !(g_noShare & 2) && dynCount >= 30 && g.trig.h && g.trig.d && g.rotOvN == 0;
         uint64_t const passKey = cacheOn ? blkPassKey(g) : 0;
-        bool const reuse = cacheOn && tl_blkPass.valid && tl_blkPass.w == &w && tl_blkPass.key == passKey;
-        bool const build = cacheOn && !reuse && tl_blkPassLast == passKey && tl_blkPassLastW == &w;
+        int bpSlot = -1;
         if (cacheOn) {
-            tl_blkPassLast = passKey;
-            tl_blkPassLastW = &w;
+            bpSlot = bpIdx.find(passKey, [&](int s) {
+                return bpPool[static_cast<size_t>(s)].valid && bpPool[static_cast<size_t>(s)].w == &w &&
+                       bpPool[static_cast<size_t>(s)].key == passKey;
+            });
         }
-        BlkPass& cache = (reuse || build) ? tl_blkPass : tl_blkScratch;
+        bool const reuse = cacheOn && bpSlot >= 0;
+        bool const build = cacheOn && !reuse;
+        if (build) {
+            bpSlot = static_cast<int>(bpEvict & (kBlkPassCap - 1));
+            bpEvict = (bpEvict + 1) & (kBlkPassCap - 1);
+            bpPool[static_cast<size_t>(bpSlot)].valid = false;
+        }
+        BlkPass& cache = (reuse || build) ? bpPool[static_cast<size_t>(bpSlot)] : tl_blkScratch;
         bool const shared = reuse || build;
-        if (cacheOn) {
-            bpReuse += reuse ? 1 : 0;
-            bpBuild += build ? 1 : 0;
-            if (++bpWin >= 512) {
-                if (bpReuse < 3 * std::max(bpBuild, 1)) bpCool = 4096;
-                bpWin = bpReuse = bpBuild = 0;
-            }
-        }
         if (!reuse) {
             cache.valid = false;
             cache.dRect.resize(dynCount);
@@ -467,6 +482,16 @@ namespace ap::sim {
                 cache.key = passKey;
                 cache.w = &w;
                 cache.valid = true;
+                if (++bpIdxAdds >= 32) {
+                    bpIdx.clear();
+                    bpIdxAdds = 0;
+                    for (int s = 0; s < static_cast<int>(kBlkPassCap); ++s) {
+                        if (bpPool[static_cast<size_t>(s)].valid && bpPool[static_cast<size_t>(s)].w == &w)
+                            bpIdx.add(bpPool[static_cast<size_t>(s)].key, s);
+                    }
+                } else {
+                    bpIdx.add(passKey, bpSlot);
+                }
             }
 
             thread_local std::vector<uint32_t> usedSt;
@@ -685,7 +710,7 @@ namespace ap::sim {
             if (!reached(o, g.reversedChannels.contains(ch))) break;
             ++cursor;
             if (ch == 0)
-                T.w().spawnCursor = cursor;
+                T.wCur().spawnCursor = cursor;
             else
                 T.w().spawnCursors[ch] = cursor;
             if (g_trace) {

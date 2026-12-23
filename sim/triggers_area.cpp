@@ -38,6 +38,7 @@ namespace ap::sim {
             int stamp = -1;
             WKey w;
             std::vector<std::pair<uint64_t, std::vector<std::array<int, 5>>>> e;
+            KeySlotTable<11> idx;
         };
         static thread_local M memo;
         int const now = tickStamp(g);
@@ -45,6 +46,7 @@ namespace ap::sim {
             memo.stamp = now;
             memo.w = g.world;
             memo.e.clear();
+            memo.idx.clear();
         }
         uint64_t sharedKey =
                 mix64(ownBits ? mix64(g.trig.areaVerS, 0x5157a11ull) : g.trig.areaVer, trigHeavyHash(g.trig.r()));
@@ -61,12 +63,10 @@ namespace ap::sim {
         }
         sharedKey = mix64(sharedKey, sharedCount);
         std::vector<std::array<int, 5>> const* sharedCells = nullptr;
-        for (auto const& E : memo.e) {
-            if (E.first == sharedKey) {
-                sharedCells = &E.second;
-                ++g_areaMemoStat[3];
-                break;
-            }
+        if (int found = memo.idx.find(sharedKey, [&](int i) { return memo.e[static_cast<size_t>(i)].first == sharedKey; });
+            found >= 0) {
+            sharedCells = &memo.e[static_cast<size_t>(found)].second;
+            ++g_areaMemoStat[3];
         }
         static thread_local std::vector<std::array<int, 5>> sharedScratch;
         if (!sharedCells) {
@@ -82,6 +82,7 @@ namespace ap::sim {
             }
             ++g_areaMemoStat[4];
             if (memo.e.size() < 512) {
+                memo.idx.add(sharedKey, static_cast<int>(memo.e.size()));
                 memo.e.emplace_back(sharedKey, sharedScratch);
                 sharedCells = &memo.e.back().second;
             } else
@@ -169,19 +170,19 @@ namespace ap::sim {
             int stamp = -1;
             WKey w;
             std::vector<std::pair<uint64_t, std::vector<std::array<int, 5>>>> e;
+            KeySlotTable<11> idx;
         };
         static thread_local MY ownMemo;
         if (ownMemo.stamp != now || ownMemo.w != g.world) {
             ownMemo.stamp = now;
             ownMemo.w = g.world;
             ownMemo.e.clear();
+            ownMemo.idx.clear();
         }
         std::vector<std::array<int, 5>> const* ownCells = nullptr;
-        for (auto const& E : ownMemo.e) {
-            if (E.first == ownKey) {
-                ownCells = &E.second;
-                break;
-            }
+        if (int found = ownMemo.idx.find(ownKey, [&](int i) { return ownMemo.e[static_cast<size_t>(i)].first == ownKey; });
+            found >= 0) {
+            ownCells = &ownMemo.e[static_cast<size_t>(found)].second;
         }
         static thread_local std::vector<std::array<int, 5>> ownScratch;
         if (!ownCells) {
@@ -196,6 +197,7 @@ namespace ap::sim {
                 }
             }
             if (ownMemo.e.size() < 512) {
+                ownMemo.idx.add(ownKey, static_cast<int>(ownMemo.e.size()));
                 ownMemo.e.emplace_back(ownKey, ownScratch);
                 ownCells = &ownMemo.e.back().second;
             } else
@@ -414,6 +416,7 @@ namespace ap::sim {
                 int stamp = -1;
                 WKey w;
                 std::vector<E> e;
+                KeySlotTable<7> idx;
             };
 
             struct WorkScope {
@@ -1266,60 +1269,73 @@ namespace ap::sim {
                     int stamp = -1;
                     WKey w;
                     std::vector<std::pair<std::pair<uint64_t, uint64_t>, std::shared_ptr<TrigHeavy>>> e;
+                    KeySlotTable<8> idx;
                 };
                 static thread_local AnimMemo am;
                 uint64_t animKey = 0;
                 uint64_t dtBits = 0;
                 bool const animMemoOn = anyAnim && !(g_noShare & 1);
+                uint64_t animHash = 0;
                 if (animMemoOn) {
                     if (am.stamp != now || am.w != g.world) {
                         am.stamp = now;
                         am.w = g.world;
                         am.e.clear();
+                        am.idx.clear();
                     }
                     animKey = trigHeavyHash(*heavyIn);
                     dtBits = bits64(dtSec);
-                    for (auto const& x : am.e) {
-                        if (x.first.first == animKey && x.first.second == dtBits) {
-                            T->h = x.second;
-                            anyAnim = false;
-                            break;
-                        }
+                    animHash = mix64(animKey, dtBits);
+                    if (int found = am.idx.find(animHash, [&](int i) {
+                            auto const& x = am.e[static_cast<size_t>(i)];
+                            return x.first.first == animKey && x.first.second == dtBits;
+                        });
+                        found >= 0) {
+                        T->h = am.e[static_cast<size_t>(found)].second;
+                        anyAnim = false;
                     }
                 }
                 if (anyAnim) {
-                    TrigHeavy& H = T->w();
+                    TrigHeavy& H = T->wAreas();
                     struct Commit {
                         bool on;
-                        uint64_t k, d;
+                        uint64_t k, d, kh;
                         TrigState& T;
 
                         ~Commit() {
-                            if (on && am.e.size() < 64) am.e.push_back({{k, d}, T.h});
+                            if (on && am.e.size() < 64) {
+                                am.idx.add(kh, static_cast<int>(am.e.size()));
+                                am.e.push_back({{k, d}, T.h});
+                            }
                         }
-                    } const commit{animMemoOn, animKey, dtBits, *T};
+                    } const commit{animMemoOn, animKey, dtBits, animHash, *T};
                     struct AreasAnimMemo {
                         int stamp = -1;
                         WKey w;
                         std::vector<std::tuple<uint64_t, uint64_t, std::shared_ptr<AreaLists>>> e;
+                        KeySlotTable<8> idx;
                     };
                     static thread_local AreasAnimMemo aam;
                     bool done = false;
                     uint64_t areasHash = 0;
+                    uint64_t aamHash = 0;
                     if (animMemoOn) {
                         if (aam.stamp != now || aam.w != g.world) {
                             aam.stamp = now;
                             aam.w = g.world;
                             aam.e.clear();
+                            aam.idx.clear();
                         }
                         areasHash = trigAreasHash(H);
-                        for (auto const& x : aam.e) {
-                            if (std::get<0>(x) == areasHash && std::get<1>(x) == dtBits) {
-                                H.areas.p = std::get<2>(x);
-                                H.hashValid = false;
-                                done = true;
-                                break;
-                            }
+                        aamHash = mix64(areasHash, dtBits);
+                        if (int found = aam.idx.find(aamHash, [&](int i) {
+                                auto const& x = aam.e[static_cast<size_t>(i)];
+                                return std::get<0>(x) == areasHash && std::get<1>(x) == dtBits;
+                            });
+                            found >= 0) {
+                            H.areas.p = std::get<2>(aam.e[static_cast<size_t>(found)]);
+                            H.hashValid = false;
+                            done = true;
                         }
                     }
                     if (!done) {
@@ -1352,7 +1368,10 @@ namespace ap::sim {
                                 }
                             }
                         }
-                        if (animMemoOn && aam.e.size() < 64) aam.e.emplace_back(areasHash, dtBits, H.areas.p);
+                        if (animMemoOn && aam.e.size() < 64) {
+                            aam.idx.add(aamHash, static_cast<int>(aam.e.size()));
+                            aam.e.emplace_back(areasHash, dtBits, H.areas.p);
+                        }
                     }
                 }
             }
@@ -1361,7 +1380,7 @@ namespace ap::sim {
         // sorts the areas by priority and finds what their effects depend on: player y, camera, second player
         auto AreaStep::findDependencies() -> void {
             if (T->r().areasUnsorted) {
-                TrigHeavy& heavyW = T->w();
+                TrigHeavy& heavyW = T->wAreas();
                 for (int k = 0; k < 3; ++k) {
                     if (!(heavyW.areasUnsorted & (1u << k))) continue;
                     auto& list = heavyW.areasW(k);
@@ -1416,30 +1435,35 @@ namespace ap::sim {
                     amo.stamp = now;
                     amo.w = g.world;
                     amo.e.clear();
+                    amo.idx.clear();
                 }
-                for (auto const& E : amo.e) {
-                    if (E.ver != T->areaVer || E.hH != hH || E.pvH != pvH || E.dH != dH) continue;
-                    if (bits64(E.dt) != bits64(dtSec) || E.x != g.p1.x || E.y != keyY || E.x2 != keyX2 ||
-                        E.y2 != keyY2 || E.camX != keyCX || E.camY != keyCY || E.zoom != keyZ || E.dual != keyDual)
-                        continue;
+                uint64_t const amoHash = mix64(mix64(T->areaVer, hH), mix64(pvH, dH));
+                int const amoFound = amo.idx.find(amoHash, [&](int i) {
+                    auto const& E = amo.e[static_cast<size_t>(i)];
+                    return E.ver == T->areaVer && E.hH == hH && E.pvH == pvH && E.dH == dH &&
+                           bits64(E.dt) == bits64(dtSec) && E.x == g.p1.x && E.y == keyY && E.x2 == keyX2 &&
+                           E.y2 == keyY2 && E.camX == keyCX && E.camY == keyCY && E.zoom == keyZ && E.dual == keyDual;
+                });
+                if (amoFound >= 0) {
+                    auto const& E = amo.e[static_cast<size_t>(amoFound)];
                     if (debugOptions().memoCheck) {
                         memoCheckPending = E.off;
                         memoCheckHit = true;
-                        break;
+                    } else {
+                        T->areaOffP = E.off;
+                        T->areaMoved = E.moved;
+                        T->areaVer = E.outVer;
+                        noSplit();
+                        ++g_areaMemoStat[0];
+                        ++amoHits;
+                        if (++amoCalls >= 512) {
+                            if (amoHits * 4 < amoCalls) amoOff = 4096;
+                            amoCalls = 0;
+                            amoHits = 0;
+                        }
+                        addAfMoved(g);
+                        return Flow::Return;
                     }
-                    T->areaOffP = E.off;
-                    T->areaMoved = E.moved;
-                    T->areaVer = E.outVer;
-                    noSplit();
-                    ++g_areaMemoStat[0];
-                    ++amoHits;
-                    if (++amoCalls >= 512) {
-                        if (amoHits * 4 < amoCalls) amoOff = 4096;
-                        amoCalls = 0;
-                        amoHits = 0;
-                    }
-                    addAfMoved(g);
-                    return Flow::Return;
                 }
             }
             return Flow::Next;
@@ -1490,17 +1514,17 @@ namespace ap::sim {
                     }
                 }
                 static thread_local std::vector<std::shared_ptr<SplitInfo>> splitCache;
+                static thread_local KeySlotTable<6> splitIdx;
                 static thread_local WKey splitWorld;
                 if (splitWorld != &*w) {
                     splitCache.clear();
+                    splitIdx.clear();
                     splitWorld = &*w;
                 }
                 SplitInfo const* split = nullptr;
-                for (auto const& c : splitCache) {
-                    if (c->sig == sig) {
-                        split = c.get();
-                        break;
-                    }
+                if (int found = splitIdx.find(sig, [&](int i) { return splitCache[static_cast<size_t>(i)]->sig == sig; });
+                    found >= 0) {
+                    split = splitCache[static_cast<size_t>(found)].get();
                 }
                 if (!split) {
                     auto info = std::make_shared<SplitInfo>();
@@ -1711,7 +1735,11 @@ namespace ap::sim {
                         }
                     }
                     info->yBits = std::make_shared<std::vector<uint64_t> const>(std::move(ownBits));
-                    if (splitCache.size() >= 16) splitCache.erase(splitCache.begin());
+                    if (splitCache.size() >= 16) {
+                        splitCache.clear();
+                        splitIdx.clear();
+                    }
+                    splitIdx.add(sig, static_cast<int>(splitCache.size()));
                     splitCache.push_back(info);
                     split = info.get();
                 }
@@ -1752,12 +1780,14 @@ namespace ap::sim {
                             int stamp = -1;
                             WKey w;
                             std::vector<E> e;
+                            KeySlotTable<11> idx;
                         };
                         static thread_local SM sm;
                         if (sm.stamp != now || sm.w != g.world) {
                             sm.stamp = now;
                             sm.w = g.world;
                             sm.e.clear();
+                            sm.idx.clear();
                         }
                         TrigMotion const& motion = H->M();
                         uint64_t sharedHash = 0;
@@ -1895,18 +1925,21 @@ namespace ap::sim {
                         bool const sKeyDual = (split->needP2S || split->needCamXS) && g.isDualMode;
                         float const sKeyCamX = split->needCamXS ? g.cam.px : 0.f;
                         float const sKeyZoom = split->needCamXS ? g.cameraZoom : 0.f;
-                        for (auto const& E : sm.e) {
-                            if (E.sIn != sharedInVer || E.hH != sharedHash || E.dH != sharedDynHash ||
-                                E.sig != split->sig || bits64(E.dt) != bits64(dtSec) || E.x != g.p1.x ||
-                                E.x2 != sKeyX2 || E.dual != sKeyDual)
-                                continue;
-                            if (bits64(E.cx) != bits64(sKeyCamX) || bits64(E.z) != bits64(sKeyZoom)) continue;
+                        uint64_t const smHash = mix64(mix64(sharedInVer, sharedHash), mix64(sharedDynHash, split->sig));
+                        if (int foundSm = sm.idx.find(smHash, [&](int i) {
+                                auto const& E = sm.e[static_cast<size_t>(i)];
+                                return E.sIn == sharedInVer && E.hH == sharedHash && E.dH == sharedDynHash &&
+                                       E.sig == split->sig && bits64(E.dt) == bits64(dtSec) && E.x == g.p1.x &&
+                                       E.x2 == sKeyX2 && E.dual == sKeyDual &&
+                                       bits64(E.cx) == bits64(sKeyCamX) && bits64(E.z) == bits64(sKeyZoom);
+                            });
+                            foundSm >= 0) {
+                            auto const& E = sm.e[static_cast<size_t>(foundSm)];
                             sharedOut = E.out;
                             sharedVer = E.outVer;
                             found = true;
                             ++g_areaMemoStat[0];
                             ++g_areaSplitStat[0];
-                            break;
                         }
                         if (!found) {
                             ++g_areaSplitStat[1];
@@ -1916,6 +1949,7 @@ namespace ap::sim {
                             sharedOut = finishWork();
                             sharedVer = sharedOut ? canonVer(sharedOut->items, all) : kEmptyVer;
                             if (sm.e.size() < 512) {
+                                sm.idx.add(smHash, static_cast<int>(sm.e.size()));
                                 sm.e.push_back(SM::E{sharedInVer, sharedHash, sharedDynHash, split->sig, sharedVer, dtSec, g.p1.x, sKeyX2, sKeyCamX, sKeyZoom, sKeyDual, sharedOut, sharedGroupsHash, sharedInstHash, nullptr});
                             }
                         }
@@ -1942,6 +1976,7 @@ namespace ap::sim {
                         int stamp = -1;
                         WKey w;
                         std::vector<E> e;
+                        KeySlotTable<11> idx;
                     };
                     static thread_local YM ym;
                     bool const ownMemoOn = ownPart;
@@ -2017,6 +2052,7 @@ namespace ap::sim {
                             ym.stamp = now;
                             ym.w = g.world;
                             ym.e.clear();
+                            ym.idx.clear();
                         }
                         uint64_t const ownInVer = (T->areaSplitSig == split->sig && T->areaVerY != 0) ? T->areaVerY : canonVer(T->areaOff().items, isOwn);
                         ownKeyParts[0] = mix64(split->sig, sharedVer);
@@ -2033,11 +2069,9 @@ namespace ap::sim {
                         ownKeyParts[5] = mix64(posHash, g.isDualMode ? 0xd0a1ull : 0x51e9ull);
                         ownKey = 0x59e7a11ull;
                         for (uint64_t c : ownKeyParts) ownKey = mix64(ownKey, c);
-                        for (auto const& E : ym.e) {
-                            if (E.k == ownKey) {
-                                ownHit = &E;
-                                break;
-                            }
+                        if (int foundYm = ym.idx.find(ownKey, [&](int i) { return ym.e[static_cast<size_t>(i)].k == ownKey; });
+                            foundYm >= 0) {
+                            ownHit = &ym.e[static_cast<size_t>(foundYm)];
                         }
                     }
                     if (ownHit) {
@@ -2131,6 +2165,7 @@ namespace ap::sim {
                         T->areaVer = T->areaOffEmpty() ? 0 : (ownVer != kEmptyVer ? mix64(mix64(sharedVer, ownVer), 0x7e11a5ull) : mix64(sharedVer, 0x5ab1e5ull));
                         finishState();
                         if (ownMemoOn && ym.e.size() < 512) {
+                            ym.idx.add(ownKey, static_cast<int>(ym.e.size()));
                             ym.e.push_back(YM::E{ownKey,
                                                 ownVer,
                                                 T->areaVer,
@@ -2235,6 +2270,8 @@ namespace ap::sim {
                 T->areaVer = cit->second;
             }
             if (memoOn && amo.e.size() < 32) {
+                uint64_t const amoHash = mix64(mix64(inVer, hH), mix64(pvH, dH));
+                amo.idx.add(amoHash, static_cast<int>(amo.e.size()));
                 AreaMemo::E entry;
                 entry.ver = inVer;
                 entry.outVer = T->areaVer;

@@ -83,6 +83,137 @@ namespace ap::sim {
         }
     };
 
+    // Small-buffer vector with heap overflow: zero heap allocs for size <= N, lossless beyond N.
+    template <typename T, int N>
+    struct FlexVec {
+        int n = 0;
+        int cap = N;
+        T* heap = nullptr;
+        T data[N]{};
+
+        FlexVec() = default;
+
+        FlexVec(FlexVec const& o) : n(o.n), cap(N), heap(nullptr) {
+            if (n > 0) {
+                if (o.heap) {
+                    heap = new T[static_cast<size_t>(n)];
+                    cap = n;
+                    std::copy_n(o.heap, n, heap);
+                } else {
+                    std::copy_n(o.data, n, data);
+                }
+            }
+        }
+
+        FlexVec(FlexVec&& o) noexcept : n(o.n), cap(o.cap), heap(o.heap) {
+            if (!o.heap && n > 0) std::copy_n(o.data, n, data);
+            o.n = 0;
+            o.cap = N;
+            o.heap = nullptr;
+        }
+
+        FlexVec& operator=(FlexVec const& o) {
+            if (this == &o) return *this;
+            int const on = o.n;
+            if (on == 0) {
+                n = 0;
+                return *this;
+            }
+            if (!o.heap) {
+                T const* src = o.data;
+                if (heap) {
+                    std::copy_n(src, on, heap);
+                } else {
+                    std::copy_n(src, on, data);
+                }
+                n = on;
+                return *this;
+            }
+            if (!heap || cap < on) {
+                delete[] heap;
+                heap = new T[static_cast<size_t>(on)];
+                cap = on;
+            }
+            std::copy_n(o.heap, on, heap);
+            n = on;
+            return *this;
+        }
+
+        FlexVec& operator=(FlexVec&& o) noexcept {
+            if (this == &o) return *this;
+            delete[] heap;
+            n = o.n;
+            cap = o.cap;
+            heap = o.heap;
+            if (!o.heap && n > 0) std::copy_n(o.data, n, data);
+            o.n = 0;
+            o.cap = N;
+            o.heap = nullptr;
+            return *this;
+        }
+
+        ~FlexVec() { delete[] heap; }
+
+        T* buf() { return heap ? heap : data; }
+        T const* buf() const { return heap ? heap : data; }
+
+        int size() const { return n; }
+        bool empty() const { return n == 0; }
+        void clear() { n = 0; }
+
+        T* begin() { return buf(); }
+        T* end() { return buf() + n; }
+        T const* begin() const { return buf(); }
+        T const* end() const { return buf() + n; }
+        T& operator[](int i) { return buf()[i]; }
+        T const& operator[](int i) const { return buf()[i]; }
+        T& back() { return buf()[n - 1]; }
+        T const& back() const { return buf()[n - 1]; }
+
+        void grow() {
+            int const newCap = cap < 16 ? 16 : cap * 2;
+            T* next = new T[static_cast<size_t>(newCap)];
+            std::copy_n(buf(), n, next);
+            delete[] heap;
+            heap = next;
+            cap = newCap;
+        }
+
+        void push_back(T const& value) {
+            if (n >= cap) grow();
+            buf()[n++] = value;
+        }
+
+        bool contains(T const& value) const {
+            T const* p = buf();
+            for (int i = 0; i < n; ++i)
+                if (p[i] == value) return true;
+            return false;
+        }
+
+        bool insert(T const& value) {
+            if (contains(value)) return false;
+            push_back(value);
+            return true;
+        }
+
+        size_t count(T const& value) const { return contains(value) ? 1 : 0; }
+
+        void erase(T const& value) {
+            T* p = buf();
+            int w = 0;
+            for (int i = 0; i < n; ++i)
+                if (!(p[i] == value)) p[w++] = p[i];
+            n = w;
+        }
+
+        void eraseAt(int i) {
+            T* p = buf();
+            for (int j = i; j + 1 < n; ++j) p[j] = p[j + 1];
+            --n;
+        }
+    };
+
     template <typename K, typename V, int BW = 1>
     struct FlatMap {
         std::vector<std::pair<K, V>> items;
@@ -483,6 +614,52 @@ namespace ap::sim {
         void erase(K const& key) {
             auto it = std::lower_bound(items.begin(), items.end(), key);
             if (it != items.end() && *it == key) items.erase(it);
+        }
+    };
+
+    // FlatSet<std::pair<int, int>> with an O(1) order-independent XOR content hash matching search_maps.cpp.
+    struct PairFlatSet : FlatSet<std::pair<int, int>> {
+        mutable uint64_t hashVal = 0;
+        mutable bool hashDirty = false;
+
+        static uint64_t entryHash(std::pair<int, int> const& id) noexcept {
+            uint64_t const pair = (static_cast<uint64_t>(static_cast<uint32_t>(id.first)) << 32) |
+                                  static_cast<uint32_t>(id.second);
+            return pair * 0xbf58476d1ce4e5b9ull;
+        }
+
+        void clear() {
+            items.clear();
+            hashVal = 0;
+            hashDirty = false;
+        }
+
+        void insert(std::pair<int, int> const& key) {
+            auto it = std::lower_bound(items.begin(), items.end(), key);
+            if (it == items.end() || *it != key) {
+                items.insert(it, key);
+                if (!hashDirty) hashVal ^= entryHash(key);
+            }
+        }
+
+        void erase(std::pair<int, int> const& key) {
+            auto it = std::lower_bound(items.begin(), items.end(), key);
+            if (it != items.end() && *it == key) {
+                items.erase(it);
+                if (!hashDirty) hashVal ^= entryHash(key);
+            }
+        }
+
+        void invalidateHash() noexcept { hashDirty = true; }
+
+        uint64_t hash() const noexcept {
+            if (hashDirty) {
+                uint64_t h = 0;
+                for (auto const& id : items) h ^= entryHash(id);
+                hashVal = h;
+                hashDirty = false;
+            }
+            return hashVal;
         }
     };
 

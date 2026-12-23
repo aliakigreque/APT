@@ -155,30 +155,22 @@ namespace ap::sim {
         return hash;
     }
 
-    // hash of the whole heavy state, cached in it
+    // hash of the whole heavy state, cached with independent motion/off/body/act/areas sub-hashes
     uint64_t trigHeavyHash(TrigHeavy const& H) {
         if (H.hashValid) return H.hashValue;
         ++tl_hashes;
         uint64_t hash = 0x243f6a8885a308d3ull;
         hash = mix64(hash, motionHashOf(H.M()));
-        hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(H.offCount)));
-        for (uint64_t bits : H.offBits) hash = mix64(hash, bits);
-        hash = hashVec(hash, H.spawnQueue);
-        hash = hashVec(hash, H.counts);
-        hash = hashVec(hash, H.collisions);
-        hash = hashVec(hash, H.touches);
+        if (!H.offHashValid) {
+            uint64_t oh = mix64(0x5a827999ull, static_cast<uint64_t>(static_cast<uint32_t>(H.offCount)));
+            for (uint64_t bits : H.offBits) oh = mix64(oh, bits);
+            H.offHash = oh;
+            H.offHashValid = true;
+        }
+        hash = mix64(hash, H.offHash);
         hash = mix64(hash, trigAreasHash(H));
         hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(H.areaCounter)) | (static_cast<uint64_t>(H.areasUnsorted) << 40));
-        hash = mix64(hash, H.items.size());
-        for (auto const& e : H.items.items) {
-            hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(e.first)));
-            hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(e.second)));
-        }
         hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(H.spawnCursor)));
-        for (auto const& e : H.spawnCursors.items) {
-            hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(e.first)));
-            hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(e.second)));
-        }
         hash = mix64(hash, H.anyMotion ? 1u : 0u);
         if (!H.actHashValid) {
             uint64_t actHash = mix64(0x452821e638d01377ull, H.actBits.size());
@@ -187,31 +179,50 @@ namespace ap::sim {
             H.actHashValid = true;
         }
         hash = mix64(hash, H.actHash);
-        hash = mix64(hash, H.remapKeys.size());
-        hash = mix64(hash, H.remapSum);
-        hash = hashVec(hash, H.timers);
-        hash = hashVec(hash, H.timeEvents);
-        hash = mix64(hash, H.timerBuckets);
-        hash = mix64(hash, H.seqs.size());
-        for (auto const& e : H.seqs.items) {
-            hash = mix64(hash, static_cast<uint64_t>(e.first));
-            hash = hashPod(hash, e.second);
+        if (!H.bodyHashValid) {
+            uint64_t bh = 0x6c62272e07bb0142ull;
+            bh = hashVec(bh, H.spawnQueue);
+            bh = hashVec(bh, H.counts);
+            bh = hashVec(bh, H.collisions);
+            bh = hashVec(bh, H.touches);
+            bh = mix64(bh, H.items.size());
+            for (auto const& e : H.items.items) {
+                bh = mix64(bh, static_cast<uint64_t>(static_cast<uint32_t>(e.first)));
+                bh = mix64(bh, static_cast<uint64_t>(static_cast<uint32_t>(e.second)));
+            }
+            for (auto const& e : H.spawnCursors.items) {
+                bh = mix64(bh, static_cast<uint64_t>(static_cast<uint32_t>(e.first)));
+                bh = mix64(bh, static_cast<uint64_t>(static_cast<uint32_t>(e.second)));
+            }
+            bh = mix64(bh, H.remapKeys.size());
+            bh = mix64(bh, H.remapSum);
+            bh = hashVec(bh, H.timers);
+            bh = hashVec(bh, H.timeEvents);
+            bh = mix64(bh, H.timerBuckets);
+            bh = mix64(bh, H.seqs.size());
+            for (auto const& e : H.seqs.items) {
+                bh = mix64(bh, static_cast<uint64_t>(e.first));
+                bh = hashPod(bh, e.second);
+            }
+            bh = mix64(bh, static_cast<uint64_t>(static_cast<uint32_t>(H.points)));
+            bh = mix64(bh, 0x9e1100000000ull | H.persistItems.size());
+            for (int v : H.persistItems) bh = mix64(bh, static_cast<uint64_t>(static_cast<uint32_t>(v)) ^ 0x9e11ull);
+            bh = mix64(bh, 0x9e1200000000ull | H.persistTimers.size());
+            for (int v : H.persistTimers) bh = mix64(bh, static_cast<uint64_t>(static_cast<uint32_t>(v)) ^ 0x9e12ull);
+            bh = mix64(bh, H.events.size());
+            for (auto const& e : H.events.items) {
+                bh = mix64(bh, static_cast<uint64_t>(e.first));
+                bh = hashVec(bh, e.second);
+            }
+            bh = mix64(bh, H.spawnStored.size());
+            for (auto const& e : H.spawnStored.items) {
+                bh = mix64(bh, static_cast<uint64_t>(static_cast<uint32_t>(e.first)));
+                bh = mix64(bh, bits64(e.second));
+            }
+            H.bodyHash = bh;
+            H.bodyHashValid = true;
         }
-        hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(H.points)));
-        hash = mix64(hash, 0x9e1100000000ull | H.persistItems.size());
-        for (int v : H.persistItems) hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(v)) ^ 0x9e11ull);
-        hash = mix64(hash, 0x9e1200000000ull | H.persistTimers.size());
-        for (int v : H.persistTimers) hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(v)) ^ 0x9e12ull);
-        hash = mix64(hash, H.events.size());
-        for (auto const& e : H.events.items) {
-            hash = mix64(hash, static_cast<uint64_t>(e.first));
-            hash = hashVec(hash, e.second);
-        }
-        hash = mix64(hash, H.spawnStored.size());
-        for (auto const& e : H.spawnStored.items) {
-            hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(e.first)));
-            hash = mix64(hash, bits64(e.second));
-        }
+        hash = mix64(hash, H.bodyHash);
         H.hashValue = hash;
         H.hashValid = true;
         return hash;
@@ -222,8 +233,13 @@ namespace ap::sim {
         uint64_t motionHash(TrigHeavy const& heavy, bool withOff) {
             uint64_t hash = motionHashOf(heavy.M());
             if (withOff) {
-                hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(heavy.offCount)));
-                for (uint64_t bits : heavy.offBits) hash = mix64(hash, bits);
+                if (!heavy.offHashValid) {
+                    uint64_t oh = mix64(0x5a827999ull, static_cast<uint64_t>(static_cast<uint32_t>(heavy.offCount)));
+                    for (uint64_t bits : heavy.offBits) oh = mix64(oh, bits);
+                    heavy.offHash = oh;
+                    heavy.offHashValid = true;
+                }
+                hash = mix64(hash, heavy.offHash);
             }
             return hash;
         }
@@ -279,11 +295,10 @@ namespace ap::sim {
         if (!trigHasSlot(g, idx)) return;
         int const slot = g.world->trigSlot[static_cast<size_t>(idx)];
         if (trigActivatedBit(g, idx)) return;
-        auto& bits = g.trig.w().actBits;
+        auto& bits = g.trig.wAct().actBits;
         size_t const word = static_cast<size_t>(slot) >> 6;
         if (bits.size() <= word) bits.resize(word + 1, 0);
         bits[word] |= 1ull << (slot & 63);
-        g.trig.w().actHashValid = false;
     }
 
     thread_local long g_trigCounters[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -526,8 +541,18 @@ namespace ap::sim {
         static thread_local std::vector<int> ids;
         ids.clear();
         for (auto const& timer : trig.r().timers) ids.push_back(timer.id);
+        int hint = 0;
+        auto findTimerHint = [&](int id) -> int {
+            auto const& timers = trig.r().timers;
+            int const n = static_cast<int>(timers.size());
+            if (hint >= 0 && hint < n && timers[static_cast<size_t>(hint)].id == id) return hint;
+            if (hint + 1 >= 0 && hint + 1 < n && timers[static_cast<size_t>(hint + 1)].id == id) return ++hint;
+            int const idx = timerIndex(g, id);
+            if (idx >= 0) hint = idx;
+            return idx;
+        };
         for (int id : ids) {
-            int const index = timerIndex(g, id);
+            int const index = findTimerHint(id);
             if (index < 0) continue;
             {
                 TimerItem const& timer = trig.r().timers[static_cast<size_t>(index)];
@@ -550,8 +575,12 @@ namespace ap::sim {
                     }
                 }
             }
-            int const indexAfter = timerIndex(g, id);
+            int const indexAfter = findTimerHint(id);
             if (indexAfter < 0) continue;
+            if (trig.r().timeEvents.empty()) {
+                ++hint;
+                continue;
+            }
             for (size_t i = 0; i < trig.r().timeEvents.size();) {
                 TimeEvent const event = trig.r().timeEvents[i];
                 if (event.timer != id) {
@@ -581,6 +610,7 @@ namespace ap::sim {
                 }
                 ++i;
             }
+            ++hint;
         }
         tl_memoComp = false;
         if (!tl_sideEffect && !tl_pHit && mOn) memoCommit(key, trig, keysBefore, fullBefore);

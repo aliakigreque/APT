@@ -267,7 +267,7 @@ namespace ap::sim {
                     tl_sideEffect = true;
                     float const startSpeed = g.rand01() * A.startSpeedV + A.startSpeed;
                     if (startSpeed != 0.f) (void)g.rand01();
-                    g.trig.w().Mw().advs[instIdx].processed = 1;
+                    g.trig.wm().Mw().advs[instIdx].processed = 1;
                     return;
                 }
                 return;
@@ -334,7 +334,7 @@ namespace ap::sim {
                             if (!A.yOnly) phys->vx += vx;
                         }
                     }
-                    g.trig.w().Mw().advs[instIdx].processed = 1;
+                    g.trig.wm().Mw().advs[instIdx].processed = 1;
                     phys = afMap().find(idx);
                 }
                 phys->last = static_cast<int>(cmd);
@@ -574,7 +574,7 @@ namespace ap::sim {
                 if (H.M().advs.empty()) return;
                 dynDep(2);
                 if (H.M().advDirty) {
-                    TrigHeavy& Hw = g.trig.w();
+                    TrigHeavy& Hw = g.trig.wm();
                     World const& w = *g.world;
                     auto& advs = Hw.Mw().advs;
                     auto const less = [&](AdvInst const& a, AdvInst const& b) {
@@ -603,7 +603,7 @@ namespace ap::sim {
                 if (!I.finished)
                     afProcessInstance(g, i, I.stopped != 0, dt);
                 else if (I.doStart) {
-                    g.trig.w().Mw().advs[i].doStart = 0;
+                    g.trig.wm().Mw().advs[i].doStart = 0;
                     afProcessInstance(g, i, true, dt);
                 }
             }
@@ -616,7 +616,7 @@ namespace ap::sim {
                     }
                 }
                 if (any) {
-                    auto& advs = g.trig.w().Mw().advs;
+                    auto& advs = g.trig.wm().Mw().advs;
                     advs.erase(
                             std::remove_if(advs.begin(), advs.end(), [](AdvInst const& I) { return I.stopped != 0; }),
                             advs.end());
@@ -968,7 +968,7 @@ namespace ap::sim {
             if (prev && prev->sig == pset->sig) return;
             World const& w = *g.world;
             std::atomic_ref<bool>(w.pBorn).store(true, std::memory_order_release);
-            TrigMotion& HM = T.w().Mw();
+            TrigMotion& HM = T.wm().Mw();
             HM.pset = pset;
             T.h->anyMotion = true;
             for (int gr : pset->groups) {

@@ -92,7 +92,7 @@ namespace ap::sim {
                 return *p;
             }
             Obj const& o = objAt(g, idx);
-            TrigHeavy& heavy = g.trig.w();
+            TrigHeavy& heavy = g.trig.wm();
             for (short gr : o.groups) markGroupMoved(heavy, gr);
             {
                 auto& dynGroups = g.trig.wd().dynGroups;
@@ -362,7 +362,7 @@ namespace ap::sim {
         // section grid cell (cx, cy) for writing, copied if shared, kept sorted by uid
         std::vector<int>& cellMut(Game& g, int cx, int cy) {
             int const key = World::cellKey(cx, cy);
-            TrigHeavy& heavy = g.trig.w();
+            TrigHeavy& heavy = g.trig.wm();
             TrigMotion& motion = heavy.Mw();
             if (auto* cell = motion.cellOv.find(key)) {
                 if (cell->v.use_count() > 1) cell->v = std::make_shared<std::vector<int>>(*cell->v);
@@ -408,13 +408,13 @@ namespace ap::sim {
                 if (from.empty()) {
                     auto const& cells = w.cells;
                     bool const staticEmpty = static_cast<size_t>(cx0) >= cells.size() || static_cast<size_t>(cy0) >= cells[static_cast<size_t>(cx0)].size() || cells[static_cast<size_t>(cx0)][static_cast<size_t>(cy0)].empty();
-                    if (staticEmpty) g.trig.w().Mw().cellOv.erase(World::cellKey(cx0, cy0));
+                    if (staticEmpty) g.trig.wm().Mw().cellOv.erase(World::cellKey(cx0, cy0));
                 }
             }
             auto& to = cellMut(g, cx1, cy1);
             to.insert(std::lower_bound(to.begin(), to.end(), uid, byUid), idx);
             if (static_cast<size_t>(idx) < w.blockMovingMark.size() && w.blockMovingMark[static_cast<size_t>(idx)]) {
-                TrigMotion& motion = g.trig.w().Mw();
+                TrigMotion& motion = g.trig.wm().Mw();
                 Obj const& o = objs[static_cast<size_t>(idx)];
                 if (World::cellOf(o.posX) == cx1 && w.cellYOf(o.posY) == cy1)
                     motion.blkCell.erase(idx);
@@ -426,22 +426,26 @@ namespace ap::sim {
         // updates the section of an object moving from (oldX, oldY) to (newX, newY)
         void resection(Game& g, int idx, double oldX, double oldY, double newX, double newY) {
             World const& w = *g.world;
-            if (g.trig.rd().objDyn.find(idx)) {
+            Obj const& o = objAt(g, idx);
+            bool const spatialSkip = o.type == Decoration || (o.extendedCollision && o.id != 0x718) ||
+                                     (o.disabled && o.id != ObjId::CollisionBlock);
+            if (ObjDyn const* ro = g.trig.rd().objDyn.find(idx)) {
                 fyCheck(idx, 3);
-                ObjDyn* entry = g.trig.wd().objDyn.find(idx);
-                oldX = entry->secX;
-                oldY = entry->secY;
-                entry->secX = newX;
-                entry->secY = newY;
+                oldX = ro->secX;
+                oldY = ro->secY;
+                if (!spatialSkip && (ro->secX != newX || ro->secY != newY)) {
+                    ObjDyn* entry = g.trig.wd().objDyn.find(idx);
+                    entry->secX = newX;
+                    entry->secY = newY;
+                }
             }
+            if (spatialSkip) return;
             int const cx0 = World::cellOf(oldX);
             int const cx1 = World::cellOf(newX);
             int const cy0 = w.cellYOf(oldY);
             int const cy1 = w.cellYOf(newY);
             if (cx0 == cx1 && cy0 == cy1) return;
             ++g_trigCounters[5];
-            Obj const& o = objAt(g, idx);
-            if (o.type == Decoration || (o.extendedCollision && o.id != 0x718)) return;
             cellMove(g, idx, cx0, cy0, cx1, cy1);
         }
 
@@ -450,6 +454,10 @@ namespace ap::sim {
             World const& w = *g.world;
             double const oldX = d.secX;
             double const oldY = d.secY;
+            Obj const& o = objAt(g, idx);
+            bool const spatialSkip = o.type == Decoration || (o.extendedCollision && o.id != 0x718) ||
+                                     (o.disabled && o.id != ObjId::CollisionBlock);
+            if (spatialSkip) return;
             d.secX = newX;
             d.secY = newY;
             int const cx0 = World::cellOf(oldX);
@@ -458,8 +466,6 @@ namespace ap::sim {
             int const cy1 = w.cellYOf(newY);
             if (cx0 == cx1 && cy0 == cy1) return;
             ++g_trigCounters[5];
-            Obj const& o = objAt(g, idx);
-            if (o.type == Decoration || (o.extendedCollision && o.id != 0x718)) return;
             cellMove(g, idx, cx0, cy0, cx1, cy1);
         }
 
@@ -522,7 +528,7 @@ namespace ap::sim {
                 if (cur) undo.old = *cur;
                 tl_jr->undo.push_back(undo);
             }
-            TrigHeavy& heavy = g.trig.w();
+            TrigHeavy& heavy = g.trig.wm();
             auto& offs = heavy.Mw().groupOff;
             GroupOff* off = offs.find(static_cast<short>(group));
             if (!off) {
@@ -761,7 +767,7 @@ namespace ap::sim {
             if (groupId > 9999) groupId = 9999;
             bool const enabled = groupEnabled(g, groupId);
             if (enabled == activate) return;
-            TrigHeavy& heavy = g.trig.w();
+            TrigHeavy& heavy = g.trig.wOff();
             size_t const word = static_cast<size_t>(groupId) >> 6;
             if (heavy.offBits.size() <= word) heavy.offBits.resize(word + 1, 0);
             if (activate) {

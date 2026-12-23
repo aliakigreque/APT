@@ -1028,21 +1028,30 @@ namespace ap::sim::trigger_impl {
     inline thread_local long tl_dbg[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
     struct MemoIndex {
-        static constexpr int kBits = 10;
-        int head[1 << kBits];
-        int tail[1 << kBits];
+        static constexpr int kBits = 13;
+        static constexpr size_t kSize = 1u << kBits;
+        int head[kSize];
+        int tail[kSize];
+        uint32_t gen[kSize]{};
+        uint32_t curGen = 1;
         std::vector<int> next;
 
-        MemoIndex() { clear(); }
+        MemoIndex() = default;
 
         // bucket of a memo key
         static size_t bucket(uint64_t key) {
             return static_cast<size_t>((key * 0x9e3779b97f4a7c15ull) >> (64 - kBits));
         }
 
-        // empties the index
+        // first entry in bucket, -1 if empty
+        int headOf(size_t b) const { return gen[b] == curGen ? head[b] : -1; }
+
+        // empties the index in O(1)
         void clear() {
-            std::fill(std::begin(head), std::end(head), -1);
+            if (++curGen == 0) {
+                std::fill(std::begin(gen), std::end(gen), 0u);
+                curGen = 1;
+            }
             next.clear();
         }
 
@@ -1051,11 +1060,65 @@ namespace ap::sim::trigger_impl {
             size_t const bucketIdx = bucket(key);
             if (static_cast<size_t>(i) >= next.size()) next.resize(static_cast<size_t>(i) + 1, -1);
             next[static_cast<size_t>(i)] = -1;
-            if (head[bucketIdx] < 0)
+            if (gen[bucketIdx] != curGen) {
+                gen[bucketIdx] = curGen;
                 head[bucketIdx] = i;
-            else
+            } else {
                 next[static_cast<size_t>(tail[bucketIdx])] = i;
+            }
             tail[bucketIdx] = i;
+        }
+    };
+
+    // O(1) open-address generation-stamped slot table for trigger/area memos.
+    template <size_t Bits>
+    struct KeySlotTable {
+        static constexpr size_t kSize = 1u << Bits;
+        static constexpr size_t kMask = kSize - 1;
+        struct Slot {
+            uint64_t key = 0;
+            uint32_t gen = 0;
+            int idx = -1;
+        };
+        std::array<Slot, kSize> slots{};
+        uint32_t curGen = 1;
+
+        void clear() {
+            if (++curGen == 0) {
+                for (auto& s : slots) s.gen = 0;
+                curGen = 1;
+            }
+        }
+
+        static size_t bucket(uint64_t key) {
+            return static_cast<size_t>((key * 0x9e3779b97f4a7c15ull) >> (64 - Bits));
+        }
+
+        // Returns the first matching index in entries, calling pred(idx) to resolve hash equality.
+        template <typename Pred>
+        int find(uint64_t key, Pred&& pred) const {
+            size_t pos = bucket(key);
+            for (size_t probe = 0; probe < kSize; ++probe) {
+                Slot const& s = slots[pos];
+                if (s.gen != curGen) return -1;
+                if (s.key == key && pred(s.idx)) return s.idx;
+                pos = (pos + 1) & kMask;
+            }
+            return -1;
+        }
+
+        void add(uint64_t key, int idx) {
+            size_t pos = bucket(key);
+            for (size_t probe = 0; probe < kSize; ++probe) {
+                Slot& s = slots[pos];
+                if (s.gen != curGen) {
+                    s.key = key;
+                    s.gen = curGen;
+                    s.idx = idx;
+                    return;
+                }
+                pos = (pos + 1) & kMask;
+            }
         }
     };
 
@@ -1115,7 +1178,7 @@ namespace ap::sim::trigger_impl {
     // memo entry (levels 0-1) with this key that fits the checked state
     inline MemoEntry const* memoFind(uint64_t key) {
         uint64_t const* keys = tl_memoKeys.data();
-        for (int i = tl_memoIdx.head[MemoIndex::bucket(key)]; i >= 0; i = tl_memoIdx.next[static_cast<size_t>(i)])
+        for (int i = tl_memoIdx.headOf(MemoIndex::bucket(key)); i >= 0; i = tl_memoIdx.next[static_cast<size_t>(i)])
             if (keys[i] == key && spOk(tl_memo[static_cast<size_t>(i)])) return &tl_memo[static_cast<size_t>(i)];
         return nullptr;
     }
@@ -1166,7 +1229,7 @@ namespace ap::sim::trigger_impl {
     // level 2 entry with this key whose dyn state before the computation matches dyn
     inline MemoEntry const* memoFind2(uint64_t key, TrigDyn const& dyn) {
         void const* const excl = tl_fyExcl;
-        for (int slot = tl_memo2Idx.head[MemoIndex::bucket(key)]; slot >= 0;
+        for (int slot = tl_memo2Idx.headOf(MemoIndex::bucket(key)); slot >= 0;
             slot = tl_memo2Idx.next[static_cast<size_t>(slot)]) {
             size_t const i = static_cast<size_t>(slot);
             if (tl_memo2Keys[i] != key) continue;
@@ -1255,7 +1318,7 @@ namespace ap::sim::trigger_impl {
         tl_spRec = false;
         tl_spSelfOn = false;
         if (trig.spawnAbuse) return;
-        size_t const cap = trig.h && trig.r().M().pset ? 4096u : 512u;
+        size_t const cap = 8192u;
         if (tl_memo.size() + tl_memo2.size() >= cap) {
             ++tl_commitFail[0];
             return;
@@ -1372,7 +1435,7 @@ namespace ap::sim::trigger_impl {
             }
             if (!done) {
                 std::shared_ptr<TrigHeavy> from = trig.h.use_count() > 1 ? trig.h : nullptr;
-                TrigHeavy& heavy = trig.w();
+                TrigHeavy& heavy = trig.wm();
                 heavy.mo = entry->h->mo;
                 heavy.anyMotion = any;
                 if (from) {

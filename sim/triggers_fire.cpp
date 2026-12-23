@@ -601,7 +601,7 @@ namespace ap::sim {
             World const& w = *g.world;
             if (g.trig.r().M().advs.empty()) break;
             bool any = false;
-            TrigMotion& motion = g.trig.w().Mw();
+            TrigMotion& motion = g.trig.wm().Mw();
             if (!o.tf(Obj::TF_TargetControlID)) {
                 for (int t : w.allOfGroup(o.targetGroup)) {
                     if (w.objs[static_cast<size_t>(t)].id != ObjId::AdvancedFollowTrigger) continue;
@@ -736,7 +736,7 @@ namespace ap::sim {
                     }
                 }
                 if (!any) continue;
-                auto& list = g.trig.w().areasW(kind);
+                auto& list = g.trig.wAreas().areasW(kind);
                 for (size_t i = 0; i < list.size();) {
                     if (w.areaDefs[static_cast<size_t>(list[i].def)].effectID != effectId) {
                         ++i;

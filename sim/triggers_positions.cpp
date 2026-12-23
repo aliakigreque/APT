@@ -205,7 +205,7 @@ namespace ap::sim {
                 return;
             }
         std::shared_ptr<TrigHeavy> const before = g.trig.h;
-        g.trig.w().Mw().kfSnap = cur;
+        g.trig.wm().Mw().kfSnap = cur;
         if (fm.e.size() < 64) fm.e.emplace_back(before, g.trig.h);
     }
 

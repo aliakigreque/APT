@@ -870,6 +870,8 @@ namespace ap::sim {
     // resets the game to the level start
     void Game::reset() {
         objState.clear();
+        objStateHashVal = 0;
+        objStateHashValid = true;
         objCold.reset();
         objColdX = -1e30f;
         objColdShadow = 0;
@@ -962,6 +964,7 @@ namespace ap::sim {
         if (g.triggeredIDs.size() > 24) {
             auto& items = g.triggeredIDs.items;
             items.erase(std::remove_if(items.begin(), items.end(), [&](auto const& e) { return isFar(e.first); }), items.end());
+            g.triggeredIDs.invalidateHash();
         }
         if (g.objState.size() > 24) {
             auto& items = g.objState.items;
@@ -970,6 +973,7 @@ namespace ap::sim {
                 if (g.trig.on && o.movable) return false;
                     return o.rect.x + o.rect.w < behind && o.x < behind;
                 }), items.end());
+            g.objStateHashValid = false;
         }
         if (g.trig.on) trigPrune(g, behind);
     }
@@ -1014,6 +1018,7 @@ namespace ap::sim {
         items.erase(std::remove_if(items.begin(), items.end(), cold), items.end());
         g.objState.bloom.clear();
         for (auto const& e : items) g.objState.bloom.set(FlatMap<int, ObjState>::bloomHash(e.first));
+        g.objStateHashValid = false;
         g.objCold = std::move(archive);
         g.objColdX = coldX;
         g.objColdShadow = 0;
@@ -1185,6 +1190,7 @@ namespace ap::sim {
                 Rect const r = g.obj(e.first).getObjectRect();
                 return r.x + r.w < behind;
                 }), items.end());
+            g.objStateHashValid = false;
         } else if (g.world && !g.world->canPruneBehind && (g.tick & 63) == 0 && g.objState.size() > 96) {
             archiveBehind(g);
         }
