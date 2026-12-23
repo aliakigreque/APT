@@ -490,6 +490,12 @@ namespace ap::sim {
 
             std::vector<std::pair<int, int>> channelDir;
             std::vector<std::pair<int, int>> remapEdges;
+            std::vector<int> remapHead;
+            std::vector<int> remapTo;
+            std::vector<uint32_t> remapStamp;
+            std::vector<int> remapQueue;
+            uint32_t remapGen = 0;
+            void buildRemapGraph();
             template <class T1>
             auto forRemapped(int gr, T1&& f);
             // marks an object moved as a linked object
@@ -553,19 +559,130 @@ namespace ap::sim {
         };
     }
 
+    void TriggerAnalysis::buildRemapGraph() {
+        remapHead.clear();
+        remapTo.clear();
+        remapStamp.clear();
+        remapQueue.clear();
+        remapGen = 0;
+        if (remapEdges.empty()) return;
+        int maxSrc = 0;
+        int maxNode = 0;
+        for (auto const& e : remapEdges) {
+            if (e.first <= 0 || e.second < 0 || e.first == e.second) continue;
+            maxSrc = std::max(maxSrc, e.first);
+            maxNode = std::max(maxNode, std::max(e.first, e.second));
+        }
+        if (maxSrc <= 0) return;
+        remapHead.assign(static_cast<size_t>(maxSrc) + 2, 0);
+        for (auto const& e : remapEdges) {
+            if (e.first <= 0 || e.second < 0 || e.first == e.second) continue;
+            ++remapHead[static_cast<size_t>(e.first) + 1];
+        }
+        for (int i = 1; i <= maxSrc + 1; ++i) remapHead[static_cast<size_t>(i)] += remapHead[static_cast<size_t>(i) - 1];
+        remapTo.resize(static_cast<size_t>(remapHead[static_cast<size_t>(maxSrc) + 1]));
+        std::vector<int> cur(remapHead.begin(), remapHead.end() - 1);
+        for (auto const& e : remapEdges) {
+            if (e.first <= 0 || e.second < 0 || e.first == e.second) continue;
+            remapTo[static_cast<size_t>(cur[static_cast<size_t>(e.first)]++)] = e.second;
+        }
+        remapStamp.assign(static_cast<size_t>(maxNode) + 1, 0u);
+    }
+
     template <class T1>
     auto TriggerAnalysis::forRemapped(int gr, T1&& f) {
         f(gr);
-        if (remapEdges.empty() || gr <= 0) return;
-        std::vector<int> seen{gr};
-        for (size_t i = 0; i < seen.size(); ++i) {
-            for (auto const& e : remapEdges) {
-                if (e.first == seen[i] && std::find(seen.begin(), seen.end(), e.second) == seen.end()) {
-                    seen.push_back(e.second);
-                    f(e.second);
+        if (remapTo.empty() || gr <= 0 || static_cast<size_t>(gr) + 1 >= remapHead.size()) return;
+        if (remapHead[static_cast<size_t>(gr)] == remapHead[static_cast<size_t>(gr) + 1]) return;
+        if (++remapGen == 0) {
+            std::fill(remapStamp.begin(), remapStamp.end(), 0u);
+            remapGen = 1;
+        }
+        remapQueue.clear();
+        remapStamp[static_cast<size_t>(gr)] = remapGen;
+        remapQueue.push_back(gr);
+        for (size_t i = 0; i < remapQueue.size(); ++i) {
+            int const cur = remapQueue[i];
+            if (cur <= 0 || static_cast<size_t>(cur) + 1 >= remapHead.size()) continue;
+            for (int ei = remapHead[static_cast<size_t>(cur)], ee = remapHead[static_cast<size_t>(cur) + 1]; ei < ee;
+                 ++ei) {
+                int const nxt = remapTo[static_cast<size_t>(ei)];
+                if (remapStamp[static_cast<size_t>(nxt)] != remapGen) {
+                    remapStamp[static_cast<size_t>(nxt)] = remapGen;
+                    remapQueue.push_back(nxt);
+                    f(nxt);
                 }
             }
         }
+    }
+
+    namespace {
+        inline uint64_t hashShortSlice(short const* p, size_t n) noexcept {
+            uint64_t h = 14695981039346656037ull ^ (n * 0x9e3779b97f4a7c15ull);
+            for (size_t i = 0; i < n; ++i) {
+                h ^= static_cast<uint64_t>(static_cast<uint16_t>(p[i]));
+                h *= 1099511628211ull;
+            }
+            h ^= h >> 33;
+            h *= 0xff51afd7ed558ccdull;
+            return h ^ (h >> 33);
+        }
+
+        // Flat open-addressing map from vector<short> slices stored in one arena to sequential int IDs.
+        struct ShortVecIntern {
+            struct Entry {
+                uint64_t hash;
+                uint32_t off;
+                uint32_t len;
+            };
+            std::vector<short> arena;
+            std::vector<Entry> entries;
+            std::vector<uint32_t> slots; // 0 = empty, else entryIdx + 1
+
+            void reserve(size_t nEntries) {
+                size_t cap = 64;
+                while (cap < nEntries * 2) cap <<= 1;
+                slots.assign(cap, 0u);
+                entries.reserve(nEntries);
+                arena.reserve(nEntries * 2);
+            }
+
+            // returns {id, inserted}
+            std::pair<int, bool> intern(std::vector<short> const& v) {
+                if (slots.empty()) slots.assign(1024, 0u);
+                if ((entries.size() + 1) * 4 >= slots.size() * 3) rehash(slots.size() * 2);
+                uint64_t const h = hashShortSlice(v.data(), v.size());
+                size_t const mask = slots.size() - 1;
+                size_t pos = static_cast<size_t>(h) & mask;
+                while (true) {
+                    uint32_t const slot = slots[pos];
+                    if (slot == 0u) {
+                        uint32_t const id = static_cast<uint32_t>(entries.size());
+                        uint32_t const off = static_cast<uint32_t>(arena.size());
+                        arena.insert(arena.end(), v.begin(), v.end());
+                        entries.push_back(Entry{h, off, static_cast<uint32_t>(v.size())});
+                        slots[pos] = id + 1u;
+                        return {static_cast<int>(id), true};
+                    }
+                    Entry const& e = entries[slot - 1u];
+                    if (e.hash == h && e.len == v.size() &&
+                        (e.len == 0 || std::memcmp(arena.data() + e.off, v.data(), e.len * sizeof(short)) == 0)) {
+                        return {static_cast<int>(slot - 1u), false};
+                    }
+                    pos = (pos + 1u) & mask;
+                }
+            }
+
+            void rehash(size_t newCap) {
+                slots.assign(newCap, 0u);
+                size_t const mask = newCap - 1;
+                for (uint32_t i = 0; i < entries.size(); ++i) {
+                    size_t pos = static_cast<size_t>(entries[i].hash) & mask;
+                    while (slots[pos] != 0u) pos = (pos + 1u) & mask;
+                    slots[pos] = i + 1u;
+                }
+            }
+        };
     }
 
     auto TriggerAnalysis::testedItem(int item) -> bool {
@@ -577,12 +694,16 @@ namespace ap::sim {
 
     // objects with the same list of groups share one signature (groupSig)
     auto TriggerAnalysis::signGroupLists() -> void {
-        {
-            std::map<std::vector<short>, int> sigIds;
-            for (auto& o : w.objs) {
-                auto it = sigIds.emplace(o.groups, static_cast<int>(sigIds.size()));
-                o.groupSig = it.first->second;
+        ShortVecIntern interner;
+        interner.reserve(std::max<size_t>(64, w.objs.size() / 16));
+        int emptySig = -1;
+        for (auto& o : w.objs) {
+            if (o.groups.empty()) {
+                if (emptySig < 0) emptySig = interner.intern(o.groups).first;
+                o.groupSig = emptySig;
+                continue;
             }
+            o.groupSig = interner.intern(o.groups).first;
         }
     }
 
@@ -693,6 +814,7 @@ namespace ap::sim {
         for (auto const& t : w.spawnRemaps)
             for (auto const& e : t)
                 if (e.first != e.second) remapEdges.push_back(e);
+        buildRemapGraph();
         {
             std::vector<char> movedGroups(static_cast<size_t>(w.maxGroup) + 1, 0);
             std::vector<char> toggledGroups(static_cast<size_t>(w.maxGroup) + 1, 0);
@@ -1015,10 +1137,11 @@ namespace ap::sim {
         w.targetGroupDense.clear();
         w.areaRef.assign(w.objs.size(), 0);
         {
-            std::vector<std::vector<int>> parentOfGroups(w.objs.size());
+            std::unordered_map<int, std::vector<int>> parentOfGroups;
+            parentOfGroups.reserve(static_cast<size_t>(w.maxGroup) + 1);
             for (int gr = 1; gr <= w.maxGroup; ++gr) {
                 int const parent = w.exportParentOf(gr);
-                if (parent >= 0) parentOfGroups[static_cast<size_t>(parent)].push_back(gr);
+                if (parent >= 0) parentOfGroups[parent].push_back(gr);
             }
             std::unordered_map<int, std::vector<int>> linked;
             for (size_t i = 0; i < w.objs.size(); ++i) {
@@ -1044,7 +1167,9 @@ namespace ap::sim {
                 };
                 if (!ignoreParent)
                     for (int member : members) {
-                        for (int g2 : parentOfGroups[static_cast<size_t>(member)]) {
+                        auto pgIt = parentOfGroups.find(member);
+                        if (pgIt == parentOfGroups.end()) continue;
+                        for (int g2 : pgIt->second) {
                             if (!(parent < 0 || (member == parent && g2 == group))) continue;
                             int const famKey = -g2;
                             for (int child : w.allOfGroup(g2)) {
@@ -1396,10 +1521,10 @@ namespace ap::sim {
                 }
                 if (relevantGroups != prevRelevant) {
                     changed = true;
-                    prevRelevant = relevantGroups;
+                    prevRelevant.swap(relevantGroups);
                 }
             }
-            w.groupRelevant = relevantGroups;
+            w.groupRelevant = std::move(prevRelevant);
             w.areaEffectLive.clear();
             for (auto const& [effectId, areas] : areaByEffect) {
                 if (effectLive(effectId, relevantGroups)) {
@@ -1544,19 +1669,13 @@ namespace ap::sim {
         w.kfFirst.assign(w.objs.size(), -1);
         w.kfCount.assign(w.objs.size(), 0);
         {
-            std::vector<std::pair<int, std::vector<int>>> keyGroups;
-            auto listOf = [&](int keyGroup) -> std::vector<int>& {
-                for (auto& e : keyGroups)
-                    if (e.first == keyGroup) return e.second;
-                keyGroups.emplace_back(keyGroup, std::vector<int>{});
-                return keyGroups.back().second;
-            };
+            std::unordered_map<int, std::vector<int>> keyGroups;
             bool anyKeys = false;
             for (size_t i = 0; i < w.objs.size(); ++i) {
                 Obj const& o = w.objs[i];
                 if (o.cls != 1 || o.id != ObjId::KeyframeObject || o.ext < 0) continue;
                 anyKeys = true;
-                listOf(static_cast<int>(w.prop(o, 373, 0.0))).push_back(static_cast<int>(i));
+                keyGroups[static_cast<int>(w.prop(o, 373, 0.0))].push_back(static_cast<int>(i));
             }
             for (auto& e : keyGroups) {
                 std::stable_sort(e.second.begin(), e.second.end(), [&](int a, int b) {
@@ -1591,7 +1710,7 @@ namespace ap::sim {
                             anim.target = t.targetGroup != 0 ? t.targetGroup : static_cast<int>(w.prop(key, 51, 0.0));
                             anim.uid = t.uid;
                             anim.control = t.controlID;
-                            anim.keys = listOf(keyGroup);
+                            anim.keys = keyGroups[keyGroup];
                             anim.timeMod = timeMod;
                             anim.pxm = posXMod;
                             anim.pym = posYMod;
@@ -2472,7 +2591,10 @@ namespace ap::sim {
                 if (objs.size() < 48 || !targetable[static_cast<size_t>(gr)] || afTarget[static_cast<size_t>(gr)])
                     continue;
                 World::GroupFast fast;
-                std::map<std::vector<short>, std::pair<std::vector<std::pair<float, int>>, std::vector<std::pair<float, int>>>>byMovers;
+                ShortVecIntern moverIntern;
+                std::vector<short> movers;
+                std::vector<std::vector<std::pair<float, int>>> byPosX;
+                std::vector<std::vector<std::pair<float, int>>> byPosY;
                 for (int idx : objs) {
                     Obj const& o = w.objs[static_cast<size_t>(idx)];
                     bool const simple = !w.mayHaveDyn[static_cast<size_t>(idx)] && !o.lockX && o.posX > 1.0 &&
@@ -2483,28 +2605,40 @@ namespace ap::sim {
                         fast.other.push_back(idx);
                         continue;
                     }
-                    std::vector<short> movers;
+                    movers.clear();
                     for (short g2 : o.groups) {
                         if (g2 > 0 && g2 <= w.maxGroup && targetable[static_cast<size_t>(g2)]) movers.push_back(g2);
                     }
-                    auto& bucket = byMovers[movers];
-                    bucket.first.emplace_back(static_cast<float>(std::fmod(o.posX, 100.0)), idx);
-                    bucket.second.emplace_back(static_cast<float>(std::fmod(o.posY, 100.0)), idx);
+                    auto const [mid, inserted] = moverIntern.intern(movers);
+                    if (inserted) {
+                        byPosX.emplace_back();
+                        byPosY.emplace_back();
+                    }
+                    byPosX[static_cast<size_t>(mid)].emplace_back(static_cast<float>(std::fmod(o.posX, 100.0)), idx);
+                    byPosY[static_cast<size_t>(mid)].emplace_back(static_cast<float>(std::fmod(o.posY, 100.0)), idx);
                 }
-                for (auto& [movers, byPos] : byMovers) {
-                    if (byPos.first.size() < 8) {
-                        for (auto const& e : byPos.first) fast.other.push_back(e.second);
+                for (size_t mid = 0; mid < byPosX.size(); ++mid) {
+                    auto& px = byPosX[mid];
+                    auto& py = byPosY[mid];
+                    if (px.size() < 8) {
+                        for (auto const& e : px) fast.other.push_back(e.second);
                         continue;
                     }
                     World::FastBucket bucket;
-                    bucket.movers = movers;
-                    std::sort(byPos.first.begin(), byPos.first.end());
-                    std::sort(byPos.second.begin(), byPos.second.end());
-                    for (auto const& e : byPos.first) {
+                    auto const& ent = moverIntern.entries[mid];
+                    bucket.movers.assign(moverIntern.arena.data() + ent.off,
+                                         moverIntern.arena.data() + ent.off + ent.len);
+                    std::sort(px.begin(), px.end());
+                    std::sort(py.begin(), py.end());
+                    bucket.qx.reserve(px.size());
+                    bucket.byX.reserve(px.size());
+                    bucket.qy.reserve(py.size());
+                    bucket.byY.reserve(py.size());
+                    for (auto const& e : px) {
                         bucket.qx.push_back(e.first);
                         bucket.byX.push_back(e.second);
                     }
-                    for (auto const& e : byPos.second) {
+                    for (auto const& e : py) {
                         bucket.qy.push_back(e.first);
                         bucket.byY.push_back(e.second);
                     }

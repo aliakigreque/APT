@@ -203,6 +203,7 @@ namespace ap::sim {
         bool rectGen = false;
         bool obbGen = false;
         bool rectGenDone = false;
+        bool geomDone = false;
         float obbHx = 0;
         float obbHy = 0;
         float obbVx = 0;
@@ -452,6 +453,92 @@ namespace ap::sim {
         }
     };
 
+    // Compact collision record (64B = 1 cache line) aligned with World::objs.
+    enum HotFlags : uint32_t {
+        HF_HasObb = 1u << 0,
+        HF_RectGen = 1u << 1,
+        HF_ObbGen = 1u << 2,
+        HF_UseOuterOb = 1u << 3,
+        HF_SlopeUphill = 1u << 4,
+        HF_SlopeHazard = 1u << 5,
+        HF_GripSlope = 1u << 6,
+        HF_Disabled = 1u << 7,
+        HF_Extended = 1u << 8,
+        HF_Trigger = 1u << 9,
+        HF_Passable = 1u << 10,
+        HF_NoTouch = 1u << 11,
+        HF_Hide = 1u << 12,
+        HF_GroupDisabled = 1u << 13,
+        HF_FlipX = 1u << 14,
+        HF_FlipY = 1u << 15,
+        HF_RotAligned = 1u << 16,
+        HF_HasNoEffects = 1u << 17,
+        HF_IceBlock = 1u << 18,
+        HF_DontBoostY = 1u << 19,
+        HF_DontBoostX = 1u << 20,
+        HF_ExtraSticky = 1u << 21,
+        HF_NonStickX = 1u << 22,
+        HF_NonStickY = 1u << 23,
+        HF_ScaleStick = 1u << 24,
+        HF_Reverse = 1u << 25,
+        HF_Movable = 1u << 26,
+        HF_Toggleable = 1u << 27,
+        HF_SimpleStatic = 1u << 28,
+        HF_MayHaveDyn = 1u << 29,
+        HF_AreaTarget = 1u << 30,
+        HF_WideBand = 1u << 31,
+    };
+
+    struct alignas(32) HotObj {
+        float x0 = 0;
+        float y0 = 0;
+        float x1 = 0;
+        float y1 = 0;
+        float x = 0;
+        float y = 0;
+        float radius = 0;
+        float rot = 0;
+        int uid = 0;
+        int id = 0;
+        int idx = 0;
+        int obbIdx = -1;
+        uint32_t flags = 0;
+        uint16_t type = 0;
+        uint8_t cls = 0;
+        uint8_t slopeDir = 0;
+        int16_t material = 0;
+        int16_t pad = 0;
+        int32_t channel = 0;
+    };
+    static_assert(sizeof(HotObj) == 64, "HotObj must fit in one 64B cache line");
+
+    struct alignas(32) HotObb {
+        float corner[8]{};
+        float hx = 0;
+        float hy = 0;
+        float vx = 0;
+        float vy = 0;
+        float boxOffX = 0;
+        float boxOffY = 0;
+        float sws = 1;
+        float shs = 1;
+    };
+    static_assert(sizeof(HotObb) == 64, "HotObb must fit in one 64B cache line");
+
+    // Compact static vertical-band entry (32B = 2 entries per cache line).
+    struct alignas(32) BandHot {
+        int idx = 0;
+        unsigned uid = 0;
+        float minY = 0;
+        float maxY = 0;
+        float x0 = 0;
+        float x1 = 0;
+        uint32_t flags = 0;
+        uint16_t type = 0;
+        uint16_t pad = 0;
+    };
+    static_assert(sizeof(BandHot) == 32, "BandHot must be 32 bytes");
+
     struct ExtProps {
         std::vector<std::pair<int, double>> kv;
         std::vector<std::pair<int, std::vector<double>>> lists;
@@ -614,6 +701,9 @@ namespace ap::sim {
         bool allowStaticRotate = false;
 
         std::vector<Obj> objs;
+        std::vector<HotObj> hotObjs;
+        std::vector<HotObb> hotObbs;
+        size_t skippedDeco = 0;
         std::vector<ExtProps> ext;
         std::vector<uint8_t> checkedItems;
 
@@ -706,6 +796,7 @@ namespace ap::sim {
         struct CellIndex {
             static constexpr float kBandH = 64.f;
             std::vector<std::vector<BandEntry>> bands;
+            std::vector<std::vector<BandHot>> hotBands;
             std::vector<MovEntry> mov;
             bool teleporter = false;
             bool byPos = false;
@@ -1161,6 +1252,8 @@ namespace ap::sim {
         }
 
         void build();
+        void buildStatic();
+        void buildPostAnalysis();
 
         // object index of uid, or -1
         int indexOfUid(int uid) const { return (uid >= 0 && uid <= uidMax) ? byUid[static_cast<size_t>(uid)] : -1; }

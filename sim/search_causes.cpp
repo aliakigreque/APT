@@ -25,13 +25,58 @@ namespace ap::sim {
             return h;
         }
 
+        namespace {
+            struct TrapCache {
+                std::mutex mutex;
+                WKey key;
+                size_t size = 0;
+                std::vector<float> toggleOffMinX;
+                std::vector<Rect> rects;
+            };
+
+            TrapCache& trapCache() {
+                static TrapCache c;
+                return c;
+            }
+
+            // must be called with TrapCache::mutex held or reads immutable vectors
+            void ensureToggleOffMinX(World const& w, TrapCache& c) {
+                if (c.key == &w && c.size == w.objs.size()) return;
+                c.toggleOffMinX.assign(static_cast<size_t>(std::max(0, w.maxGroup)) + 1, 1e30f);
+                for (Obj const& t : w.objs) {
+                    if (t.id == ObjId::ToggleTrigger && t.cls == 1 && !t.touchTriggered && !t.spawnTriggered &&
+                        !t.tf(Obj::TF_ActivateGroup) && t.targetGroup > 0 && t.targetGroup <= w.maxGroup) {
+                        float& mn = c.toggleOffMinX[static_cast<size_t>(t.targetGroup)];
+                        if (t.x < mn) mn = t.x;
+                    }
+                }
+                c.rects.clear();
+                c.key = &w;
+                c.size = w.objs.size();
+            }
+
+            bool turnsOnWallFarAheadWithTable(World const& w, Obj const& o, std::vector<float> const& toggleOffMinX) {
+                if (o.targetGroup <= 0 || o.targetGroup >= static_cast<int>(toggleOffMinX.size())) return false;
+                if (!(toggleOffMinX[static_cast<size_t>(o.targetGroup)] <= o.x)) return false;
+                int obstacles = 0;
+                for (int i : w.allOfGroup(o.targetGroup)) {
+                    Obj const& t = w.objs[static_cast<size_t>(i)];
+                    if (t.cls == 1 || t.type == Decoration) continue;
+                    if (t.type != Solid && t.type != Hazard && t.type != Slope && t.type != AnimatedHazard) return false;
+                    if (t.x < o.x + 3000.f) return false;
+                    ++obstacles;
+                }
+                return obstacles > 0;
+            }
+        }
+
         // counts the objects ahead that turning on this group would turn off
-        void offAheadOf(World const& w, int group, bool viaToggle, float x0, int depth, std::vector<char>& seenGroups,
-                        int& n, float& lo, float& hi) {
-            if (group <= 0 || depth > 3 || static_cast<size_t>(group) >= seenGroups.size() ||
-                seenGroups[static_cast<size_t>(group)])
+        void offAheadOf(World const& w, int group, bool viaToggle, float x0, int depth,
+                        std::vector<uint32_t>& seenStamp, uint32_t stamp, int& n, float& lo, float& hi) {
+            if (group <= 0 || depth > 3 || static_cast<size_t>(group) >= seenStamp.size() ||
+                seenStamp[static_cast<size_t>(group)] == stamp)
                 return;
-            seenGroups[static_cast<size_t>(group)] = 1;
+            seenStamp[static_cast<size_t>(group)] = stamp;
             for (int i : w.allOfGroup(group)) {
                 Obj const& t = w.objs[static_cast<size_t>(i)];
                 if (viaToggle) {
@@ -43,9 +88,9 @@ namespace ap::sim {
                 }
                 if (t.cls != 1 || !t.spawnTriggered) continue;
                 if (t.id == ObjId::ToggleTrigger && !t.tf(Obj::TF_ActivateGroup))
-                    offAheadOf(w, t.targetGroup, true, x0, depth + 1, seenGroups, n, lo, hi);
+                    offAheadOf(w, t.targetGroup, true, x0, depth + 1, seenStamp, stamp, n, lo, hi);
                 else if (t.id == ObjId::SpawnTrigger)
-                    offAheadOf(w, t.targetGroup, false, x0, depth + 1, seenGroups, n, lo, hi);
+                    offAheadOf(w, t.targetGroup, false, x0, depth + 1, seenStamp, stamp, n, lo, hi);
             }
         }
 
@@ -61,47 +106,65 @@ namespace ap::sim {
                 ++obstacles;
             }
             if (obstacles == 0) return false;
-            for (size_t i = 0; i < w.objs.size(); ++i) {
-                Obj const& t = w.objs[i];
-                if (t.id == ObjId::ToggleTrigger && t.cls == 1 && !t.touchTriggered && !t.spawnTriggered &&
-                    t.targetGroup == o.targetGroup && !t.tf(Obj::TF_ActivateGroup) && t.x <= o.x)
-                    return true;
-            }
-            return false;
+            auto& c = trapCache();
+            std::lock_guard<std::mutex> lock(c.mutex);
+            ensureToggleOffMinX(w, c);
+            return o.targetGroup < static_cast<int>(c.toggleOffMinX.size()) &&
+                   c.toggleOffMinX[static_cast<size_t>(o.targetGroup)] <= o.x;
         }
 
         // returns true if the touch trigger turns off at least 300 objects spread over 3000 units ahead (a trap)
         bool isTrapTouchItself(World const& w, Obj const& o) {
             if (o.cls != 1 || !o.touchTriggered) return false;
-            std::vector<char> seenGroups(static_cast<size_t>(w.maxGroup) + 2, 0);
+            if (o.id == ObjId::ToggleTrigger && o.tf(Obj::TF_ActivateGroup)) return turnsOnWallFarAhead(w, o);
+            if (o.id != ObjId::ToggleTrigger && o.id != ObjId::SpawnTrigger) return false;
+            static thread_local std::vector<uint32_t> tl_seenStamp;
+            static thread_local uint32_t tl_stamp = 0;
+            size_t const need = static_cast<size_t>(std::max(0, w.maxGroup)) + 2;
+            if (tl_seenStamp.size() < need) tl_seenStamp.resize(need, 0u);
+            if (++tl_stamp == 0) {
+                std::fill(tl_seenStamp.begin(), tl_seenStamp.end(), 0u);
+                tl_stamp = 1;
+            }
             int n = 0;
             float lo = 1e30f;
             float hi = -1e30f;
-            if (o.id == ObjId::ToggleTrigger && o.tf(Obj::TF_ActivateGroup)) return turnsOnWallFarAhead(w, o);
-            if (o.id == ObjId::ToggleTrigger && !o.tf(Obj::TF_ActivateGroup))
-                offAheadOf(w, o.targetGroup, true, o.x, 0, seenGroups, n, lo, hi);
-            else if (o.id == ObjId::SpawnTrigger)
-                offAheadOf(w, o.targetGroup, false, o.x, 0, seenGroups, n, lo, hi);
+            if (o.id == ObjId::ToggleTrigger)
+                offAheadOf(w, o.targetGroup, true, o.x, 0, tl_seenStamp, tl_stamp, n, lo, hi);
             else
-                return false;
+                offAheadOf(w, o.targetGroup, false, o.x, 0, tl_seenStamp, tl_stamp, n, lo, hi);
             return n >= 300 && hi - lo > 3000.f;
         }
 
         // hitboxes of the trap touch triggers of a level, worked out once per level
         std::vector<Rect> trapRectsOf(World const& w) {
-            static std::mutex mutex;
-            static World const* cachedWorld = nullptr;
-            static size_t cachedSize = 0;
-            static std::vector<Rect> rects;
-            std::lock_guard<std::mutex> lock(mutex);
-            if (cachedWorld != &w || cachedSize != w.objs.size()) {
-                rects.clear();
-                for (Obj const& t : w.objs)
-                    if (isTrapTouchItself(w, t)) rects.push_back(t.rect);
-                cachedWorld = &w;
-                cachedSize = w.objs.size();
+            auto& c = trapCache();
+            std::lock_guard<std::mutex> lock(c.mutex);
+            bool const rebuilt = !(c.key == &w && c.size == w.objs.size());
+            ensureToggleOffMinX(w, c);
+            if (rebuilt) {
+                std::vector<uint32_t> seenStamp(static_cast<size_t>(std::max(0, w.maxGroup)) + 2, 0u);
+                uint32_t stamp = 0;
+                for (Obj const& t : w.objs) {
+                    if (t.cls != 1 || !t.touchTriggered) continue;
+                    bool trap = false;
+                    if (t.id == ObjId::ToggleTrigger && t.tf(Obj::TF_ActivateGroup)) {
+                        trap = turnsOnWallFarAheadWithTable(w, t, c.toggleOffMinX);
+                    } else if (t.id == ObjId::ToggleTrigger || t.id == ObjId::SpawnTrigger) {
+                        if (++stamp == 0) {
+                            std::fill(seenStamp.begin(), seenStamp.end(), 0u);
+                            stamp = 1;
+                        }
+                        int n = 0;
+                        float lo = 1e30f;
+                        float hi = -1e30f;
+                        offAheadOf(w, t.targetGroup, t.id == ObjId::ToggleTrigger, t.x, 0, seenStamp, stamp, n, lo, hi);
+                        trap = n >= 300 && hi - lo > 3000.f;
+                    }
+                    if (trap) c.rects.push_back(t.rect);
+                }
             }
-            return rects;
+            return c.rects;
         }
 
         // a trap, or a touch trigger stacked on one: touching it means touching the trap
