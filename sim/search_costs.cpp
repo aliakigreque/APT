@@ -260,16 +260,16 @@ namespace ap::sim {
                 float const y = g.p1.y;
                 float const dy = y < yLo ? yLo - y : (y > yHi ? y - yHi : 0.f);
                 auto recordMiss = [&]() {
-                    if (!c.dyn || rects.n <= 0) return;
+                    if (!c.dyn || rects.n <= 0 || !g_missRectOut) return;
                     rects.cluster = it->second;
                     rects.playerY = g.p1.y;
-                    std::lock_guard<std::mutex> lock(g_missRectMx);
-                    for (auto& e : g_missRects)
+                    auto& out = *g_missRectOut;
+                    for (auto& e : out)
                         if (e.cluster == it->second) {
                             e = rects;
                             return;
                         }
-                    if (g_missRects.size() < 256) g_missRects.push_back(rects);
+                    if (out.size() < 256) out.push_back(rects);
                 };
                 if (c.learned)
                     cost += opt.missedSpeedCost;

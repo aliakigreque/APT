@@ -496,8 +496,7 @@ namespace ap::sim {
                         MissRect rect{};
                         bool found = false;
                         {
-                            std::lock_guard<std::mutex> lock(g_missRectMx);
-                            for (auto const& e : g_missRects)
+                            for (auto const& e : missRects)
                                 if (e.cluster == it->second) {
                                     rect = e;
                                     found = true;

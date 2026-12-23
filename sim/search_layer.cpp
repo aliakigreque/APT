@@ -136,14 +136,18 @@ namespace ap::sim {
         if (nThreads > 1) {
             for (size_t i = 0; i < nLive; ++i) {
                 Game const* game = live[i]->g;
-                uint64_t const hash = (game && game->trig.on && game->trig.h) ? trigHeavyHash(*game->trig.h) : static_cast<uint64_t>(i);
+                uint64_t hash = static_cast<uint64_t>(i);
+                if (game && game->trig.on && game->trig.h) {
+                    TrigHeavy const& H = *game->trig.h;
+                    hash = H.hashValid ? H.hashValue : trigHeavyHash(H);
+                }
                 part[static_cast<size_t>((hash * 0x9e3779b97f4a7c15ull) >> 40) % static_cast<size_t>(useThreads)].push_back(i);
             }
         } else
             for (size_t i = 0; i < nLive; ++i)
                 part[live[i]->owner < static_cast<uint8_t>(nThreads) ? live[i]->owner : 0].push_back(i);
         for (int w = 0; w < nThreads; ++w) partCursor[static_cast<size_t>(w)].store(0, std::memory_order_relaxed);
-        chunk = std::max<size_t>(4, nLive / (static_cast<size_t>(useThreads) * 12));
+        chunk = std::clamp<size_t>(nLive / (static_cast<size_t>(useThreads) * 24), 1, 16);
     }
 
     // adds the kills the workers counted to the stats and remembers where the last kill of each kind happened
@@ -205,13 +209,81 @@ namespace ap::sim {
         }
     }
 
-    // puts the children of all workers in the next layer; children with the same key and trigger state are merged into the cheapest one
+    // puts the children of all workers in the next layer; children with the same key and trigger state are merged into the cheapest one.
+    // On multi-worker layers with enough children, merges and sorts disjoint hash shards in parallel.
     auto SearchRun::mergeChildren() -> void {
+        size_t total = 0;
+        for (int w = 0; w < nWorkers; ++w) total += nextBuckets[static_cast<size_t>(w)].size();
+        mergeSorted = false;
+        if (nWorkers > 1 && total >= 300) {
+            mergeShards = nWorkers;
+            mergeSorted = true;
+            pool->run(
+                    [&](int s) {
+                        auto& seenS = shardSeen[static_cast<size_t>(s)];
+                        auto& sortS = shardSort[static_cast<size_t>(s)];
+                        seenS.clear();
+                        sortS.clear();
+                        for (int b = 0; b < nWorkers; ++b) {
+                            for (Node* node : shardLists[static_cast<size_t>(b)][static_cast<size_t>(s)]) {
+                                node->sameNextP = nullptr;
+                                auto const found = seenS.findOrInsert(node->key, node->trigH, node->mergeHash, node);
+                                if (!found.second) {
+                                    sortS.emplace_back(0, node);
+                                    continue;
+                                }
+                                Node** link = found.first;
+                                bool merged = false;
+                                for (Node* same = *link; same; link = &same->sameNextP, same = same->sameNextP) {
+                                    if (!sameTrig(*same, *node)) continue;
+                                    if (nodeLess(*node, *same)) {
+                                        same->dead = true;
+                                        node->sameNextP = same->sameNextP;
+                                        *link = node;
+                                        sortS.emplace_back(0, node);
+                                    } else {
+                                        node->dead = true;
+                                    }
+                                    merged = true;
+                                    break;
+                                }
+                                if (!merged) {
+                                    *link = node;
+                                    sortS.emplace_back(0, node);
+                                }
+                            }
+                        }
+                        size_t wp = 0;
+                        for (size_t i = 0; i < sortS.size(); ++i) {
+                            Node* p = sortS[i].second;
+                            if (p->dead) continue;
+                            uint64_t const costBits = static_cast<uint64_t>(std::min(p->cost, 0xffff)) & 0xffffu;
+                            uint64_t const fragBits = static_cast<uint64_t>(std::min(p->frag, 0xff)) & 0xffu;
+                            uint64_t const pressBits =
+                                    static_cast<uint64_t>(std::clamp(p->lastPress + 0xffff - tick, 0, 0xffff));
+                            uint64_t const hashBits =
+                                    (tieSalt ? KeyHash::splitmix(p->keyHash ^ tieSalt) : p->keyHash) & 0xfffffu;
+                            uint64_t const debtBits =
+                                    g_debtFirst ? static_cast<uint64_t>(std::clamp(p->debt, 0, 15)) : 0u;
+                            sortS[wp++] = {
+                                    (debtBits << 60) | (costBits << 44) | (fragBits << 36) | (pressBits << 20) |
+                                            hashBits,
+                                    p};
+                        }
+                        sortS.resize(wp);
+                        std::sort(sortS.begin(), sortS.end(), [](auto const& a, auto const& b) {
+                            return a.first != b.first ? a.first < b.first : nodeLess(*a.second, *b.second);
+                        });
+                    },
+                    mergeShards);
+            return;
+        }
         seen.clear();
         liveNext.clear();
         for (auto& bucket : nextBuckets) {
             for (auto& node : bucket) {
-                auto const found = seen.findOrInsert(node.key, &node);
+                node.sameNextP = nullptr;
+                auto const found = seen.findOrInsert(node.key, node.trigH, node.mergeHash, &node);
                 if (!found.second) {
                     liveNext.push_back(&node);
                     continue;
@@ -240,19 +312,54 @@ namespace ap::sim {
 
     // sorts the next layer by portal debt, cost, fragility, last press and a salted hash
     auto SearchRun::sortChildren() -> void {
-        if (!liveNext.empty()) {
-            size_t writePos = 0;
-
-            for (Node* p : liveNext)
-                if (!p->dead) liveNext[writePos++] = p;
-            liveNext.resize(writePos);
+        if (mergeSorted) {
+            liveNext.clear();
+            size_t total = 0;
+            for (int s = 0; s < mergeShards; ++s) total += shardSort[static_cast<size_t>(s)].size();
+            liveNext.reserve(total);
+            std::array<size_t, 64> cur{};
+            if (mergeShards <= static_cast<int>(cur.size())) {
+                for (size_t out = 0; out < total; ++out) {
+                    int bestS = -1;
+                    std::pair<uint64_t, Node*> bestVal{};
+                    for (int s = 0; s < mergeShards; ++s) {
+                        auto const& v = shardSort[static_cast<size_t>(s)];
+                        size_t const idx = cur[static_cast<size_t>(s)];
+                        if (idx >= v.size()) continue;
+                        auto const& cand = v[idx];
+                        if (bestS < 0 ||
+                            (cand.first != bestVal.first ? cand.first < bestVal.first
+                                                         : nodeLess(*cand.second, *bestVal.second))) {
+                            bestS = s;
+                            bestVal = cand;
+                        }
+                    }
+                    ++cur[static_cast<size_t>(bestS)];
+                    liveNext.push_back(bestVal.second);
+                }
+            } else {
+                sortBuf.clear();
+                sortBuf.reserve(total);
+                for (int s = 0; s < mergeShards; ++s) {
+                    auto const& v = shardSort[static_cast<size_t>(s)];
+                    sortBuf.insert(sortBuf.end(), v.begin(), v.end());
+                }
+                std::sort(sortBuf.begin(), sortBuf.end(), [](auto const& a, auto const& b) {
+                    return a.first != b.first ? a.first < b.first : nodeLess(*a.second, *b.second);
+                });
+                for (auto const& e : sortBuf) liveNext.push_back(e.second);
+            }
+            mergeSorted = false;
+        } else if (!liveNext.empty()) {
             sortBuf.clear();
+            sortBuf.reserve(liveNext.size());
             for (Node* p : liveNext) {
+                if (p->dead) continue;
                 uint64_t const costBits = static_cast<uint64_t>(std::min(p->cost, 0xffff)) & 0xffffu;
                 uint64_t const fragBits = static_cast<uint64_t>(std::min(p->frag, 0xff)) & 0xffu;
                 uint64_t const pressBits = static_cast<uint64_t>(std::clamp(p->lastPress + 0xffff - tick, 0, 0xffff));
                 uint64_t const hashBits =
-                        (tieSalt ? KeyHash::splitmix(KeyHash{}(p->key) ^ tieSalt) : KeyHash{}(p->key)) & 0xfffffu;
+                        (tieSalt ? KeyHash::splitmix(p->keyHash ^ tieSalt) : p->keyHash) & 0xfffffu;
                 uint64_t const debtBits = g_debtFirst ? static_cast<uint64_t>(std::clamp(p->debt, 0, 15)) : 0u;
                 sortBuf.emplace_back(
                         (debtBits << 60) | (costBits << 44) | (fragBits << 36) | (pressBits << 20) | hashBits, p);
@@ -260,19 +367,20 @@ namespace ap::sim {
             std::sort(sortBuf.begin(), sortBuf.end(), [](auto const& a, auto const& b) {
                 return a.first != b.first ? a.first < b.first : nodeLess(*a.second, *b.second);
             });
+            liveNext.resize(sortBuf.size());
             for (size_t i = 0; i < sortBuf.size(); ++i) liveNext[i] = sortBuf[i].second;
-            if (track.on) {
-                track.rankPre = -1;
-                track.nPre = static_cast<int>(liveNext.size());
-                if (Game const* trackedGame = track.at(tick + 1)) {
-                    Key const trackKey = makeKey(*trackedGame, layerQY, layerQV);
-                    for (size_t i = 0; i < liveNext.size(); ++i)
-                        if (liveNext[i]->key == trackKey) {
-                            track.rankPre = static_cast<int>(i);
-                            track.costPre = liveNext[i]->cost;
-                            break;
-                        }
-                }
+        }
+        if (!liveNext.empty() && track.on) {
+            track.rankPre = -1;
+            track.nPre = static_cast<int>(liveNext.size());
+            if (Game const* trackedGame = track.at(tick + 1)) {
+                Key const trackKey = makeKey(*trackedGame, layerQY, layerQV);
+                for (size_t i = 0; i < liveNext.size(); ++i)
+                    if (liveNext[i]->key == trackKey) {
+                        track.rankPre = static_cast<int>(i);
+                        track.costPre = liveNext[i]->cost;
+                        break;
+                    }
             }
         }
     }
@@ -411,7 +519,7 @@ namespace ap::sim {
         }
     }
 
-    // keeps the best beam-width states, with quotas per state class and lineage so the layer stays varied
+    // keeps the best beam-width states, with O(N) quantized diversity, state class and lineage quotas, zero redundant sorts
     auto SearchRun::pruneLayer() -> void {
         if (liveNext.size() > 1) {
             bool allOff = true;
@@ -423,7 +531,7 @@ namespace ap::sim {
                 }
             if (allOff) {
                 std::sort(liveNext.begin(), liveNext.end(), [](Node* a, Node* b) { return nodeLess(*a, *b); });
-                std::vector<uint64_t> seen;
+                coarseCount.clear();
                 auto mix64 = [](uint64_t h, uint64_t v) {
                     h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
                     h *= 0xff51afd7ed558ccdull;
@@ -435,25 +543,28 @@ namespace ap::sim {
                     return static_cast<uint64_t>(u);
                 };
                 size_t writePos = 0;
-                static TrigHeavy const noTrig;
                 for (Node* node : liveNext) {
-                    TrigHeavy const& H = (node->g->trig.on && node->g->trig.h) ? node->g->trig.r() : noTrig;
+                    bool const hasTrig = node->g->trig.on && node->g->trig.h;
+                    if (hasTrig && (!node->g->trig.r().offHashValid || !node->g->trig.r().actHashValid))
+                        (void)trigHeavyHash(node->g->trig.r());
                     Key bare = node->key;
                     bare.extra = 0;
                     bool const still = node->span.held >= cutsceneTicks;
-                    uint64_t sig = still ? 0x2545f4914f6cdd1dull : mix64(static_cast<uint64_t>(KeyHash{}(bare)), static_cast<uint64_t>(H.offCount));
+                    uint64_t const offCount = hasTrig ? static_cast<uint64_t>(node->g->trig.r().offCount) : 0ull;
+                    uint64_t sig = still ? 0x2545f4914f6cdd1dull : mix64(static_cast<uint64_t>(KeyHash{}(bare)), offCount);
                     sig = mix64(sig, node->span.choiceSig);
-                    if (!still) {
-                        for (uint64_t bits : H.offBits) sig = mix64(sig, bits);
-                        for (uint64_t bits : H.actBits) sig = mix64(sig, bits);
+                    if (!still && hasTrig) {
+                        TrigHeavy const& H = node->g->trig.r();
+                        sig = mix64(sig, H.offHash);
+                        sig = mix64(sig, H.actHash);
                     }
                     sig = mix64(sig, bits64(node->g->p1.x));
                     sig = mix64(sig, bits64(node->g->p1.y));
-                    if (std::find(seen.begin(), seen.end(), sig) != seen.end()) {
+                    if (coarseCount.contains(sig)) {
                         node->kept = false;
                         continue;
                     }
-                    seen.push_back(sig);
+                    coarseCount[sig] = 1;
                     liveNext[writePos++] = node;
                 }
                 liveNext.resize(writePos);
@@ -467,7 +578,7 @@ namespace ap::sim {
             {
                 size_t writePos = 0;
                 for (size_t i = 0; i < liveNext.size(); ++i) {
-                    int& keyUses = keyCount[static_cast<uint64_t>(KeyHash{}(liveNext[i]->key))];
+                    int& keyUses = keyCount[liveNext[i]->keyHash];
                     if (keyUses++ < kVariants)
                         liveNext[writePos++] = liveNext[i];
                     else
@@ -476,107 +587,123 @@ namespace ap::sim {
                 liveNext.resize(writePos);
             }
 
-            int reserve = 0;
-            {
-                constexpr int divDen = 4;
-                if (divDen > 0 && static_cast<int>(liveNext.size()) > maxKeep && maxKeep >= 8) {
-                    reserve = std::min(96, maxKeep / divDen);
-                    size_t const nNodes = liveNext.size();
-                    divDist.assign(nNodes, std::numeric_limits<float>::max());
+            size_t const nNodes = liveNext.size();
+            if (static_cast<int>(nNodes) > maxKeep) {
+                pickMark.assign(nNodes, 0);
+                pickedList.clear();
+                pickedList.reserve(static_cast<size_t>(maxKeep));
+                auto pick = [&](size_t i) {
+                    pickMark[i] = 1;
+                    pickedList.push_back(liveNext[i]);
+                };
+
+                // O(N) deterministic quantized (mode, yBucket, vyBucket) diversity selection (multi-resolution)
+                if (maxKeep >= 8) {
+                    size_t const reserve = static_cast<size_t>(std::min(96, maxKeep / 4));
                     divF.resize(nNodes);
                     for (size_t i = 0; i < nNodes; ++i) {
                         Player const& p = liveNext[i]->g->p1;
-                        divF[i] = DivF{(p.isSideways ? p.x : p.y) * 0.125f, static_cast<float>(p.yVelocity) * 0.5f, static_cast<uint32_t>(liveNext[i]->cls & 0x3ffu)};
+                        int32_t const yq = static_cast<int32_t>(std::floor((p.isSideways ? p.x : p.y) * 0.125f));
+                        int32_t const vyq = static_cast<int32_t>(std::floor(static_cast<float>(p.yVelocity) * 0.5f));
+                        divF[i] = DivF{yq, vyq, static_cast<uint32_t>(liveNext[i]->cls & 0x3ffu)};
                     }
-                    for (int slot = 0; slot < reserve; ++slot) {
-                        size_t pick = static_cast<size_t>(slot);
-                        if (slot > 0) {
-                            float bestDist = -1.f;
-                            for (size_t i = static_cast<size_t>(slot); i < nNodes; ++i)
-                                if (divDist[i] > bestDist) {
-                                    bestDist = divDist[i];
-                                    pick = i;
-                                }
-                            if (bestDist <= 0.5f) {
-                                reserve = slot;
-                                break;
-                            }
-                        }
-                        size_t const slotIdx = static_cast<size_t>(slot);
-                        std::swap(liveNext[slotIdx], liveNext[pick]);
-                        std::swap(divDist[slotIdx], divDist[pick]);
-                        std::swap(divF[slotIdx], divF[pick]);
-                        DivF const picked = divF[slotIdx];
-                        for (size_t i = slotIdx + 1; i < nNodes; ++i) {
-                            DivF const& other = divF[i];
-                            float const dist = other.mode != picked.mode ? 1e6f : std::fabs(other.v - picked.v) + std::fabs(other.vy - picked.vy);
-                            if (dist < divDist[i]) divDist[i] = dist;
+                    auto bucketKey = [](DivF const& d, int shift) -> uint64_t {
+                        uint64_t const yb = static_cast<uint32_t>((d.yq >> shift) + 0x200000) & 0x3fffffull;
+                        uint64_t const vb = static_cast<uint32_t>((d.vyq >> shift) + 0x2000) & 0x3fffu;
+                        return static_cast<uint64_t>(d.mode) | (yb << 10) | (vb << 32);
+                    };
+                    pick(0);
+                    coarseCount.clear();
+                    coarseCount[static_cast<uint64_t>(divF[0].mode)] = 1;
+                    for (size_t i = 1; i < nNodes && pickedList.size() < reserve; ++i) {
+                        uint64_t const mk = static_cast<uint64_t>(divF[i].mode);
+                        if (coarseCount.contains(mk)) continue;
+                        coarseCount[mk] = 1;
+                        pick(i);
+                    }
+                    for (int const shift : {4, 2, 0}) {
+                        if (pickedList.size() >= reserve) break;
+                        coarseCount.clear();
+                        for (size_t i = 0; i < nNodes; ++i)
+                            if (pickMark[i]) coarseCount[bucketKey(divF[i], shift)] = 1;
+                        for (size_t i = 1; i < nNodes && pickedList.size() < reserve; ++i) {
+                            if (pickMark[i]) continue;
+                            uint64_t const bk = bucketKey(divF[i], shift);
+                            if (coarseCount.contains(bk)) continue;
+                            coarseCount[bk] = 1;
+                            pick(i);
                         }
                     }
-                    if (reserve > 0)
-                        std::sort(liveNext.begin() + reserve, liveNext.end(),
-                                  [](Node* a, Node* b) { return nodeLess(*a, *b); });
                 }
-            }
 
-            if (opt.floorReserve && static_cast<int>(liveNext.size()) > maxKeep && maxKeep >= 32) {
-                auto coarseOf = [](Node const* node) -> uint64_t {
-                    Player const& p = node->g->p1;
-                    float const pos = p.isSideways ? p.x : p.y;
-                    uint64_t const yBand = static_cast<uint64_t>(
-                            std::clamp(static_cast<int>(std::floor(pos / 300.f)) + 1024, 0, 0x3fffff));
-                    return (node->cls & 0x3ffull) | (yBand << 10);
-                };
-                coarseCount.clear();
-                for (Node* node : liveNext) coarseCount[coarseOf(node)] = 0;
-                if (coarseCount.size() >= 2) {
-                    int const perBand = std::max(2, maxKeep / 16);
-                    size_t reserveEnd = static_cast<size_t>(reserve);
-                    for (size_t i = 0; i < reserveEnd; ++i) ++coarseCount[coarseOf(liveNext[i])];
-                    size_t const reserveStart = reserveEnd;
-                    size_t const reserveMax =
-                            std::min(static_cast<size_t>(maxKeep), reserveStart + static_cast<size_t>(maxKeep / 4));
-                    for (size_t i = reserveEnd; i < liveNext.size() && reserveEnd < reserveMax; ++i) {
+                if (opt.floorReserve && maxKeep >= 32 && static_cast<int>(pickedList.size()) < maxKeep) {
+                    auto coarseOf = [](Node const* node) -> uint64_t {
+                        Player const& p = node->g->p1;
+                        float const pos = p.isSideways ? p.x : p.y;
+                        uint64_t const yBand = static_cast<uint64_t>(
+                                std::clamp(static_cast<int>(std::floor(pos / 300.f)) + 1024, 0, 0x3fffff));
+                        return (node->cls & 0x3ffull) | (yBand << 10);
+                    };
+                    coarseCount.clear();
+                    for (size_t i = 0; i < nNodes; ++i) {
                         int& bandUses = coarseCount[coarseOf(liveNext[i])];
-                        if (bandUses >= perBand) continue;
-                        ++bandUses;
-                        std::swap(liveNext[reserveEnd], liveNext[i]);
-                        ++reserveEnd;
+                        if (pickMark[i]) ++bandUses;
                     }
-                    if (reserveEnd > reserveStart) {
-                        std::sort(liveNext.begin() + static_cast<long>(reserveEnd), liveNext.end(),
-                                  [](Node* a, Node* b) { return nodeLess(*a, *b); });
-                        reserve = static_cast<int>(reserveEnd);
+                    if (coarseCount.size() >= 2) {
+                        int const perBand = std::max(2, maxKeep / 16);
+                        size_t const reserveMax =
+                                std::min(static_cast<size_t>(maxKeep), pickedList.size() + static_cast<size_t>(maxKeep / 4));
+                        for (size_t i = 0; i < nNodes && pickedList.size() < reserveMax; ++i) {
+                            if (pickMark[i]) continue;
+                            int& bandUses = coarseCount[coarseOf(liveNext[i])];
+                            if (bandUses >= perBand) continue;
+                            ++bandUses;
+                            pick(i);
+                        }
                     }
                 }
-            }
 
-            classCount.clear();
-            for (Node* node : liveNext) classCount[node->cls] = 0;
-            int const quota = std::max(2, maxKeep / (2 * std::max<int>(1, static_cast<int>(classCount.size()))));
-            lineageCount.clear();
-            for (Node* node : liveNext) lineageCount[node->lin1] = 0;
-            int const nLin = static_cast<int>(lineageCount.size());
-            int const lineageQuota = (nLin > 1 && nLin * 4 <= maxKeep) ? std::max(1, maxKeep / (4 * nLin)) : 0;
-            size_t keepEnd = static_cast<size_t>(reserve);
-            for (size_t i = 0; i < keepEnd; ++i) {
-                ++classCount[liveNext[i]->cls];
-                ++lineageCount[liveNext[i]->lin1];
-            }
-            for (size_t i = keepEnd; i < liveNext.size(); ++i) {
-                int& classUses = classCount[liveNext[i]->cls];
-                int& lineageUses = lineageCount[liveNext[i]->lin1];
-                bool const keep = (classUses < quota) || (lineageQuota > 0 && lineageUses < lineageQuota);
-                if (keep && static_cast<int>(keepEnd) < maxKeep) {
-                    ++classUses;
-                    ++lineageUses;
-                    std::swap(liveNext[keepEnd], liveNext[i]);
-                    ++keepEnd;
+                classCount.clear();
+                lineageCount.clear();
+                for (size_t i = 0; i < nNodes; ++i) {
+                    int& cu = classCount[liveNext[i]->cls];
+                    int& lu = lineageCount[liveNext[i]->lin1];
+                    if (pickMark[i]) {
+                        ++cu;
+                        ++lu;
+                    }
                 }
-            }
-            if (static_cast<int>(keepEnd) < maxKeep) {
-                std::sort(liveNext.begin() + static_cast<long>(keepEnd), liveNext.end(),
-                          [](Node* a, Node* b) { return nodeLess(*a, *b); });
+                int const quota = std::max(2, maxKeep / (2 * std::max<int>(1, static_cast<int>(classCount.size()))));
+                int const nLin = static_cast<int>(lineageCount.size());
+                int const lineageQuota = (nLin > 1 && nLin * 4 <= maxKeep) ? std::max(1, maxKeep / (4 * nLin)) : 0;
+                for (size_t i = 0; i < nNodes && static_cast<int>(pickedList.size()) < maxKeep; ++i) {
+                    if (pickMark[i]) continue;
+                    int& classUses = classCount[liveNext[i]->cls];
+                    int& lineageUses = lineageCount[liveNext[i]->lin1];
+                    if (classUses < quota || (lineageQuota > 0 && lineageUses < lineageQuota)) {
+                        ++classUses;
+                        ++lineageUses;
+                        pick(i);
+                    }
+                }
+
+                // Single O(N) stable compaction: pickedList first, then unpicked in original sorted order (zero divsort!).
+                size_t const nPicked = pickedList.size();
+                if (maxKeep >= 16) {
+                    restBuf.clear();
+                    restBuf.reserve(nNodes - nPicked);
+                    for (size_t i = 0; i < nNodes; ++i)
+                        if (!pickMark[i]) restBuf.push_back(liveNext[i]);
+                    std::copy_n(pickedList.data(), nPicked, liveNext.data());
+                    std::copy_n(restBuf.data(), restBuf.size(), liveNext.data() + nPicked);
+                } else {
+                    restBuf.clear();
+                    size_t const need = static_cast<size_t>(maxKeep) - nPicked;
+                    for (size_t i = 0; i < nNodes && restBuf.size() < need; ++i)
+                        if (!pickMark[i]) restBuf.push_back(liveNext[i]);
+                    std::copy_n(pickedList.data(), nPicked, liveNext.data());
+                    if (!restBuf.empty()) std::copy_n(restBuf.data(), restBuf.size(), liveNext.data() + nPicked);
+                }
             }
             if (static_cast<int>(liveNext.size()) < maxKeep)
                 liveNext.insert(liveNext.end(), variantsBuf.begin(), variantsBuf.end());
@@ -601,55 +728,12 @@ namespace ap::sim {
                     }
                 };
                 reserveSig([&](Node const* node) {
-                    return node->g->tick - node->span.choiceTick <= choiceFresh && node->span.cdFrom >= 0 ? node->span.choiceSig : uint64_t{0};
+                    return (node->span.choiceTick >= 0 && node->span.cdFrom >= 0 &&
+                            node->g->tick - node->span.choiceTick <= choiceFresh)
+                                   ? node->span.choiceSig
+                                   : uint64_t{0};
                 });
-                reserveSig([](Node const* node) {
-                    if (!node->g->trig.on || !node->g->trig.h) return uint64_t{0};
-                    TrigHeavy const& H = node->g->trig.r();
-                    auto mix = [](uint64_t h, uint64_t v) {
-                        h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-                        h *= 0xff51afd7ed558ccdull;
-                        return h;
-                    };
-                    uint64_t sig = 0x6c62272e07bb0142ull ^ static_cast<uint64_t>(H.offCount);
-                    for (uint64_t bits : H.offBits) sig = mix(sig, bits);
-                    for (auto const& kv : H.items.items) {
-                        sig = mix(sig, static_cast<uint64_t>(static_cast<uint32_t>(kv.first)));
-                        sig = mix(sig, static_cast<uint64_t>(static_cast<uint32_t>(kv.second)));
-                    }
-                    for (CountAction const& ca : H.counts) {
-                        uint64_t const packed =
-                                (static_cast<uint64_t>(static_cast<uint32_t>(ca.item)) << 32) ^
-                                (static_cast<uint64_t>(static_cast<uint32_t>(ca.target)) << 8) ^
-                                static_cast<uint64_t>(ca.stopped ? 1u : 0u) ^
-                                static_cast<uint64_t>(ca.paused ? 2u : 0u) ^
-                                (static_cast<uint64_t>(static_cast<uint32_t>(ca.prev)) << 2);
-                        sig = mix(sig, packed);
-                    }
-                    for (TimerItem const& tm : H.timers) {
-                        int64_t const tq = static_cast<int64_t>(std::floor(tm.time * 20.0));
-                        uint64_t const packed =
-                                (static_cast<uint64_t>(static_cast<uint32_t>(tm.id)) << 32) ^
-                                static_cast<uint64_t>(tq) ^
-                                (tm.running ? (1ull << 62) : 0ull) ^
-                                (tm.disabled ? (1ull << 63) : 0ull);
-                        sig = mix(sig, packed);
-                    }
-                    for (auto const& sq : H.seqs.items) {
-                        sig = mix(sig, static_cast<uint64_t>(sq.first));
-                        sig = mix(sig, static_cast<uint64_t>(static_cast<uint32_t>(sq.second.count)));
-                    }
-                    for (SpawnAction const& sp : H.spawnQueue) {
-                        if (sp.finished) continue;
-                        int64_t const rem = static_cast<int64_t>(std::floor((sp.delay - sp.elapsed) * 20.0));
-                        uint64_t const packed =
-                                (static_cast<uint64_t>(static_cast<uint32_t>(sp.group)) << 32) ^
-                                static_cast<uint64_t>(rem) ^
-                                (sp.paused ? (1ull << 63) : 0ull);
-                        sig = mix(sig, packed);
-                    }
-                    return sig;
-                });
+                reserveSig([](Node const* node) { return node->trigSigOk ? node->trigSig : computeTrigSig(*node->g); });
             }
             liveNext.resize(std::min(liveNext.size(), static_cast<size_t>(maxKeep)));
         }

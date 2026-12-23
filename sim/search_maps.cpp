@@ -66,28 +66,9 @@ namespace ap::sim {
                 extra ^= KeyHash::splitmix(static_cast<uint64_t>(g.rng) ^ 0x9a2d03ull);
             if (g.world && g.world->tpMulti && g.world->tpRngKnown)
                 extra ^= KeyHash::splitmix(static_cast<uint64_t>(g.tpRng) ^ 0x7e1e01ull);
-            if (!g.objState.items.empty()) {
-                uint64_t osHash = 0;
-                for (auto const& e : g.objState.items) {
-                    ObjState const& s = e.second;
-                    uint64_t const bits = static_cast<uint64_t>(s.activated ? 1u : 0u) |
-                                          static_cast<uint64_t>(s.activatedByPlayer1 ? 2u : 0u) |
-                                          static_cast<uint64_t>(s.activatedByPlayer2 ? 4u : 0u) |
-                                          static_cast<uint64_t>(s.destroyed ? 8u : 0u);
-                    osHash ^= (static_cast<uint64_t>(static_cast<uint32_t>(e.first)) | (bits << 32)) * 0x9e3779b97f4a7c15ull;
-                }
-                extra ^= KeyHash::splitmix(osHash);
-            }
+            if (!g.objState.items.empty()) extra ^= KeyHash::splitmix(g.objStateHash());
             if (g.objCold) extra ^= KeyHash::splitmix(static_cast<uint64_t>(g.objCold->size()) ^ (static_cast<uint64_t>(g.objColdShadow) << 32));
-            if (!g.triggeredIDs.items.empty()) {
-                uint64_t trHash = 0;
-                for (auto const& id : g.triggeredIDs.items) {
-                    uint64_t const pair = (static_cast<uint64_t>(static_cast<uint32_t>(id.first)) << 32) |
-                                          static_cast<uint32_t>(id.second);
-                    trHash ^= pair * 0xbf58476d1ce4e5b9ull;
-                }
-                extra ^= KeyHash::splitmix(trHash);
-            }
+            if (!g.triggeredIDs.items.empty()) extra ^= KeyHash::splitmix(g.triggeredIDsHash());
             if (g.isDualMode) {
                 Player const& p2 = g.p2;
                 int32_t const p2Dx = static_cast<int32_t>(std::lround(p2.x - p.x));

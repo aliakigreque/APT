@@ -8,6 +8,13 @@ namespace ap::sim {
         auto& seenLocal = localSeen[static_cast<size_t>(worker)];
         out.clear();
         seenLocal.clear();
+        auto& missOut = missRectsOf[static_cast<size_t>(worker)];
+        missOut.clear();
+        struct MissGuard {
+            std::vector<MissRect>* prev;
+            ~MissGuard() { g_missRectOut = prev; }
+        } missGuard{g_missRectOut};
+        g_missRectOut = &missOut;
         out.reserve(nLive / static_cast<size_t>(nThreads) * 2 + 8);
         long nSteps = 0;
         long nDone = 0;
@@ -20,7 +27,7 @@ namespace ap::sim {
             auto const& srcList = part[static_cast<size_t>(srcWorker)];
             auto& cursor = partCursor[static_cast<size_t>(srcWorker)];
             for (;;) {
-                size_t const chunkBegin = cursor.fetch_add(chunk);
+                size_t const chunkBegin = cursor.fetch_add(chunk, std::memory_order_relaxed);
                 if (chunkBegin >= srcList.size()) break;
                 size_t const chunkEnd = std::min(srcList.size(), chunkBegin + chunk);
                 nDone += static_cast<long>(chunkEnd - chunkBegin);
@@ -29,7 +36,20 @@ namespace ap::sim {
                 }
             }
         }
-        simulated += nSteps;
+        // Scatter final surviving Node* pointers by mergeHash shard while still hot in this worker's cache.
+        if (nWorkers > 1) {
+            auto& myShards = shardLists[static_cast<size_t>(worker)];
+            for (int s = 0; s < nWorkers; ++s) myShards[static_cast<size_t>(s)].clear();
+            uint64_t const ns = static_cast<uint64_t>(nWorkers);
+            bool const pow2 = (ns & (ns - 1)) == 0;
+            uint64_t const mask = ns - 1;
+            for (Node& node : out) {
+                size_t const s = static_cast<size_t>(pow2 ? ((node.mergeHash >> 48) & mask)
+                                                          : (((node.mergeHash >> 32) ^ node.mergeHash) % ns));
+                myShards[s].push_back(&node);
+            }
+        }
+        simulated.fetch_add(nSteps, std::memory_order_relaxed);
         busy[static_cast<size_t>(worker)] +=
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - workStart).count();
         nodesDone[static_cast<size_t>(worker)] += nDone;
@@ -830,6 +850,14 @@ namespace ap::sim {
         }
 
         c.child->key = makeKey(*c.game, layerQY, layerQV);
+        uint64_t const keyHash = static_cast<uint64_t>(KeyHash{}(c.child->key));
+        uint32_t const trigH = c.game->trig.on ? trigHashMain(*c.game) : 0u;
+        uint64_t const mergeHash =
+                trigH ? KeyHash::splitmix(keyHash ^ (static_cast<uint64_t>(trigH) * 0x9e3779b97f4a7c15ull)) : keyHash;
+        c.child->keyHash = keyHash;
+        c.child->trigH = trigH;
+        c.child->trigHOk = true;
+        c.child->mergeHash = mergeHash;
         c.child->cls = classOfState(c.child->key, *c.game);
         if (lineageBoundary) {
             c.child->lin1 = pn.parent.lin0;
@@ -840,7 +868,8 @@ namespace ap::sim {
         }
         c.child->dead = false;
         c.child->kept = false;
-        auto const found = wk.seenLocal.findOrInsert(c.child->key, static_cast<int>(wk.out.size()) - 1);
+        c.child->sameNext = -1;
+        auto const found = wk.seenLocal.findOrInsert(c.child->key, trigH, mergeHash, static_cast<int>(wk.out.size()) - 1);
         if (found.second) {
             int last = -1;
             bool merged = false;
@@ -852,6 +881,8 @@ namespace ap::sim {
                     int const link = same.sameNext;
                     std::swap(same, (*c.child));
                     same.sameNext = link;
+                    same.trigSig = computeTrigSig(*same.g);
+                    same.trigSigOk = true;
                 }
                 if (c.child->owner == wk.worker)
                     wk.arena.release(c.child->g);
@@ -861,7 +892,14 @@ namespace ap::sim {
                 merged = true;
                 break;
             }
-            if (!merged) wk.out[static_cast<size_t>(last)].sameNext = static_cast<int>(wk.out.size()) - 1;
+            if (!merged) {
+                wk.out[static_cast<size_t>(last)].sameNext = static_cast<int>(wk.out.size()) - 1;
+                c.child->trigSig = computeTrigSig(*c.game);
+                c.child->trigSigOk = true;
+            }
+        } else {
+            c.child->trigSig = computeTrigSig(*c.game);
+            c.child->trigSigOk = true;
         }
     }
 
@@ -884,6 +922,21 @@ namespace ap::sim {
             for (auto& ctx : localCtx) trigLocalFlush(ctx);
         if (nThreads > 1)
             for (auto& arena : arenas) arena.collect();
+        for (int w = 0; w < nWorkers; ++w) {
+            auto& src = missRectsOf[static_cast<size_t>(w)];
+            if (src.empty()) continue;
+            for (MissRect const& r : src) {
+                bool replaced = false;
+                for (auto& e : missRects)
+                    if (e.cluster == r.cluster) {
+                        e = r;
+                        replaced = true;
+                        break;
+                    }
+                if (!replaced && missRects.size() < 256) missRects.push_back(r);
+            }
+            src.clear();
+        }
         {
             double busyNow = 0;
             long nodesNow = 0;

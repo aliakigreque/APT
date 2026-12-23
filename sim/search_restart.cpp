@@ -264,7 +264,7 @@ namespace ap::sim {
         if (debugOptions().stats) {
             for (int worker = 0; worker < nThreads; ++worker)
                 std::fprintf(stderr, "  thread %d : %.2f s busy, %ld nodes\n", worker, busy[static_cast<size_t>(worker)], nodesDone[static_cast<size_t>(worker)]);
-                std::fprintf(stderr, "  pool : main thread wait %.2f s, %ld slow waits, %ld late starts\n", pool->waitSeconds, pool->slowWaits, pool->lateStarts);
+                std::fprintf(stderr, "  pool : main thread wait %.2f s, %ld slow waits, %ld late starts\n", pool->waitSeconds, pool->slowWaits, pool->lateStarts.load());
             long nLocalized = 0;
             for (auto const& ctx : localCtx) nLocalized += ctx.localized;
             std::fprintf(stderr, "  localized shared states : %ld\n", nLocalized);

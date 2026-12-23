@@ -267,8 +267,9 @@ namespace ap::sim {
 
         // returns true if a toggle orb on this group changes gameplay (following spawns/chains up to 5 deep)
         bool ringEffectMatters(World const& w, int group, int depth) {
-            std::vector<int> seenGroups;
-            return ringEffectMattersWalk(w, group, depth, seenGroups);
+            static thread_local std::vector<int> tl_seenGroups;
+            tl_seenGroups.clear();
+            return ringEffectMattersWalk(w, group, depth, tl_seenGroups);
         }
 
         // at an impasse at x fx: which toggle orbs to take or avoid so the killer groups get moved or turned off

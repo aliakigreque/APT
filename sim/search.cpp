@@ -481,10 +481,7 @@ namespace ap::sim {
     // the rest of the state: checkpoints, beam ladder, kill and revisit tables, worker pool and buffers
     auto SearchRun::initState() -> void {
         hard.push_back(Checkpoint{start, start.tick, 0});
-        {
-            std::lock_guard<std::mutex> lock(g_missRectMx);
-            g_missRects.clear();
-        }
+        missRects.clear();
         lastLiveX = 0.f;
         rootTick = start.tick;
         beam = opt.beamWidth;
@@ -548,6 +545,10 @@ namespace ap::sim {
         arenas = std::vector<Arena>(static_cast<size_t>(nThreads));
         for (auto& a : arenas) a.incoming.resize(static_cast<size_t>(nThreads));
         localSeen = std::vector<KeyTable<int>>(static_cast<size_t>(nThreads));
+        shardLists.assign(static_cast<size_t>(nThreads), std::vector<std::vector<Node*>>(static_cast<size_t>(nThreads)));
+        shardSeen = std::vector<KeyTable<Node*>>(static_cast<size_t>(nThreads));
+        shardSort.assign(static_cast<size_t>(nThreads), {});
+        missRectsOf.assign(static_cast<size_t>(nThreads), {});
         adaptWidenSeen = 0;
         busy = std::vector<double>(static_cast<size_t>(nThreads), 0.0);
         nodesDone = std::vector<long>(static_cast<size_t>(nThreads), 0);
