@@ -95,7 +95,7 @@ namespace ap {
         level["name"] = levelName;
         root["level"] = level;
         root["author"] = "Auto Pathing Tool";
-        root["seed"] = 0;
+        root["seed"] = hasSeed ? static_cast<std::uint64_t>(seed) : std::uint64_t{0};
         root["coins"] = 0;
         root["ldm"] = false;
         root["framerate"] = outTps;
@@ -153,6 +153,12 @@ namespace ap {
         }
         if (!(fps > 0.0) || !std::isfinite(fps)) fps = 240.0;
         out.macro.tps = fps;
+        if (root.contains("seed") && root["seed"].isNumber()) {
+            auto const rawSeed = static_cast<std::uint64_t>(root["seed"].asUInt().unwrapOr(
+                    static_cast<std::uintmax_t>(std::max<std::intmax_t>(0, root["seed"].asInt().unwrapOr(0)))));
+            out.macro.seed = static_cast<uint32_t>(rawSeed);
+            out.macro.hasSeed = rawSeed != 0;
+        }
 
         for (auto const& input : root["inputs"]) {
             if (!input.isObject() || !input.contains("frame") || !input["frame"].isNumber()) continue;

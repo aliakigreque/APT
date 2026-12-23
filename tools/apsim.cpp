@@ -1150,6 +1150,8 @@ namespace {
         double liveRate = 0;
         int legacyCadence = 0;
         double tpsArg = -1.0;
+        bool hasSeedArg = false;
+        uint32_t seedArg = 0;
         for (int i = 3; i < argc; ++i) {
             if (!std::strcmp(argv[i], "--rec") && i + 1 < argc)
                 recPath = argv[++i];
@@ -1223,6 +1225,10 @@ namespace {
                 opt.commitLag = std::atoi(argv[++i]);
             else if (!std::strcmp(argv[i], "--tps") && i + 1 < argc)
                 tpsArg = std::atof(argv[++i]);
+            else if (!std::strcmp(argv[i], "--seed") && i + 1 < argc) {
+                seedArg = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+                hasSeedArg = true;
+            }
             else if (!std::strcmp(argv[i], "--center-clicks"))
                 opt.centerClicks = true;
             else if (!std::strcmp(argv[i], "--nofragile")) {
@@ -1268,6 +1274,19 @@ namespace {
         }
         Game g;
         setupGame(g, w);
+        if (hasSeedArg) {
+            g.rngSeed = seedArg;
+            g.reset();
+        }
+        if (w.hasRandom || w.tpMulti) {
+            int const rDraws = g.resetDraws();
+            if (w.tpMulti && w.tpRngKnown)
+                std::printf("rng seed : 0x%08x (init=0x%08x, resetDraws=%d), tp rng seed : 0x%08llx\n",
+                            g.rngSeed, g.rng, rDraws, static_cast<unsigned long long>(w.tpRngSeed));
+            else
+                std::printf("rng seed : 0x%08x (init=0x%08x, resetDraws=%d)\n",
+                            g.rngSeed, g.rng, rDraws);
+        }
 
         if (fromRec) {
             Recording fromRecording;
@@ -1735,6 +1754,20 @@ namespace {
         }
         std::printf("replay : dead=%d (uid %d) complete=%d x=%.1f y=%.1f tick %d\n", replay.died, replay.killerUid,
                     replay.completed, replay.p1.x, replay.p1.y, replay.tick);
+        if (w.hasRandom || w.tpMulti) {
+            uint32_t const startRng = (prefix.empty() ? g : g0).rng;
+            unsigned long long draws = 0;
+            uint32_t s = startRng;
+            constexpr unsigned long long kMaxDrawScan = 1000000ull;
+            while (s != replay.rng && draws < kMaxDrawScan) {
+                s = Game::rngNext(s);
+                ++draws;
+            }
+            if (draws < kMaxDrawScan)
+                std::printf("rng end : 0x%08x (draws=%llu)\n", replay.rng, draws);
+            else
+                std::printf("rng end : 0x%08x (draws>%llu)\n", replay.rng, kMaxDrawScan);
+        }
 
         if (debugOptions().stats) {
             long scanned;

@@ -3,6 +3,9 @@
 
 #include "search_internal.hpp"
 #include "robust.hpp"
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 namespace ap::sim {
     namespace search_impl {
@@ -214,8 +217,11 @@ namespace ap::sim {
                 Obj const& o = start.world->objs[k];
                 if ((o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) && o.targetGroup > 0)
                     choiceObjs.emplace_back(o.x, static_cast<int>(k));
+                if (o.isRing()) ringX.push_back(o.x);
+                if (o.cls == 1 && o.id == ObjId::EventTrigger) hasEventTrigger = true;
             }
             std::sort(choiceObjs.begin(), choiceObjs.end());
+            std::sort(ringX.begin(), ringX.end());
             if (opt.emptyCost > 0) buildEmpty(*start.world, cues.empty);
             if (opt.extentCost > 0) buildExtent(*start.world, cues.extent, 105.f);
 
@@ -256,18 +262,22 @@ namespace ap::sim {
                     countTargets.push_back(CountTarget{std::clamp(o.itemID, 0, 9999), o.count, o.x, o.id == ObjId::InstantCountTrigger});
         if (start.world && start.trig.on) {
             World const& w = *start.world;
+            hasClickCountGoal = false;
             for (auto const& e : w.objs) {
-                if (e.cls != 1 || e.id != ObjId::EventTrigger || e.spawnTriggered || e.touchTriggered ||
-                    e.targetGroup <= 0)
+                if (e.cls != 1 || (e.id != ObjId::EventTrigger && e.id != 1595) || e.spawnTriggered ||
+                    e.touchTriggered || e.targetGroup <= 0)
                     continue;
                 for (int i : w.allOfGroup(e.targetGroup)) {
                     Obj const& pick = w.objs[static_cast<size_t>(i)];
                     if (pick.cls != 1 || pick.id != ObjId::PickupTrigger) continue;
                     int const item = std::clamp(pick.itemID, 0, 9999);
                     for (auto const& target : countTargets)
-                        if (target.item == item && target.x >= e.x - 600.f)
-                            clickZones.push_back(
-                                    ClickZone{e.x - 30.f, std::max(e.x, target.x) + 1500.f, item, target.count});
+                        if (target.item == item && target.x >= e.x - 600.f) {
+                            hasClickCountGoal = true;
+                            if (e.id == ObjId::EventTrigger)
+                                clickZones.push_back(
+                                        ClickZone{e.x - 30.f, std::max(e.x, target.x) + 1500.f, item, target.count});
+                        }
                 }
             }
             if (debugOptions().check)
@@ -518,7 +528,18 @@ namespace ap::sim {
         zoneX0 = 1e30f;
         zoneX1 = -1e30f;
         zoneSet = Passed{0.f, 0, 0.f, 0.f, 0};
-        nThreads = opt.threads > 0 ? opt.threads : std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+        int autoThreads = static_cast<int>(std::thread::hardware_concurrency());
+#if defined(__linux__)
+        {
+            cpu_set_t cpuset;
+            CPU_ZERO(&cpuset);
+            if (sched_getaffinity(0, sizeof(cpuset), &cpuset) == 0) {
+                int const avail = CPU_COUNT(&cpuset);
+                if (avail > 0 && (autoThreads <= 0 || avail < autoThreads)) autoThreads = avail;
+            }
+        }
+#endif
+        nThreads = opt.threads > 0 ? opt.threads : std::max(1, autoThreads);
         useThreads = nThreads;
         tune = WorkerTune{};
         for (int choice : opt.threadChoices)
@@ -550,6 +571,16 @@ namespace ap::sim {
         shardSort.assign(static_cast<size_t>(nThreads), {});
         missRectsOf.assign(static_cast<size_t>(nThreads), {});
         adaptWidenSeen = 0;
+        calmTicks = 0;
+        lastDeathTick = start.tick;
+        lastDebtRiseTick = std::numeric_limits<int>::min() / 2;
+        lastTotalDeaths = 0;
+        lastTotalExpanded = 0;
+        acceptedDebtClusters.clear();
+        learnedDebtClusters.clear();
+        jumpedCauses.clear();
+        failedCausalSigs.clear();
+        exhaustedSpots.clear();
         busy = std::vector<double>(static_cast<size_t>(nThreads), 0.0);
         nodesDone = std::vector<long>(static_cast<size_t>(nThreads), 0);
         nodeCostUs = 0.0;

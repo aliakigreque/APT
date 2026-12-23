@@ -366,6 +366,109 @@ namespace ap::sim {
             return out;
         }
 
+        // walks CauseIndex backward from killer groups across spawn/toggle/counter/compare/collision/pickup chains
+        // to find the earliest activated or relevant upstream causal decision x in [fx - 15000, fx - 120]
+        bool findUpstreamCauseX(World const& w, Game const& bg, CauseIndex& ix, std::vector<short> const& killerGroups,
+                                  float fx, float& outMinX, int& outCauseUid) {
+            ix.build(w);
+            int const maxG = static_cast<int>(ix.byTarget.size());
+            outMinX = 1e30f;
+            outCauseUid = 0;
+            if (killerGroups.empty()) return false;
+            std::vector<uint8_t> seenObj(w.objs.size(), 0);
+            std::vector<uint8_t> seenGroup(static_cast<size_t>(maxG), 0);
+            auto noteCandidate = [&](int idx) {
+                Obj const& o = w.objs[static_cast<size_t>(idx)];
+                if (o.x >= fx - 120.f || o.x < fx - 15000.f) return;
+                bool active = false;
+                if (o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) {
+                    if (auto const* st = bg.osFind(idx); st && st->activated) active = true;
+                } else if (o.cls == 1 && trigActivatedBit(bg, idx)) {
+                    active = true;
+                }
+                if (active && o.x < outMinX) {
+                    outMinX = o.x;
+                    outCauseUid = o.uid;
+                }
+            };
+            std::vector<int> frontier;
+            for (short g : killerGroups) {
+                if (g <= 0 || g >= maxG || seenGroup[static_cast<size_t>(g)]) continue;
+                seenGroup[static_cast<size_t>(g)] = 1;
+                for (int idx : ix.byTarget[static_cast<size_t>(g)]) {
+                    Obj const& o = w.objs[static_cast<size_t>(idx)];
+                    if (o.x > fx + 600.f || o.x < fx - 15000.f) continue;
+                    bool const causal = o.id == ObjId::ToggleTrigger || o.id == ObjId::ToggleOrb ||
+                                        o.id == ObjId::ToggleBlock || o.id == ObjId::SpawnTrigger ||
+                                        o.id == ObjId::CountTrigger || o.id == ObjId::InstantCountTrigger ||
+                                        o.id == ObjId::ItemCompareTrigger || o.id == ObjId::InstantCollisionTrigger ||
+                                        o.id == ObjId::CollisionTrigger || o.id == ObjId::MoveTrigger;
+                    if (!causal || seenObj[static_cast<size_t>(idx)]) continue;
+                    seenObj[static_cast<size_t>(idx)] = 1;
+                    frontier.push_back(idx);
+                }
+            }
+            for (int depth = 0; depth < 6 && !frontier.empty(); ++depth) {
+                std::vector<int> next;
+                for (int idx : frontier) {
+                    Obj const& o = w.objs[static_cast<size_t>(idx)];
+                    bool const decision = o.touchTriggered || o.id == ObjId::ToggleOrb ||
+                                          o.id == ObjId::ToggleBlock || o.id == ObjId::CountTrigger ||
+                                          o.id == ObjId::InstantCountTrigger || o.id == ObjId::ItemCompareTrigger ||
+                                          o.id == ObjId::InstantCollisionTrigger || o.id == ObjId::CollisionTrigger;
+                    if (decision) noteCandidate(idx);
+                    if (o.spawnTriggered || o.id == ObjId::ToggleTrigger || o.id == ObjId::CountTrigger ||
+                        o.id == ObjId::InstantCountTrigger || o.id == ObjId::ItemCompareTrigger ||
+                        o.id == ObjId::InstantCollisionTrigger || o.id == ObjId::CollisionTrigger) {
+                        for (short g : o.groups) {
+                            if (g <= 0 || g >= maxG || seenGroup[static_cast<size_t>(g)]) continue;
+                            seenGroup[static_cast<size_t>(g)] = 1;
+                            for (int src : ix.byTarget[static_cast<size_t>(g)]) {
+                                if (seenObj[static_cast<size_t>(src)]) continue;
+                                Obj const& s = w.objs[static_cast<size_t>(src)];
+                                if (s.x > fx + 60.f || s.x < fx - 15000.f) continue;
+                                bool const link = s.id == ObjId::SpawnTrigger || s.id == ObjId::ToggleTrigger ||
+                                                  s.id == ObjId::ToggleOrb || s.id == ObjId::ToggleBlock ||
+                                                  s.id == ObjId::CountTrigger || s.id == ObjId::InstantCountTrigger ||
+                                                  s.id == ObjId::ItemCompareTrigger ||
+                                                  s.id == ObjId::InstantCollisionTrigger ||
+                                                  s.id == ObjId::CollisionTrigger;
+                                if (!link) continue;
+                                seenObj[static_cast<size_t>(src)] = 1;
+                                next.push_back(src);
+                            }
+                        }
+                    }
+                    // Also follow item producers for counters/compares
+                    if (o.id == ObjId::CountTrigger || o.id == ObjId::InstantCountTrigger ||
+                        o.id == ObjId::ItemCompareTrigger) {
+                        int const item1 = std::clamp(o.itemID, 0, 9999);
+                        int const item2 = o.id == ObjId::ItemCompareTrigger ? std::clamp(o.itemID2, 0, 9999) : 0;
+                        if (item1 > 0 || item2 > 0) {
+                            for (size_t k = 0; k < w.objs.size(); ++k) {
+                                Obj const& p = w.objs[k];
+                                if (p.x >= o.x || p.x < fx - 15000.f) continue;
+                                if ((p.id == ObjId::PickupTrigger || p.type == Collectible || p.type == UserCoin) &&
+                                    ((item1 > 0 && p.itemID == item1) || (item2 > 0 && p.itemID == item2))) {
+                                    if (p.type == Collectible || p.type == UserCoin) {
+                                        if (auto const* st = bg.osFind(static_cast<int>(k)); st && st->activated && p.x < outMinX) {
+                                            outMinX = p.x;
+                                            outCauseUid = p.uid;
+                                        }
+                                    } else if (!seenObj[k]) {
+                                        seenObj[k] = 1;
+                                        next.push_back(static_cast<int>(k));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                frontier.swap(next);
+            }
+            return outCauseUid > 0 && outMinX < 1e29f;
+        }
+
         // returns the item targets that are not met, or that are met but have a trigger that should not have fired, and that can be avoided by not touching some triggers
         void avoidTargets(World const& w, Game const& bg, CauseIndex& ix, std::vector<short> const& killerGroups, float fx, std::vector<ItemTarget>& out) {
             int const maxG = static_cast<int>(ix.byTarget.size());

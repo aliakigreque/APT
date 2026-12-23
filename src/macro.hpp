@@ -32,9 +32,15 @@ namespace ap {
     public:
         std::vector<Toggle> toggles;
         double tps = 240.0;
+        uint32_t seed = 0;
+        bool hasSeed = false;
 
         // removes every toggle
-        void clear() { toggles.clear(); }
+        void clear() {
+            toggles.clear();
+            seed = 0;
+            hasSeed = false;
+        }
         // true if the macro has no toggle
         bool empty() const { return toggles.empty(); }
         size_t inputCount() const;

@@ -153,6 +153,11 @@ namespace ap::sim {
     // adds the kills the workers counted to the stats and remembers where the last kill of each kind happened
     auto SearchRun::countKills() -> void {
         {
+            int totalDeaths = 0;
+            for (auto const& v : killersOf) totalDeaths += static_cast<int>(v.size());
+            lastTotalDeaths = totalDeaths;
+            lastTotalExpanded = static_cast<int>(nLive);
+            if (totalDeaths > 0) lastDeathTick = tick;
             {
                 size_t nStuckK = 0;
                 for (auto const& v : stuckKillsOf) nStuckK += v.size();
@@ -215,7 +220,7 @@ namespace ap::sim {
         size_t total = 0;
         for (int w = 0; w < nWorkers; ++w) total += nextBuckets[static_cast<size_t>(w)].size();
         mergeSorted = false;
-        if (nWorkers > 1 && total >= 300) {
+        if (nWorkers > 1 && total >= 1200) {
             mergeShards = nWorkers;
             mergeSorted = true;
             std::atomic<int> shardCursor{0};
@@ -473,34 +478,110 @@ namespace ap::sim {
             if (res.stats.widenings != adaptWidenSeen) {
                 adaptWidenSeen = res.stats.widenings;
                 noAdaptZones.emplace_back(lastLiveX - adaptBack, lastLiveX + 1500.f);
+                calmTicks = 0;
             }
             bool inNoAdapt = false;
+            float const layerX = (!liveNext.empty() && liveNext[0]->g) ? liveNext[0]->g->p1.x : lastLiveX;
             if (adaptK > 0) {
-                float const layerX = (!liveNext.empty() && liveNext[0]->g) ? liveNext[0]->g->p1.x : lastLiveX;
                 for (auto const& z : noAdaptZones)
                     if (layerX >= z.first && layerX <= z.second) {
                         inNoAdapt = true;
                         break;
                     }
             }
+            bool flying = false;
+            bool corridorCalm = false;
+            bool flyingObjNear = false;
+            float minHaz = 1e9f;
+            float minObb = 1e9f;
             if (adaptK > 0 && !liveNext.empty() && liveNext[0]->g) {
-                Player const& front = liveNext[0]->g->p1;
-                if (front.isShip || front.isBird || front.isDart || front.isSwing) inNoAdapt = true;
+                Game const& fg = *liveNext[0]->g;
+                Player const& front = fg.p1;
+                flying = front.isShip || front.isBird || front.isDart || front.isSwing;
                 for (auto const& a : cues.attract)
-                    if (a.cone && a.x > front.x && a.x - front.x < 1500.f) {
+                    if (a.cone && a.x > front.x && a.x - front.x < 1200.f) {
                         inNoAdapt = true;
                         break;
                     }
+                minHaz = fg.hazGap;
+                minObb = fg.obbGap;
+                size_t const probeN = std::min<size_t>(liveNext.size(), 8);
+                for (size_t k = 1; k < probeN; ++k) {
+                    if (!liveNext[k]->g) continue;
+                    minHaz = std::min(minHaz, liveNext[k]->g->hazGap);
+                    minObb = std::min(minObb, liveNext[k]->g->obbGap);
+                }
+                bool const noRecentDeath = (lastTotalDeaths == 0) && (tick - lastDeathTick > scaleTicks(12));
+                bool const debtStable = (liveNext[0]->debt == 0) || (tick - lastDebtRiseTick > scaleTicks(48));
+                float const lookAhead = (flying ? 260.f : 320.f) * std::max(0.7f, front.playerSpeed);
+                auto pIt = std::lower_bound(cues.passX.begin(), cues.passX.end(),
+                                            std::make_pair(front.x - 30.f, -(1 << 30)));
+                bool const objAhead = (pIt != cues.passX.end() && pIt->first <= front.x + lookAhead);
+                bool choiceAhead = false;
+                if (!objAhead && !choiceObjs.empty()) {
+                    auto cIt = std::lower_bound(choiceObjs.begin(), choiceObjs.end(),
+                                                std::make_pair(front.x - 30.f, -1));
+                    choiceAhead = (cIt != choiceObjs.end() && cIt->first <= front.x + lookAhead);
+                }
+                flyingObjNear = objAhead || choiceAhead || !debtStable;
+                bool const quietMode = !fineNow && !zoneHold && !choiceHeld && !inNoAdapt && beam == opt.beamWidth &&
+                                       tick >= noReduceUntil && noRecentDeath && debtStable &&
+                                       (tick - widenedAtTick > scaleTicks(60));
+                if (quietMode && minHaz >= 14.f && minObb >= 14.f && front.touchingRings.n == 0 &&
+                    (!fg.isDualMode || fg.p2.touchingRings.n == 0)) {
+                    bool orbAhead = false;
+                    if (!objAhead && !choiceAhead && !ringX.empty()) {
+                        auto rIt = std::lower_bound(ringX.begin(), ringX.end(), front.x - 20.f);
+                        orbAhead = (rIt != ringX.end() && *rIt <= front.x + (flying ? 260.f : 220.f));
+                    }
+                    corridorCalm = !objAhead && !choiceAhead && !orbAhead;
+                }
             }
-            if (adaptK > 0 && !inNoAdapt && beam == opt.beamWidth && tick >= noReduceUntil &&
-                static_cast<int>(liveNext.size()) > adaptMin) {
+            if (corridorCalm)
+                ++calmTicks;
+            else
+                calmTicks = 0;
+
+            bool const exactClickGoal = !clickZones.empty() || hasClickCountGoal;
+            bool const canNarrowFlying = flying && !exactClickGoal && !flyingObjNear && !fineNow && !zoneHold &&
+                                         !choiceHeld && !inNoAdapt && beam == opt.beamWidth && tick >= noReduceUntil &&
+                                         (tick - widenedAtTick > scaleTicks(48)) &&
+                                         (!liveNext.empty() && liveNext[0]->g &&
+                                          liveNext[0]->g->p1.isDart &&
+                                          liveNext[0]->g->p1.touchingRings.n == 0);
+            bool const activeAdapt = adaptK > 0 && !inNoAdapt && (!flying || canNarrowFlying) && !fineNow &&
+                                     !zoneHold && !choiceHeld && beam == opt.beamWidth && tick >= noReduceUntil;
+            int effK = adaptK;
+            int effMin = adaptMin;
+            float cellYStep = 12.f;
+            if (!flying) {
+                if (corridorCalm && !exactClickGoal) {
+                    if (calmTicks >= scaleTicks(48) && minHaz >= 24.f && tick - lastDeathTick > scaleTicks(36)) {
+                        effK = 2;
+                        effMin = std::min(adaptMin, 16);
+                    } else if (calmTicks >= scaleTicks(16)) {
+                        effK = 2;
+                        effMin = std::min(adaptMin, 24);
+                    }
+                }
+            } else if (canNarrowFlying) {
+                cellYStep = 28.f;
+                if (corridorCalm && calmTicks >= scaleTicks(36)) {
+                    effK = 1;
+                    effMin = std::min(adaptMin, 16);
+                } else {
+                    effK = 2;
+                    effMin = std::min(adaptMin, 24);
+                }
+            }
+            if (activeAdapt && static_cast<int>(liveNext.size()) > effMin) {
                 cellsBuf.clear();
                 for (Node* node : liveNext) {
                     Player const& p = node->g->p1;
                     float const pos = p.isSideways ? p.x : p.y;
                     uint64_t cell = static_cast<uint64_t>(node->cls & 0x3ffu);
                     cell |= (static_cast<uint64_t>(
-                                    static_cast<uint32_t>(static_cast<int>(std::floor(pos / 12.f)) + 0x80000) &
+                                    static_cast<uint32_t>(static_cast<int>(std::floor(pos / cellYStep)) + 0x80000) &
                                     0xfffffu))
                             << 10;
                     cell |= (static_cast<uint64_t>(
@@ -515,7 +596,7 @@ namespace ap::sim {
                 }
                 std::sort(cellsBuf.begin(), cellsBuf.end());
                 int const nCells = static_cast<int>(std::unique(cellsBuf.begin(), cellsBuf.end()) - cellsBuf.begin());
-                int const width = std::max(adaptMin, adaptK * nCells);
+                int const width = std::max(effMin, effK * nCells);
                 if (width < beamEff) {
                     beamEff = width;
                     ++res.stats.adaptNarrow;
@@ -735,10 +816,10 @@ namespace ap::sim {
                     }
                 };
                 reserveSig([&](Node const* node) {
-                    return (node->span.choiceTick >= 0 && node->span.cdFrom >= 0 &&
-                            node->g->tick - node->span.choiceTick <= choiceFresh)
-                                   ? node->span.choiceSig
-                                   : uint64_t{0};
+                    if (node->span.choiceSig == 0 || node->span.choiceTick < 0) return uint64_t{0};
+                    int const age = node->g->tick - node->span.choiceTick;
+                    if (node->span.cdFrom >= 0 && age <= choiceFresh) return node->span.choiceSig;
+                    return uint64_t{0};
                 });
                 reserveSig([](Node const* node) { return node->trigSigOk ? node->trigSig : computeTrigSig(*node->g); });
             }

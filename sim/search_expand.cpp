@@ -118,7 +118,7 @@ namespace ap::sim {
         bool const nRing = parent.ringSincePress;
         bool const nRing2 = parent.ringSincePress2;
         int const gapHere = gapNow;
-        int const ringGapHere = (currentRung >= 6) ? 1 : ringGap;
+        int const ringGapHere = (gapNow <= 1 || currentRung >= 3) ? 1 : ringGap;
         bool const canPress = holdingBefore || tick - nLastPress >= gapHere || (nRing && tick - nLastPress >= std::min(gapHere, ringGapHere));
 
         uint8_t acts[4];
@@ -130,6 +130,39 @@ namespace ap::sim {
             if ((buttons & 1) && !canPress) continue;
             if ((buttons & 2) && !canPress2) continue;
             acts[nActs++] = static_cast<uint8_t>(buttons);
+        }
+        // Safe rung-0 redundant-input pruning: in cube mode, when airborne, rising cleanly far from floor/ceiling,
+        // not holding, not touching any ring, no ring ahead for buffering, no active touch/event triggers,
+        // starting a brand-new midair press is deferred (completely relaxed on currentRung >= 1).
+        if (currentRung == 0 && !twoButtons && nActs == 2 && acts[0] == 0 && acts[1] == 1 && !holdingBefore &&
+            !parentGame->p1.isShip && !parentGame->p1.isBall && !parentGame->p1.isBird && !parentGame->p1.isDart &&
+            !parentGame->p1.isRobot && !parentGame->p1.isSpider && !parentGame->p1.isSwing &&
+            !parentGame->p1.isOnGround && !parentGame->p1.isOnGround2 && !parentGame->p1.isOnGround3 &&
+            !parentGame->p1.isOnSlope && !parentGame->p1.isDashing && !parentGame->p1.isSideways &&
+            !parentGame->p1.isGoingLeft && parentGame->p1.touchingRings.n == 0 &&
+            parentGame->hazGap > 20.f && parentGame->obbGap > 20.f && !hasEventTrigger) {
+            Player const& p = parentGame->p1;
+            bool const rising = p.isUpsideDown ? (p.yVelocity < -2.5) : (p.yVelocity > 2.5);
+            if (rising) {
+                bool touchActive = false;
+                if (parentGame->trig.on) {
+                    for (TouchAction const& a : parentGame->trig.r().touches)
+                        if (!a.stopped && !a.paused) {
+                            touchActive = true;
+                            break;
+                        }
+                }
+                if (!touchActive) {
+                    auto const freeY = cues.structure.empty() ? std::pair<float, float>{-1e30f, 1e30f}
+                                                              : cues.structure.freeAt(p.x, p.y);
+                    bool const clearVert = (p.y - freeY.first >= 36.f) && (freeY.second - p.y >= 36.f);
+                    if (clearVert) {
+                        auto it = std::lower_bound(ringX.begin(), ringX.end(), p.x - 20.f);
+                        bool const orbNear = (it != ringX.end() && *it <= p.x + 120.f);
+                        if (!orbNear) nActs = 1;
+                    }
+                }
+            }
         }
         if (nActs > 1 && acts[0] == 0 && parentGame->p1.controlsDisabled &&
             (!parentGame->isDualMode || parentGame->p2.controlsDisabled) && nSpan.cdFrom >= 0 &&
@@ -762,6 +795,15 @@ namespace ap::sim {
                 if (c.child->boundTicks > (flyMode ? scaleTicks(30) : scaleTicks(60))) c.child->cost += opt.boundCost;
             }
             if (opt.slowMoCost > 0 && c.game->timeWarp < 0.5f) c.child->cost += opt.slowMoCost;
+            if (!failedCausalSigs.empty() && c.cSpan.choiceSig != 0) {
+                for (auto const& fs : failedCausalSigs) {
+                    if (fs.off || fs.choiceSig != c.cSpan.choiceSig) continue;
+                    if (c.game->p1.x >= fs.deadX - 2400.f && c.game->p1.x <= fs.deadX + 60.f) {
+                        c.child->cost += opt.missedSpeedCost;
+                        break;
+                    }
+                }
+            }
             for (auto const& z : clickZones)
                 if (c.game->p1.x >= z.x0 && c.game->p1.x <= z.x1) {
                     int const owed = std::abs(z.count - trigItemValue(*c.game, z.item));
@@ -910,6 +952,7 @@ namespace ap::sim {
         perThread = 24;
         if (nodeCostUs > 0.0) perThread = std::clamp(static_cast<int>(250.0 / nodeCostUs), 1, 24);
         nWorkers = std::min(useThreads, std::max(1, static_cast<int>(nNodes / static_cast<size_t>(perThread))));
+        if (nNodes <= 24 && nodeCostUs < 80.0) nWorkers = 1;
         if (nWorkers > 1 && nodeCostUs > 100.0 && nNodes < static_cast<size_t>(useThreads) * 16) chunk = 1;
         if (nWorkers == 1) {
             for (int w = 1; w < nThreads; ++w) nextBuckets[static_cast<size_t>(w)].clear();

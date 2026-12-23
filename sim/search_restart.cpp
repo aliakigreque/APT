@@ -150,6 +150,8 @@ namespace ap::sim {
         history.clear();
         rootTick = atTick;
         if (!roots.empty()) applyPassed(roots[0].g->p1.x);
+        calmTicks = 0;
+        lastDeathTick = atTick;
         if (debugOptions().check) {
             int minDebt = 1 << 30;
             int nMinDebt = 0;

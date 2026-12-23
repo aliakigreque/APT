@@ -630,6 +630,15 @@ namespace ap {
                     plan.choices.empty() ? std::string()
                                         : fmt::format(", the search measures the fastest of {}", choicesText(plan.choices)));
         sim::Game g = freshGame();
+        if (m_world && (m_world->hasRandom || m_world->tpMulti)) {
+            if (m_world->tpMulti && m_world->tpRngKnown)
+                Log::printf("RNG seed: 0x{:08x} (init 0x{:08x}, resetDraws={}), tpRngSeed=0x{:08llx}",
+                            g.rngSeed, g.rng, Engine::s_simResetDraws,
+                            static_cast<unsigned long long>(m_world->tpRngSeed));
+            else
+                Log::printf("RNG seed: 0x{:08x} (init 0x{:08x}, resetDraws={})",
+                            g.rngSeed, g.rng, Engine::s_simResetDraws);
+        }
         auto progress = [this, tps](int tick, int layer) {
             setStatus(fmt::format("Auto Pathing Tool: searching... tick {} ({:.1f} s of level), {} states", tick, tick / tps, layer));
         };
@@ -1215,6 +1224,15 @@ namespace ap {
                 if (m_cancel.load()) break;
                 auto start = std::chrono::steady_clock::now();
                 sim::Game searchStart = freshGame();
+                if (m_world && (m_world->hasRandom || m_world->tpMulti)) {
+                    if (m_world->tpMulti && m_world->tpRngKnown)
+                        Log::printf("live RNG seed: 0x{:08x} (init 0x{:08x}, resetDraws={}), tpRngSeed=0x{:08llx}",
+                                    searchStart.rngSeed, searchStart.rng, Engine::s_simResetDraws,
+                                    static_cast<unsigned long long>(m_world->tpRngSeed));
+                    else
+                        Log::printf("live RNG seed: 0x{:08x} (init 0x{:08x}, resetDraws={})",
+                                    searchStart.rngSeed, searchStart.rng, Engine::s_simResetDraws);
+                }
                 size_t fromTick = 0;
                 if (fixedStart && static_cast<size_t>(fixedStart->tick) <= prefix.size()) {
                     searchStart = *fixedStart;
@@ -1322,6 +1340,13 @@ namespace ap {
             double const tps = m_runTps.load();
             m_macro.clear();
             m_macro.tps = tps;
+            if (m_world && (m_world->hasRandom || m_world->tpMulti)) {
+                sim::Game const sg = freshGame();
+                m_macro.seed = sg.rngSeed;
+                m_macro.hasSeed = true;
+                Log::printf("RNG seed (final): 0x{:08x} (init 0x{:08x}, resetDraws={})",
+                            sg.rngSeed, sg.rng, Engine::s_simResetDraws);
+            }
             m_macroTicks = static_cast<int>(result.inputs.size());
             appendToggles(m_macro, result.inputs);
             if (result.success) {

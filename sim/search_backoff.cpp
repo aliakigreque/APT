@@ -30,6 +30,9 @@ namespace ap::sim {
             if (Flow const flow = learnOrbsOptional(); flow != Flow::Next) return flow;
             if (Flow const flow = learnTeleports(); flow != Flow::Next) return flow;
             if (Flow const flow = learnRingGoals(); flow != Flow::Next) return flow;
+            noteFailedCausalSig();
+            if (Flow const flow = jumpToUpstreamCause(); flow != Flow::Next) return flow;
+            if (Flow const flow = checkExhaustedDeadEnd(); flow != Flow::Next) return flow;
             pickRung();
             learnPortalGoals();
             findLiveAnchor();
@@ -418,10 +421,10 @@ namespace ap::sim {
         }
     }
 
-    // keeps the furthest path; in live mode, a dead end just after the beam was reduced retries at the nominal beam first
+    // keeps the furthest path; a dead end just after the beam was reduced retries at the nominal beam first (live and offline)
     auto SearchRun::retryNominalBeam() -> Flow {
         if (static_cast<size_t>(tick - res.startTick) + 1 > furthest.size()) furthest = pathTo(bestOf(false));
-        if (opt.playedTicks && lastReducedTick >= tick - scaleTicks(240) && tick >= noReduceUntil && !trapImpasse) {
+        if (lastReducedTick >= tick - scaleTicks(240) && tick >= noReduceUntil && !trapImpasse) {
             bool tried = false;
             for (int spot : nominalSpots)
                 if (std::abs(spot - tick) <= scaleTicks(48)) {
@@ -431,8 +434,10 @@ namespace ap::sim {
             if (!tried) {
                 nominalSpots.push_back(tick);
                 noReduceUntil = tick + scaleTicks(480);
+                noAdaptZones.emplace_back(lastLiveX - 1200.f, lastLiveX + 600.f);
+                calmTicks = 0;
                 if (debugOptions().check)
-                    std::fprintf(stderr, "[live] tick %d (x~%.0f) : dead end under a reduced beam ; back to the normal beam\n", tick, lastLiveX);
+                    std::fprintf(stderr, "[adapt] tick %d (x~%.0f) : dead end under a reduced beam ; back to the normal beam\n", tick, lastLiveX);
                 while (!soft.empty() && soft.back().tick > tick - scaleTicks(240)) {
                     soft.pop_back();
                     ++res.stats.softRestarts;
@@ -1227,6 +1232,169 @@ namespace ap::sim {
         return restartBeforeX(minX);
     }
 
+    // records a failed upstream causal choice signature when a dead end is dominated by one non-zero choice
+    auto SearchRun::noteFailedCausalSig() -> void {
+        if (live.empty() || !start.trig.on) return;
+        std::map<int, int> kHist;
+        int kTotal = 0;
+        for (auto const& v : killersOf)
+            for (int u : v) {
+                ++kHist[u];
+                ++kTotal;
+            }
+        int domKiller = 0;
+        int domCount = 0;
+        for (auto const& e : kHist)
+            if (e.second > domCount) {
+                domKiller = e.first;
+                domCount = e.second;
+            }
+        int const deadXBucket = static_cast<int>(std::floor(lastLiveX / 120.f));
+        // If all states died after we deprioritized a causal signature, relax it (it might be required).
+        for (auto& fs : failedCausalSigs) {
+            if (fs.off) continue;
+            if (std::abs(fs.deadXBucket - deadXBucket) <= 2 && ++fs.fails >= 3) fs.off = true;
+        }
+        if (beam < std::min(opt.maxBeamWidth, opt.beamWidth * 4) && live.size() * 4 >= static_cast<size_t>(beam)) return;
+        uint64_t commonSig = 0;
+        bool first = true;
+        for (Node const* node : live) {
+            if (!node->g) continue;
+            uint64_t const s = node->span.choiceSig;
+            if (s == 0) {
+                commonSig = 0;
+                break;
+            }
+            if (first) {
+                commonSig = s;
+                first = false;
+            } else if (s != commonSig) {
+                commonSig = 0;
+                break;
+            }
+        }
+        if (commonSig == 0 || kTotal == 0) return;
+        for (auto const& fs : failedCausalSigs)
+            if (fs.deadXBucket == deadXBucket && fs.killerUid == domKiller && fs.choiceSig == commonSig) return;
+        if (failedCausalSigs.size() < 64) {
+            failedCausalSigs.push_back(FailedCausalSig{deadXBucket, domKiller, commonSig, lastLiveX, 0, false});
+            if (debugOptions().check)
+                std::fprintf(stderr, "[causal] tick %d (x~%.0f) : choice signature %016llx exhaustively failed at killer %d\n",
+                             tick, lastLiveX, static_cast<unsigned long long>(commonSig), domKiller);
+        }
+    }
+
+    // jumps directly to the checkpoint before an upstream causal decision affecting the killers
+    auto SearchRun::jumpToUpstreamCause() -> Flow {
+        if (!opt.learnTouch || !start.trig.on || live.empty() || !live[0]->g || trapImpasse || loopImpasse)
+            return Flow::Next;
+        // Only perform direct jump-back once a local retry has failed (or beam already widened).
+        if (beam <= opt.beamWidth && deadEndsHere < 2) return Flow::Next;
+        World const& w = *start.world;
+        std::map<int, int> hist;
+        int total = 0;
+        for (auto const& v : killersOf)
+            for (int u : v) {
+                ++hist[u];
+                ++total;
+            }
+        std::vector<short> killerGroups;
+        for (auto const& e : hist) {
+            if (e.first <= 0 || e.second * 10 < total) continue;
+            int const killerIdx = w.indexOfUid(e.first);
+            if (killerIdx < 0) continue;
+            for (short gr : w.objs[static_cast<size_t>(killerIdx)].groups)
+                if (gr > 0 && std::find(killerGroups.begin(), killerGroups.end(), gr) == killerGroups.end())
+                    killerGroups.push_back(gr);
+        }
+        if (killerGroups.empty()) return Flow::Next;
+        float causeX = 1e30f;
+        int causeUid = 0;
+        if (!findUpstreamCauseX(w, *live[0]->g, causeIx, killerGroups, lastLiveX, causeX, causeUid)) return Flow::Next;
+        int const deadXBucket = static_cast<int>(std::floor(lastLiveX / 120.f));
+        for (auto const& jc : jumpedCauses)
+            if (jc.causeUid == causeUid && std::abs(jc.deadXBucket - deadXBucket) <= 2) return Flow::Next;
+        // Only jump if the causal decision is genuinely upstream of the immediate soft window.
+        if (!(causeX < lastLiveX - 360.f)) return Flow::Next;
+        jumpedCauses.push_back(JumpedCause{causeUid, deadXBucket});
+        if (debugOptions().check)
+            std::fprintf(stderr,
+                         "[causal] tick %d (x~%.0f) : direct jump-back to upstream decision uid %d (x %.0f)\n",
+                         tick, lastLiveX, causeUid, causeX);
+        return restartBeforeX(causeX);
+    }
+
+    // stops retrying a dead end once full-capability attempts (wide beam, fine quant, gap=1) repeat with zero progress
+    auto SearchRun::checkExhaustedDeadEnd() -> Flow {
+        if (trapImpasse || loopImpasse) return Flow::Next;
+        if (opt.playedTicks) return Flow::Next;
+        std::map<int, int> hist;
+        int total = 0;
+        for (auto const& v : killersOf)
+            for (int u : v) {
+                ++hist[u];
+                ++total;
+            }
+        int domKiller = 0;
+        int domCount = 0;
+        for (auto const& e : hist)
+            if (e.second > domCount) {
+                domKiller = e.first;
+                domCount = e.second;
+            }
+        if (total == 0 || domCount * 2 < total) domKiller = 0;
+        int const deadXBucket = static_cast<int>(std::floor(lastLiveX / 60.f));
+        bool const lowWidth = live.size() * 20 <= static_cast<size_t>(std::max(1, beam));
+        bool const isWide = lowWidth ? (beam >= std::min(opt.maxBeamWidth, 800))
+                                     : (beam >= std::min(opt.maxBeamWidth, 1600));
+        bool const isFine = qY <= opt.quantY * 0.5f || layerQY <= opt.quantY * 0.5f || fineNow;
+        bool const isGap1 = gapNow <= 1;
+        size_t const learnState = itemTargets.size() + needOff.size() + avoidUids.size() + avoidTouches.size() +
+                                  deadChoices.size() + optionalOrbs.size() + cues.extra.size();
+        ExhaustedSpot* spot = nullptr;
+        for (auto& e : exhaustedSpots)
+            if (std::abs(e.deadXBucket - deadXBucket) <= 1 && e.killerUid == domKiller) {
+                spot = &e;
+                break;
+            }
+        if (!spot) {
+            exhaustedSpots.push_back(ExhaustedSpot{deadXBucket, domKiller});
+            spot = &exhaustedSpots.back();
+        }
+        if (learnState != spot->lastLearnState || deadLearns != spot->lastDeadLearns) {
+            // Something new was learned since the last death here — reset exhaustion tracking cleanly.
+            spot->fullCapAttempts = 0;
+            spot->lastLearnState = learnState;
+            spot->lastDeadLearns = deadLearns;
+            spot->maxTickSeen = tick;
+            return Flow::Next;
+        }
+        if (isWide && isFine && isGap1) {
+            spot->triedWide = true;
+            spot->triedFine = true;
+            spot->triedGap1 = true;
+            if (!lowWidth) spot->lowLayerWidth = false;
+            int const progTol = spot->lowLayerWidth ? scaleTicks(3) : 0;
+            if (tick > spot->maxTickSeen + progTol) {
+                spot->maxTickSeen = tick;
+                spot->fullCapAttempts = 1;
+            } else {
+                spot->maxTickSeen = std::max(spot->maxTickSeen, tick);
+                ++spot->fullCapAttempts;
+            }
+            if (spot->fullCapAttempts >= 2 && spot->triedWide && spot->triedFine && spot->triedGap1) {
+                if (debugOptions().check)
+                    std::fprintf(stderr,
+                                 "[exhausted] tick %d (x~%.0f) : killer %d exhausted (%d full-cap attempts, max tick %d, layer %zu, lowWidth=%d) ; stopping\n",
+                                 tick, lastLiveX, domKiller, spot->fullCapAttempts, spot->maxTickSeen, live.size(),
+                                 spot->lowLayerWidth ? 1 : 0);
+                finalResult = finish(-1, false, "no path found (tick " + std::to_string(tick) + ", exhausted)");
+                return Flow::Return;
+            }
+        }
+        return Flow::Next;
+    }
+
     // finds the widening rung of this spot (each new dead end at a spot climbs one rung)
     auto SearchRun::pickRung() -> void {
         kRungs = ladder;
@@ -1252,6 +1420,9 @@ namespace ap::sim {
             World const& w = *start.world;
             for (auto const& cluster : w.portalClusters) {
                 if (cluster.speed) continue;
+                bool const behindStart = bestGame.p1.isGoingLeft ? (cluster.passX >= start.p1.x)
+                                                                 : (cluster.passX <= start.p1.x);
+                if (behindStart) continue;
                 if (!(cluster.passX > frontX - 1800.f && cluster.passX - 15.f < frontX)) continue;
                 float const midY = 0.5f * (cluster.yLo + cluster.yHi);
                 if (std::fabs(midY - bestGame.p1.y) > 900.f) continue;

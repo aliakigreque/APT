@@ -31,6 +31,8 @@ namespace ap::sim {
     // the lowest debt rose since the last tick: a portal was missed, so tries again from before it
     auto SearchRun::onDebtRise() -> void {
         if (prevMinDebt >= 0 && minDebt > prevMinDebt) {
+            lastDebtRiseTick = tick;
+            calmTicks = 0;
             findMissedPortal();
             tryFlyExit();
             checkNominalBeam();
@@ -107,11 +109,11 @@ namespace ap::sim {
         }
     }
 
-    // in live mode, a miss right after a beam reduction is retried at the nominal beam
+    // a miss right after a beam reduction is retried at the nominal beam (both live and offline)
     auto SearchRun::checkNominalBeam() -> void {
         nominal = false;
-        if (!missed && opt.playedTicks && lastReducedTick >= tick - scaleTicks(240) && tick >= noReduceUntil &&
-            liveTryAllowed(effFrom(scaleTicks(240)))) {
+        if (!missed && lastReducedTick >= tick - scaleTicks(240) && tick >= noReduceUntil &&
+            (!opt.playedTicks || liveTryAllowed(effFrom(scaleTicks(240))))) {
             nominal = true;
             for (int spot : nominalSpots)
                 if (std::abs(spot - tick) <= scaleTicks(48)) {
@@ -126,8 +128,10 @@ namespace ap::sim {
         if (nominal) {
             nominalSpots.push_back(tick);
             noReduceUntil = tick + scaleTicks(480);
+            noAdaptZones.emplace_back(lastLiveX - 1200.f, lastLiveX + 600.f);
+            calmTicks = 0;
             if (debugOptions().check)
-                std::fprintf(stderr, "[live] tick %d (x~%.0f) : wanted path lost under a reduced beam (debt %d -> %d) ; back to the normal beam\n", tick, lastLiveX, prevMinDebt, minDebt);
+                std::fprintf(stderr, "[debt] tick %d (x~%.0f) : wanted path lost under a reduced beam (debt %d -> %d) ; back to the normal beam\n", tick, lastLiveX, prevMinDebt, minDebt);
             while (!soft.empty() && soft.back().tick > tick - scaleTicks(240)) {
                 soft.pop_back();
                 ++res.stats.softRestarts;
@@ -185,15 +189,22 @@ namespace ap::sim {
     auto SearchRun::skipRung(int k) -> bool {
         if (ladder[k].anchor) return true;
         if (!liveTryAllowed(effFrom(ladder[k].back))) return true;
-        if (opt.playedTicks && !portalOnly) {
-            for (int j = 0; j < k; ++j)
-                if (!ladder[j].anchor && ladder[j].back > ladder[k].back) return true;
+        float const missX = missedClustersX();
+        int const missBucket = missX < 1e29f ? static_cast<int>(std::floor(missX / 120.f)) : -1;
+        if (!portalOnly) {
+            if (opt.playedTicks) {
+                for (int j = 0; j < k; ++j)
+                    if (!ladder[j].anchor && ladder[j].back > ladder[k].back) return true;
+            }
             int const from = effFrom(ladder[k].back);
-            int const width = effBeam(ladder[k], from);
-            for (auto const& tried : debtTried)
-                if (std::abs(tried.spot - tick) <= scaleTicks(480) && tried.from == from && tried.beam >= width &&
-                    tried.q >= ladder[k].q)
+            int const width = (opt.playedTicks ? effBeam(ladder[k], from)
+                                               : std::min(opt.maxBeamWidth, opt.beamWidth * std::min(ladder[k].mul, 4)));
+            for (auto const& tried : debtTried) {
+                bool const sameCluster = (missBucket >= 0 && tried.missBucket == missBucket) ||
+                                         std::abs(tried.spot - tick) <= scaleTicks(480);
+                if (sameCluster && tried.from <= from && tried.beam >= width && tried.q >= ladder[k].q)
                     return true;
+            }
         }
         return false;
     }
@@ -262,7 +273,22 @@ namespace ap::sim {
                                 (liveNext[0]->g->p1.isDart || liveNext[0]->g->p1.isShip ||
                                 liveNext[0]->g->p1.isBird || liveNext[0]->g->p1.isSwing)));
         if (portalOnly && *debtRungOf > (flyDebt ? 2 : 0)) *debtRungOf = kNLadder;
+        // For non-forced speed/mixed debt misses, cap retries at beam x4 (rung <= 2) once learned height was attempted,
+        // avoiding runaway beam x16 (3200+) explosions on unavoidable portal debt cascades.
+        if (!portalOnly && !mtTry && *debtRungOf >= 3) *debtRungOf = kNLadder;
         if (!portalOnly && *debtRungOf >= 6) *debtRungOf = kNLadder;
+        // Memoized unavoidable debt cluster: if the missed cluster was already accepted, accept immediately.
+        if (*debtRungOf < kNLadder && !acceptedDebtClusters.empty()) {
+            float const missX = missedClustersX();
+            int const missBucket = missX < 1e29f ? static_cast<int>(std::floor(missX / 120.f)) : -1;
+            if (missBucket >= 0 && std::find(acceptedDebtClusters.begin(), acceptedDebtClusters.end(), missBucket) !=
+                                          acceptedDebtClusters.end()) {
+                if (debugOptions().check)
+                    std::fprintf(stderr, "[debt] tick %d (x~%.0f) : cluster bucket %d already accepted ; skipping retry\n",
+                                 tick, lastLiveX, missBucket);
+                *debtRungOf = kNLadder;
+            }
+        }
         if (touchOnlyDebt && opt.playedTicks) {
             if (*debtRungOf < kNLadder && debugOptions().check)
                 std::fprintf(
@@ -409,16 +435,24 @@ namespace ap::sim {
                     }
                 }
             }
-            float const beforeX = missedClustersX() - 400.f;
+            float const missX = missedClustersX();
+            int const missBucket = missX < 1e29f ? static_cast<int>(std::floor(missX / 120.f)) : -1;
+            if (missBucket >= 0 && std::find(learnedDebtClusters.begin(), learnedDebtClusters.end(), missBucket) ==
+                                         learnedDebtClusters.end())
+                learnedDebtClusters.push_back(missBucket);
+            float const beforeX = missX - 400.f;
             while (!soft.empty() && (soft.back().tick > tick - rung.back || soft.back().states[0].g.p1.x > beforeX)) {
                 soft.pop_back();
                 ++res.stats.softRestarts;
             }
             int const from = soft.empty() ? hard.back().tick : soft.back().tick;
             beam = (opt.playedTicks && !portalOnly) ? effBeam(rung, from)
-                                                    : std::min(opt.maxBeamWidth, opt.beamWidth * rung.mul);
+                                                    : std::min(opt.maxBeamWidth,
+                                                               opt.beamWidth * ((!portalOnly && !mtTry)
+                                                                                        ? std::min(rung.mul, 4)
+                                                                                        : rung.mul));
             if (mtTry && portalOnly) beam = std::min(beam, opt.beamWidth * 2);
-            if (opt.playedTicks && !portalOnly) debtTried.push_back(DebtTry{tick, from, beam, rung.q});
+            if (!portalOnly) debtTried.push_back(DebtTry{tick, from, beam, rung.q, missBucket});
             qY = opt.quantY / static_cast<float>(1 << rung.q);
             qV = opt.quantV / static_cast<float>(1 << rung.q);
             applyZone(lastLiveX);
@@ -442,6 +476,11 @@ namespace ap::sim {
             restarted = true;
         } else if (!restarted) {
             ++res.stats.debtAccepted;
+            float const missX = missedClustersX();
+            int const missBucket = missX < 1e29f ? static_cast<int>(std::floor(missX / 120.f)) : -1;
+            if (missBucket >= 0 && std::find(acceptedDebtClusters.begin(), acceptedDebtClusters.end(), missBucket) ==
+                                         acceptedDebtClusters.end())
+                acceptedDebtClusters.push_back(missBucket);
             bool const debtWasTried = debtTickMark >= 0;
             if (debtTickMark >= 0) {
                 res.stats.debtTicks += simulated.load() - debtTickMark;

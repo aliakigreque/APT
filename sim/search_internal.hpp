@@ -1449,6 +1449,7 @@ namespace ap::sim::search_impl {
     };
     
     std::vector<ItemTarget> itemTargetsFor(World const& w, Game const& bg, CauseIndex& ix, std::vector<short> const& killerGroups, float fx);
+    bool findUpstreamCauseX(World const& w, Game const& bg, CauseIndex& ix, std::vector<short> const& killerGroups, float fx, float& outMinX, int& outCauseUid);
 
     // returns the item targets that are not met, or that are met but have a trigger that should not have fired
     void compareTargets(World const& w, Game const& bg, CauseIndex& ix, std::vector<short> const& killerGroups, float fx, std::vector<ItemTarget>& out);
@@ -1691,7 +1692,7 @@ namespace ap::sim::search_impl {
 #endif
     }
 
-    constexpr long kSpinUs = 50;
+    constexpr long kSpinUs = 350;
 
     // Spin-then-park lock-free atomic open-gate generation pool:
     // - zero mutex/futex on active hot path
@@ -1899,10 +1900,11 @@ namespace ap::sim::search_impl {
         bool anchor;
     };
 
+    // Rungs 0..4 stay at beam x4 (testing longer back, anchor, q/2, q/4, gap=1 cheaply before exploding to beam x16).
     // gapDiv == 0 forces gap = 1 tick on deep backoff rungs while rung 0 (gapDiv == 1) strictly keeps opt.minPressGap
-    constexpr Rung kLadder[] = {{240, 4, 0, 1, false},  {720, 4, 0, 2, true},   {720, 4, 0, 2, false},
-                                {240, 16, 0, 2, false}, {1440, 16, 0, 1, true}, {1440, 16, 0, 4, false},
-                                {240, 16, 1, 8, false}, {240, 16, 2, 0, false}, {2400, 16, 1, 0, false}};
+    constexpr Rung kLadder[] = {{240, 4, 0, 1, false},   {720, 4, 0, 2, true},   {720, 4, 0, 2, false},
+                                {240, 4, 1, 0, false},   {240, 4, 2, 0, false},  {240, 16, 0, 2, false},
+                                {1440, 16, 0, 1, true},  {1440, 16, 0, 4, false},{2400, 16, 1, 0, false}};
 
     constexpr int kNLadder = static_cast<int>(sizeof(kLadder) / sizeof(kLadder[0]));
     constexpr size_t kMaxItemTargets = 16;
@@ -1980,6 +1982,7 @@ namespace ap::sim::search_impl {
             int count;
         };
         std::vector<ClickZone> clickZones;
+        bool hasClickCountGoal = false;
         float itemRewardUntilX;
         struct PaceItem {
             int item;
@@ -2175,6 +2178,8 @@ namespace ap::sim::search_impl {
         std::vector<DeadChoice> deadChoices;
         bool inDeadChoice(int idx) const;
         std::vector<std::pair<float, int>> choiceObjs;
+        std::vector<float> ringX;
+        bool hasEventTrigger = false;
         static constexpr int kDeadChoiceKiller = -20;
         static constexpr int kMaxDeadChoices = 32;
         static constexpr int kChoiceTries = 8;
@@ -2248,6 +2253,11 @@ namespace ap::sim::search_impl {
         std::vector<uint64_t> cellsBuf;
         int adaptWidenSeen;
         std::vector<std::pair<float, float>> noAdaptZones;
+        int calmTicks = 0;
+        int lastDeathTick = -1000000;
+        int lastDebtRiseTick = -1000000;
+        int lastTotalDeaths = 0;
+        int lastTotalExpanded = 0;
         std::vector<double> busy;
         std::vector<long> nodesDone;
         double nodeCostUs;
@@ -2300,8 +2310,38 @@ namespace ap::sim::search_impl {
             int from;
             int beam;
             int q;
+            int missBucket = -1;
         };
         std::vector<DebtTry> debtTried;
+        std::vector<int> acceptedDebtClusters;
+        std::vector<int> learnedDebtClusters;
+        struct JumpedCause {
+            int causeUid;
+            int deadXBucket;
+        };
+        std::vector<JumpedCause> jumpedCauses;
+        struct FailedCausalSig {
+            int deadXBucket;
+            int killerUid;
+            uint64_t choiceSig;
+            float deadX;
+            int fails;
+            bool off;
+        };
+        std::vector<FailedCausalSig> failedCausalSigs;
+        struct ExhaustedSpot {
+            int deadXBucket;
+            int killerUid;
+            int fullCapAttempts = 0;
+            int maxTickSeen = -1;
+            int lastDeadLearns = 0;
+            size_t lastLearnState = 0;
+            bool triedFine = false;
+            bool triedGap1 = false;
+            bool triedWide = false;
+            bool lowLayerWidth = true;
+        };
+        std::vector<ExhaustedSpot> exhaustedSpots;
         int lastPopRestartTick;
         int lastLostSeen;
         CountTable classCount;
@@ -2593,6 +2633,12 @@ namespace ap::sim::search_impl {
         // goes back before x and restarts the search
         Flow restartBeforeX(float minX);
         std::vector<int> optionalOrbs;
+        // checks whether the current dead end has already exhausted full-capability retries with zero progress
+        Flow checkExhaustedDeadEnd();
+        // jumps directly to the checkpoint before an upstream causal decision affecting the killers
+        Flow jumpToUpstreamCause();
+        // records a failed upstream causal choice signature when a dead end is dominated by one choice
+        void noteFailedCausalSig();
         // finds the widening rung of this spot (each new dead end at a spot climbs one rung)
         void pickRung();
         // on the 4th rung, learns the portals just behind the front as places to try
