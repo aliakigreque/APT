@@ -6,6 +6,7 @@
 #include "simplanner.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 #ifdef GEODE_IS_WINDOWS
 #include <Windows.h>
@@ -16,9 +17,13 @@ using namespace geode::prelude;
 namespace ap {
 
     namespace {
-        constexpr int kPlayStateGap = 480;
-        constexpr int kEditStateGap = 30;
-        constexpr int kMaxTicksPerFrame = 240;
+        int scaledTicks(double tps, double seconds, int floorVal = 1) {
+            return std::max(floorVal, static_cast<int>(std::llround(tps * seconds)));
+        }
+
+        int playStateGap() { return scaledTicks(Settings::get().effectiveTps(), 2.0); }
+        int editStateGap() { return scaledTicks(Settings::get().effectiveTps(), 1.0 / 8.0); }
+        int maxTicksPerFrame() { return scaledTicks(Settings::get().effectiveTps(), 1.0, 60); }
 
         // per tick inputs of a macro, as long as its last toggle
         std::vector<uint8_t> inputsOf(Macro const& macro) {
@@ -41,6 +46,7 @@ namespace ap {
         // macro toggles of per tick inputs
         Macro macroOf(std::vector<uint8_t> const& inputs) {
             Macro macro;
+            macro.tps = Settings::get().effectiveTps();
             uint8_t previous = 0;
             for (size_t i = 0; i < inputs.size(); ++i) {
                 uint8_t const buttons = inputs[i] & 3;
@@ -130,7 +136,7 @@ namespace ap {
         if (SimPlanner::get().phase() != SimPlanner::Phase::Live && !engine.playing()) return;
         if (!pl->m_player1 || pl->m_player1->m_isDead) return;
         int const step = engine.stepCounter();
-        if (m_lastSaved >= 0 && step - m_lastSaved < kPlayStateGap) return;
+        if (m_lastSaved >= 0 && step - m_lastSaved < playStateGap()) return;
         if (m_states.count(step)) return;
         m_states[step] = engine.takeSnapshot();
         m_lastSaved = step;
@@ -257,7 +263,7 @@ namespace ap {
             m_dead = engine.died();
             return false;
         }
-        if (m_cursor % kEditStateGap == 0) saveState();
+        if (m_cursor % editStateGap() == 0) saveState();
         return true;
     }
 
@@ -284,7 +290,7 @@ namespace ap {
                 m_dead = true;
                 break;
             }
-            if (m_cursor % kEditStateGap == 0) saveState();
+            if (m_cursor % editStateGap() == 0) saveState();
         }
     }
 
@@ -305,11 +311,13 @@ namespace ap {
             m_holdTicks = 0.f;
         } else {
             m_holdTime += dt;
+            double const tps = Settings::get().effectiveTps();
             if (m_holdTime > 0.3f) {
-                float const rate = m_holdTime < 1.3f ? 30.f : m_holdTime < 3.3f ? 120.f : 480.f;
+                float const baseRate = m_holdTime < 1.3f ? 30.f : m_holdTime < 3.3f ? 120.f : 480.f;
+                float const rate = baseRate * static_cast<float>(tps / 240.0);
                 m_holdTicks += rate * dt;
             }
-            int const ticks = std::min(static_cast<int>(m_holdTicks), kMaxTicksPerFrame);
+            int const ticks = std::min(static_cast<int>(m_holdTicks), maxTicksPerFrame());
             m_holdTicks -= static_cast<float>(ticks);
             if (ticks > 0) {
                 if (direction > 0) {
@@ -437,7 +445,8 @@ namespace ap {
     // tick, time, jump state, and the presses around the cursor (2 s each side)
     void Editor::updateHud() {
         if (!m_hud || !m_layer) return;
-        double const seconds = m_cursor / 240.0;
+        double const tps = std::max(1.0, Settings::get().effectiveTps());
+        double const seconds = m_cursor / tps;
         float const length = std::max(1.f, m_layer->m_levelLength);
         float const x = m_layer->m_player1 ? m_layer->m_player1->getPositionX() : 0.f;
         int const percent = std::clamp(static_cast<int>(x / length * 100.f), 0, 100);
@@ -458,14 +467,14 @@ namespace ap {
         float const left = 40.f;
         float const right = winSize.width - 40.f;
         float const y = 30.f;
-        constexpr int kSpan = 480;
+        int const span = scaledTicks(tps, 2.0, 60);
         m_timeline->clear();
         m_timeline->drawSegment({left, y}, {right, y}, 1.f, ccc4f(.3f, .35f, .55f, .9f));
         auto xOf = [&](int tick) {
             return left +
-                   (right - left) * static_cast<float>(tick - (m_cursor - kSpan)) / static_cast<float>(2 * kSpan);
+                   (right - left) * static_cast<float>(tick - (m_cursor - span)) / static_cast<float>(2 * span);
         };
-        for (int tick = std::max(0, m_cursor - kSpan); tick < m_cursor + kSpan; ++tick) {
+        for (int tick = std::max(0, m_cursor - span); tick < m_cursor + span; ++tick) {
             if (!(inputAt(tick) & 1)) continue;
             bool const edited = m_firstEdit >= 0 && tick >= m_firstEdit && tick < m_cursor;
             float const px = xOf(tick);

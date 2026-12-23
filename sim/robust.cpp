@@ -8,6 +8,7 @@
 #include <cstdlib>
 
 #include "triggers.hpp"
+#include "camera.hpp"
 
 namespace ap::sim {
 
@@ -20,13 +21,89 @@ namespace ap::sim {
 
         // exact compare of the player fields that decide what happens next
         bool samePlayer(Player const& p, Player const& q) {
-            return p.x == q.x && p.y == q.y && p.yVelocity == q.yVelocity && p.isUpsideDown == q.isUpsideDown &&
-                p.isShip == q.isShip && p.isBall == q.isBall && p.isBird == q.isBird && p.isDart == q.isDart &&
-                p.isRobot == q.isRobot && p.isSpider == q.isSpider && p.isSwing == q.isSwing &&
-                p.isOnGround == q.isOnGround && p.isOnGround2 == q.isOnGround2 && p.vehicleSize == q.vehicleSize &&
-                p.playerSpeed == q.playerSpeed && p.gravityMod == q.gravityMod && p.isDashing == q.isDashing &&
-                p.holdingJump == q.holdingJump && p.jumpBuffered == q.jumpBuffered && p.isSideways == q.isSideways &&
-                p.isGoingLeft == q.isGoingLeft && p.isDead == q.isDead;
+            if (p.x != q.x || p.y != q.y || p.lastX != q.lastX || p.lastY != q.lastY ||
+                p.yVelocity != q.yVelocity || p.playerSpeed != q.playerSpeed ||
+                p.speedMultiplier != q.speedMultiplier || p.yStart != q.yStart || p.gravity != q.gravity ||
+                p.gravityMod != q.gravityMod || p.vehicleSize != q.vehicleSize ||
+                p.hitboxSize != q.hitboxSize || p.width != q.width || p.height != q.height ||
+                p.scaleX != q.scaleX || p.scaleY != q.scaleY ||
+                p.spriteWidthScale != q.spriteWidthScale || p.spriteHeightScale != q.spriteHeightScale ||
+                p.accelerationOrSpeed != q.accelerationOrSpeed || p.fallSpeed != q.fallSpeed ||
+                p.yVelocityRelated3 != q.yVelocityRelated3 || p.yVelocityRelated != q.yVelocityRelated ||
+                p.groundYVelocity != q.groundYVelocity || p.yVelocityBeforeSlope != q.yVelocityBeforeSlope ||
+                p.currentSlopeYVelocity != q.currentSlopeYVelocity || p.slopeRotation != q.slopeRotation ||
+                p.snapDistance != q.snapDistance || p.maybeReverseSpeed != q.maybeReverseSpeed ||
+                p.maybeReverseAcceleration != q.maybeReverseAcceleration)
+                return false;
+            if (p.isShip != q.isShip || p.isBird != q.isBird || p.isBall != q.isBall || p.isDart != q.isDart ||
+                p.isRobot != q.isRobot || p.isSpider != q.isSpider || p.isSwing != q.isSwing ||
+                p.isUpsideDown != q.isUpsideDown || p.isGoingLeft != q.isGoingLeft ||
+                p.isSideways != q.isSideways || p.isPlatformer != q.isPlatformer ||
+                p.isOnGround != q.isOnGround || p.isOnGround2 != q.isOnGround2 ||
+                p.isOnGround3 != q.isOnGround3 || p.isOnGround4 != q.isOnGround4 ||
+                p.isOnSlope != q.isOnSlope || p.wasOnSlope != q.wasOnSlope ||
+                p.isCollidingWithSlope != q.isCollidingWithSlope || p.slopeVelocity != q.slopeVelocity ||
+                p.slopeAngle != q.slopeAngle || p.slopeAngleRadians != q.slopeAngleRadians ||
+                p.slopeStartTime != q.slopeStartTime || p.slopeEndTime != q.slopeEndTime ||
+                p.slopeFlipGravityRelated != q.slopeFlipGravityRelated ||
+                p.isCurrentSlopeTop != q.isCurrentSlopeTop ||
+                p.maybeUpsideDownSlope != q.maybeUpsideDownSlope ||
+                p.slopeSlidingMaybeRotated != q.slopeSlidingMaybeRotated ||
+                p.unk_584 != q.unk_584 || p.unk3d0 != q.unk3d0 || p.blackOrbRelated != q.blackOrbRelated ||
+                p.unk3e0 != q.unk3e0 || p.unk3e1 != q.unk3e1 || p.maybeSlidingTime != q.maybeSlidingTime ||
+                p.collidingWithSlopeId != q.collidingWithSlopeId)
+                return false;
+            if (p.jumpBuffered != q.jumpBuffered || p.stateRingJump != q.stateRingJump ||
+                p.wasJumpBuffered != q.wasJumpBuffered || p.wasRobotJump != q.wasRobotJump ||
+                p.stateJumpBuffered != q.stateJumpBuffered || p.stateRingJump2 != q.stateRingJump2 ||
+                p.touchedRing != q.touchedRing || p.touchedCustomRing != q.touchedCustomRing ||
+                p.touchedGravityPortal != q.touchedGravityPortal ||
+                p.maybeTouchedBreakableBlock != q.maybeTouchedBreakableBlock ||
+                p.touchedPad != q.touchedPad || p.isAccelerating != q.isAccelerating ||
+                p.affectedByForces != q.affectedByForces || p.maybeIsBoosted != q.maybeIsBoosted ||
+                p.maybeIsFalling != q.maybeIsFalling || p.padRingRelated != q.padRingRelated ||
+                p.ringJumpRelated != q.ringJumpRelated || p.maybeIsColliding != q.maybeIsColliding ||
+                p.isSliding != q.isSliding || p.isOnIce != q.isOnIce ||
+                p.isLocked != q.isLocked || p.controlsDisabled != q.controlsDisabled ||
+                p.inputsLocked != q.inputsLocked || p.isDashing != q.isDashing || p.isDead != q.isDead ||
+                p.isOutOfBounds != q.isOutOfBounds || p.wasTeleported != q.wasTeleported ||
+                p.decreaseBoostSlide != q.decreaseBoostSlide || p.reverseRelated != q.reverseRelated ||
+                p.holdingJump != q.holdingJump || p.isHidden != q.isHidden)
+                return false;
+            if (p.lastFlipTime != q.lastFlipTime || p.lastSpiderFlipTime != q.lastSpiderFlipTime ||
+                p.fallStartY != q.fallStartY || p.dashX != q.dashX || p.dashY != q.dashY ||
+                p.dashAngle != q.dashAngle || p.dashStartTime != q.dashStartTime ||
+                p.dashRing != q.dashRing || p.dashArtTick != q.dashArtTick ||
+                p.dashArtSign != q.dashArtSign)
+                return false;
+            if (p.stateOnGround != q.stateOnGround || p.stateNoAutoJump != q.stateNoAutoJump ||
+                p.stateDartSlide != q.stateDartSlide || p.stateHitHead != q.stateHitHead ||
+                p.stateFlipGravity != q.stateFlipGravity || p.stateBoostX != q.stateBoostX ||
+                p.stateBoostY != q.stateBoostY || p.maybeStateForce2 != q.maybeStateForce2 ||
+                p.stateScale != q.stateScale || p.stateForce != q.stateForce ||
+                p.stateForceX != q.stateForceX || p.stateForceY != q.stateForceY ||
+                p.nForceKeys != q.nForceKeys || p.groundObjectMaterial != q.groundObjectMaterial)
+                return false;
+            for (int i = 0; i < p.nForceKeys; ++i)
+                if (p.forceKeys[i] != q.forceKeys[i]) return false;
+            if (p.unk50C != q.unk50C || p.unk510 != q.unk510 || p.collidedObject != q.collidedObject ||
+                p.lastGroundObject != q.lastGroundObject || p.preLastGroundObject != q.preLastGroundObject ||
+                p.currentSlope != q.currentSlope || p.currentSlope2 != q.currentSlope2 ||
+                p.objectSnappedTo != q.objectSnappedTo || p.lastActivatedPortal != q.lastActivatedPortal ||
+                p.isRotating != q.isRotating || p.isBallRotating != q.isBallRotating ||
+                p.isBallRotating2 != q.isBallRotating2 || p.rotationSpeed != q.rotationSpeed ||
+                p.rotateSpeed != q.rotateSpeed || p.rotation != q.rotation ||
+                p.rotUncertain != q.rotUncertain || p.rotUnc != q.rotUnc ||
+                p.shipRotX != q.shipRotX || p.shipRotY != q.shipRotY)
+                return false;
+            if (p.touchingRings.size() != q.touchingRings.size() ||
+                p.potentialSlopes.size() != q.potentialSlopes.size())
+                return false;
+            for (size_t i = 0; i < p.touchingRings.size(); ++i)
+                if (p.touchingRings[i] != q.touchingRings[i]) return false;
+            for (size_t i = 0; i < p.potentialSlopes.size(); ++i)
+                if (p.potentialSlopes[i] != q.potentialSlopes[i]) return false;
+            return true;
         }
 
         // returns true if both games will play the rest of the plan the same way
@@ -35,7 +112,45 @@ namespace ap::sim {
             if (!samePlayer(x.p1, y.p1)) return false;
             if (x.isDualMode != y.isDualMode) return false;
             if (x.isDualMode && !samePlayer(x.p2, y.p2)) return false;
+            if (x.timeWarp != y.timeWarp || x.cameraZoom != y.cameraZoom ||
+                x.targetCameraZoom != y.targetCameraZoom || x.cameraOffsetY != y.cameraOffsetY ||
+                x.isFreeMode != y.isFreeMode || x.hasModeGround != y.hasModeGround ||
+                x.lastModeHeight != y.lastModeHeight || x.portalCenterY != y.portalCenterY ||
+                x.unlinkDualGravity != y.unlinkDualGravity || x.dualTouchTrigger != y.dualTouchTrigger ||
+                x.mirrorOn != y.mirrorOn || x.mirrorBack != y.mirrorBack ||
+                x.mirrorT != y.mirrorT || x.mirrorDir != y.mirrorDir ||
+                x.rng != y.rng || x.tpRng != y.tpRng ||
+                x.parkedSpeed != y.parkedSpeed || x.parkedSpeedNoEffects != y.parkedSpeedNoEffects ||
+                x.lastMaxPortalY != y.lastMaxPortalY || x.currentChannel != y.currentChannel ||
+                x.p1Btn != y.p1Btn || x.p2Btn != y.p2Btn ||
+                x.reversedChannels.hash() != y.reversedChannels.hash())
+                return false;
             if (x.osSize() != y.osSize() || x.triggeredIDs.size() != y.triggeredIDs.size()) return false;
+            for (auto const& e : x.objState.items) {
+                ObjState const* s = y.osFind(e.first);
+                if (!s || e.second.activated != s->activated ||
+                    e.second.activatedByPlayer1 != s->activatedByPlayer1 ||
+                    e.second.activatedByPlayer2 != s->activatedByPlayer2 ||
+                    e.second.destroyed != s->destroyed ||
+                    e.second.spawnStored != s->spawnStored)
+                    return false;
+            }
+            if (x.objCold && x.objCold != y.objCold) {
+                for (auto const& e : x.objCold->items) {
+                    if (x.objState.find(e.first)) continue;
+                    ObjState const* s = y.osFind(e.first);
+                    if (!s || e.second.activated != s->activated ||
+                        e.second.activatedByPlayer1 != s->activatedByPlayer1 ||
+                        e.second.activatedByPlayer2 != s->activatedByPlayer2 ||
+                        e.second.destroyed != s->destroyed ||
+                        e.second.spawnStored != s->spawnStored)
+                        return false;
+                }
+            }
+            for (auto const& id : x.triggeredIDs.items)
+                if (!y.triggeredIDs.count(id)) return false;
+            if (x.cam.on != y.cam.on) return false;
+            if (x.cam.on && cameraHash(x.cam) != cameraHash(y.cam)) return false;
             if (x.trig.on && trigHash(x) != trigHash(y)) return false;
             return true;
         }
@@ -193,7 +308,8 @@ namespace ap::sim {
             if (press) pressWindow[static_cast<size_t>(e.seg)] = width;
             if (!press && width == 1) ++rep.narrowRelease;
 
-            int const center = (windowLo + windowHi) / 2;
+            int const sum = windowLo + windowHi;
+            int const center = (sum >= 0 ? sum : sum - 1) / 2;
             if (opt.apply && center != 0) {
                 Seg shifted = seg;
                 if (press)
@@ -230,7 +346,7 @@ namespace ap::sim {
             Game changed = start;
             run(original, inputs, 0, planSize);
             run(changed, plan, 0, planSize);
-            bool const okFinal = !changed.died && (changed.completed == original.completed) && (original.completed || samePhys(original, changed) || !original.died);
+            bool const okFinal = !changed.died && (changed.completed == original.completed) && (original.completed || samePhys(original, changed));
             if (!okFinal) {
                 result = inputs;
                 rep.moved = 0;

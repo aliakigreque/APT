@@ -621,7 +621,8 @@ namespace ap::sim {
                 world.camClampA = json.boolOr("kA23");
                 world.camClampB = json.boolOr("kA24");
                 world.camUnk322a = json.boolOr("unk322a");
-                world.gdVersion = json.intOr("gdv", 22081);
+                world.gdVersion = json.intOr("gdv", 22091);
+                if (json.get("tps")) world.setTps(json.numOr("tps", 240.0));
                 world.startYVelocity = static_cast<float>(json.numOr("startYVel"));
                 world.startSpawnGroupId = json.intOr("startSpawnId");
                 world.startMirror = json.boolOr("startMirror");

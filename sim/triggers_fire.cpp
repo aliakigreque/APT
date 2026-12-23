@@ -127,33 +127,41 @@ namespace ap::sim {
     thread_local Game* g_evGame = nullptr;
 
     // a game event happened: spawns the groups of the event triggers listening to it, once per command
-    void trigGameEvent(Game& g, int event, int extra) {
+    void trigGameEvent(Game& g, int event, int extra, int playerId) {
         if (!g.trig.on || !g.world->listensEvent(event)) return;
         TrigState& T = g.trig;
-        int const key = extra * 10000;
+        int const key = extra * 10000 + playerId;
         long long const fullKey =
                 (static_cast<long long>(event) << 32) | static_cast<long long>(static_cast<uint32_t>(key));
+        bool already = false;
         for (auto& e : T.evStamps) {
             if (e.first == fullKey) {
-                if (e.second == g.commandIndex) return;
+                if (e.second == g.commandIndex) {
+                    already = true;
+                    break;
+                }
                 e.second = g.commandIndex;
                 goto stamped;
             }
         }
-        T.evStamps.emplace_back(fullKey, g.commandIndex);
+        if (!already) T.evStamps.emplace_back(fullKey, g.commandIndex);
     stamped:
-        std::vector<EventListener> const* found = T.r().events.find(fullKey);
-        if (!found || found->empty()) return;
-        std::vector<EventListener> const listeners = *found;
-        if (g_trace) {
-            std::printf("      [event] tick %d : %d (key %d) -> %d listener(s) :", g.tick, event, key,
-                        static_cast<int>(listeners.size()));
-            for (auto const& l : listeners) std::printf(" uid %d->g%d", l.uid, l.target);
-            std::printf("\n");
+        if (!already) {
+            std::vector<EventListener> const* found = T.r().events.find(fullKey);
+            if (found && !found->empty()) {
+                std::vector<EventListener> const listeners = *found;
+                if (g_trace) {
+                    std::printf("      [event] tick %d : %d (key %d) -> %d listener(s) :", g.tick, event, key,
+                                static_cast<int>(listeners.size()));
+                    for (auto const& l : listeners) std::printf(" uid %d->g%d", l.uid, l.target);
+                    std::printf("\n");
+                }
+                for (auto const& l : listeners) {
+                    if (!l.paused) spawnGroupLayer(g, l.target, false, 0.0, l.uid, l.control, &l.keys);
+                }
+            }
         }
-        for (auto const& l : listeners) {
-            if (!l.paused) spawnGroupLayer(g, l.target, false, 0.0, l.uid, l.control, &l.keys);
-        }
+        if (playerId != 0) trigGameEvent(g, event, extra, 0);
     }
 
     // activates trigger idx (EffectGameObject::triggerObject), playerUid is the player that touched it, 0 if none
@@ -624,8 +632,15 @@ namespace ap::sim {
         case 3618:
             for (int t : g.world->allOfGroup(o.targetGroup)) {
                 Obj const& targetObj = g.world->objs[static_cast<size_t>(t)];
-                if (targetObj.id == ObjId::Checkpoint ||
-                    !(targetObj.type == Collectible || targetObj.type == Breakable))
+                if (targetObj.id == ObjId::Checkpoint) {
+                    g.triggeredIDs.erase(std::make_pair(targetObj.uid, g.p1.uniqueID));
+                    g.triggeredIDs.erase(std::make_pair(targetObj.uid, g.p2.uniqueID));
+                    GObj const targetG = g.obj(t);
+                    if (targetG.st().destroyed) targetG.mut().destroyed = false;
+                    if (targetG.st().activated) targetG.mut().activated = false;
+                    continue;
+                }
+                if (!(targetObj.type == Collectible || targetObj.type == Breakable))
                     continue;
                 g.triggeredIDs.erase(std::make_pair(targetObj.uid, 0));
                 GObj const targetG = g.obj(t);
@@ -905,6 +920,10 @@ namespace ap::sim {
                 if (g.isDualMode) {
                     playerRotateGameplay(g, g.p2, o.rgMove, o.rgGround, editVelocity, o.rgModX, o.rgModY, overrideVelocity, dontSlide);
                 }
+            }
+            if (o.rgFlags & 16) {
+                g.cam.u30[0] = 1.f;
+                g.cam.u30[1] = 1.f;
             }
             break;
         }

@@ -2,6 +2,7 @@
 // entry point, the setup of a run and its main loop; the other search_*.cpp files have the level maps, the costs and the stages of one tick.
 
 #include "search_internal.hpp"
+#include "robust.hpp"
 
 namespace ap::sim {
     namespace search_impl {
@@ -86,6 +87,37 @@ namespace ap::sim {
     auto SearchRun::beginRun() -> void {
         startTime = std::chrono::steady_clock::now();
         res.startTick = start.tick;
+        tps = (opt.tps == 240.0 && start.world && start.world->tps != 240.0) ? start.world->tps : opt.tps;
+        if (!(tps > 0.0) || !std::isfinite(tps)) tps = 240.0;
+        tpsScale = (tps == 240.0) ? 1.0 : (tps / 240.0);
+        for (int i = 0; i < kNLadder; ++i) {
+            scaledLadder[static_cast<size_t>(i)] = kLadder[i];
+            scaledLadder[static_cast<size_t>(i)].back = scaleTicks(kLadder[i].back);
+        }
+        fourSeconds = scaleTicks(kFourSeconds);
+        softRoom = scaleTicks(kSoftRoom);
+        cutsceneTicks = scaleTicks(kCutsceneTicks);
+        fixedAhead = scaleTicks(kFixedAhead);
+        ringGap = scaleTicks(kRingGap);
+        lineagePeriod = scaleTicks(kLineagePeriod);
+        revisitAge = scaleTicks(kRevisitAge);
+        decisionSettle = scaleTicks(kDecisionSettle);
+        stallTicks = scaleTicks(kStallTicks);
+        stallKeep = scaleTicks(kStallKeep);
+        choiceFresh = scaleTicks(kChoiceFresh);
+        freeOutKill = scaleTicks(kFreeOutKill);
+        liveRungLead = scaleTicks(kLiveRungLead);
+        learnedBack = scaleTicks(720);
+        commitInterval = scaleTicks0(opt.commitInterval);
+        commitLag = scaleTicks0(opt.commitLag);
+        softInterval = scaleTicks0(opt.softInterval);
+        minLead = scaleTicks0(opt.minLead);
+        minLeadLow = scaleTicks0(opt.minLeadLow);
+        leadResume = scaleTicks0(opt.leadResume);
+        stuckKill = scaleTicks0(opt.stuckKill);
+        awayKill = scaleTicks0(opt.awayKill);
+        escapeKill = scaleTicks0(opt.escapeKill);
+        escapeGrace = scaleTicks0(opt.escapeGrace);
         g_debtFirst = opt.portalDebt;
         g_waveExitReach.store(opt.waveExitReach, std::memory_order_relaxed);
         endTick = opt.horizonTicks > 0 ? start.tick + opt.horizonTicks : (1 << 30);
@@ -314,10 +346,11 @@ namespace ap::sim {
         if (!opt.playedTicks || !start.world || !start.trig.on || start.world->platformer) return;
         World const& w = *start.world;
         causeIx.build(w);
+        int const maxG = static_cast<int>(causeIx.byTarget.size());
         std::map<int, std::vector<float>> playerSources;
         auto spawnedByPlayer = [&](Obj const& p) {
             for (short g : p.groups) {
-                if (g <= 0 || g >= 10000) continue;
+                if (g <= 0 || g >= maxG) continue;
                 for (int a : causeIx.byTarget[static_cast<size_t>(g)]) {
                     Obj const& act = w.objs[static_cast<size_t>(a)];
                     if (act.id == 1595 || act.id == ObjId::ToggleOrb) return act.x;
@@ -335,12 +368,12 @@ namespace ap::sim {
         }
         auto firstEffectX = [&](int group, float fromX) {
             float best = std::numeric_limits<float>::infinity();
-            std::vector<char> seen(10000, 0);
+            std::vector<char> seen(static_cast<size_t>(maxG), 0);
             std::vector<int> todo{group};
             for (int depth = 0; depth < 6 && !todo.empty(); ++depth) {
                 std::vector<int> next;
                 for (int g : todo) {
-                    if (g <= 0 || g >= 10000 || seen[static_cast<size_t>(g)]) continue;
+                    if (g <= 0 || g >= maxG || seen[static_cast<size_t>(g)]) continue;
                     seen[static_cast<size_t>(g)] = 1;
                     for (int i : w.allOfGroup(g)) {
                         Obj const& m = w.objs[static_cast<size_t>(i)];
@@ -368,12 +401,12 @@ namespace ap::sim {
             if (decisionZones.size() < 32) decisionZones.push_back(DecisionZone{x0, x1, -1, false, choice});
         };
         auto turnsControlsOff = [&](int group) {
-            std::vector<char> seen(10000, 0);
+            std::vector<char> seen(static_cast<size_t>(maxG), 0);
             std::vector<int> todo{group};
             for (int depth = 0; depth < 3 && !todo.empty(); ++depth) {
                 std::vector<int> next;
                 for (int g : todo) {
-                    if (g <= 0 || g >= 10000 || seen[static_cast<size_t>(g)]) continue;
+                    if (g <= 0 || g >= maxG || seen[static_cast<size_t>(g)]) continue;
                     seen[static_cast<size_t>(g)] = 1;
                     for (int i : w.allOfGroup(g)) {
                         Obj const& m = w.objs[static_cast<size_t>(i)];
@@ -426,7 +459,7 @@ namespace ap::sim {
                 z.crossTick = -1;
             } else if (lastLiveX >= z.x1 && (!z.choice || (!live.empty() && live[0]->g && !live[0]->g->p1.controlsDisabled))) {
                 if (z.crossTick < 0) z.crossTick = tick;
-                if (tick - z.crossTick >= kDecisionSettle) z.settled = true;
+                if (tick - z.crossTick >= decisionSettle) z.settled = true;
             } else if (!z.settled)
                 z.crossTick = -1;
         }
@@ -457,7 +490,10 @@ namespace ap::sim {
         beam = opt.beamWidth;
         widenedAtTick = -1;
         gapNow = opt.minPressGap;
-        ladder = kLadder;
+        currentRung = 0;
+        completedSettleStart = -1;
+        completedBestDebt = (1 << 30);
+        ladder = scaledLadder.data();
         ladderRoot = -1;
         capLiftedAt = -2;
         lastReducedTick = std::numeric_limits<int>::min() / 2;
@@ -554,7 +590,41 @@ namespace ap::sim {
         while (true) {
             if (checkCancelled() == Flow::Return) return std::move(finalResult);
             if (checkBudget() == Flow::Return) return std::move(finalResult);
-            if (checkCompleted() == Flow::Return) return std::move(finalResult);
+            if (checkCompleted() == Flow::Return) {
+                if (opt.centerClicks && !opt.playedTicks && finalResult.success && !finalResult.inputs.empty() &&
+                    !(cancel && cancel->load())) {
+                    RobustOptions rOpt;
+                    rOpt.apply = true;
+                    rOpt.minPressGap = std::max(1, opt.minPressGap);
+                    RobustReport rep;
+                    std::vector<uint8_t> centered = robustifyPlan(start, finalResult.inputs, rOpt, &rep, cancel);
+                    if (rep.validated && rep.moved > 0 && !(cancel && cancel->load())) {
+                        Game origCheck = start;
+                        for (uint8_t act : finalResult.inputs) {
+                            stepTick(origCheck, act);
+                            if (origCheck.died || origCheck.completed) break;
+                        }
+                        Game check = start;
+                        for (uint8_t act : centered) {
+                            stepTick(check, act);
+                            if (check.died || check.completed) break;
+                        }
+                        if (!check.died && check.completed == origCheck.completed) {
+                            finalResult.inputs = std::move(centered);
+                            finalResult.endTick = finalResult.startTick + static_cast<int>(finalResult.inputs.size());
+                            int presses = 0;
+                            uint8_t prevButtons = static_cast<uint8_t>((start.p1Btn ? 1 : 0) | (start.p2Btn ? 2 : 0));
+                            for (uint8_t buttons : finalResult.inputs) {
+                                if ((buttons & 1) && !(prevButtons & 1)) ++presses;
+                                if ((buttons & 2) && !(prevButtons & 2)) ++presses;
+                                prevButtons = buttons;
+                            }
+                            finalResult.presses = presses;
+                        }
+                    }
+                }
+                return std::move(finalResult);
+            }
             prepareLayer();
             expandLayer();
             countKills();

@@ -2,6 +2,7 @@
 
 #pragma once
 #include "object_ids.hpp"
+#include <cmath>
 #include <cstdlib>
 
 #include <atomic>
@@ -545,7 +546,16 @@ namespace ap::sim {
         bool camClampA = false;
         bool camClampB = false;
         bool camUnk322a = false;
-        int gdVersion = 22081;
+        int gdVersion = 22091;
+        double tps = 240.0;
+        double stepScale() const { return (tps == 240.0) ? 0.25 : (60.0 / tps); }
+        float stepScaleF() const { return static_cast<float>(stepScale()); }
+        double stepSec() const { return (tps == 240.0) ? (1.0 / 240.0) : (1.0 / tps); }
+        void setTps(double newTps) {
+            if (!std::isfinite(newTps)) return;
+            tps = std::clamp(newTps, 1.0, 100000.0);
+            if (modPlays) useModFrames(std::max(1, static_cast<int>(std::llround(tps / 60.0))));
+        }
         float startYVelocity = 0.f;
         int startSpawnGroupId = 0;
         bool startMirror = false;

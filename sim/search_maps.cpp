@@ -46,17 +46,56 @@ namespace ap::sim {
                         : p.playerSpeed == 0.9f ? 1
                         : p.playerSpeed == 1.1f ? 2
                         : p.playerSpeed == 1.3f ? 3
-                        : 4;
+                        : p.playerSpeed == 1.6f ? 4
+                        : 5;
             flags |= static_cast<uint32_t>(speedIdx) << 24;
             k.flags = flags;
-            k.extra = static_cast<uint32_t>(g.osSize()) * 131u + static_cast<uint32_t>(p.touchingRings.size()) * 7u +
-                      static_cast<uint32_t>(g.triggeredIDs.size()) * 1013u +
-                      static_cast<uint32_t>(std::lround(p.gravityMod * 10.f)) * 65537u;
-            k.extra ^= static_cast<uint32_t>(g.currentChannel) * 2246822519u + g.reversedChannels.hash() * 97u;
+            auto floatBits = [](float f) {
+                uint32_t u;
+                std::memcpy(&u, &f, sizeof u);
+                return static_cast<uint64_t>(u);
+            };
+            uint64_t extra = static_cast<uint64_t>(g.osSize()) * 131ull +
+                             static_cast<uint64_t>(p.touchingRings.size()) * 7ull +
+                             static_cast<uint64_t>(g.triggeredIDs.size()) * 1013ull +
+                             static_cast<uint64_t>(static_cast<uint32_t>(std::lround(p.gravityMod * 10.f))) * 65537ull;
+            extra ^= static_cast<uint64_t>(g.currentChannel) * 2246822519ull +
+                     static_cast<uint64_t>(g.reversedChannels.hash()) * 97ull;
+            if (speedIdx == 5) extra ^= KeyHash::splitmix(floatBits(p.playerSpeed) ^ 0x51eed1ull);
+            if (g.world && g.world->hasRandom)
+                extra ^= KeyHash::splitmix(static_cast<uint64_t>(g.rng) ^ 0x9a2d03ull);
+            if (g.world && g.world->tpMulti && g.world->tpRngKnown)
+                extra ^= KeyHash::splitmix(static_cast<uint64_t>(g.tpRng) ^ 0x7e1e01ull);
+            if (!g.objState.items.empty()) {
+                uint64_t osHash = 0;
+                for (auto const& e : g.objState.items) {
+                    ObjState const& s = e.second;
+                    uint64_t const bits = static_cast<uint64_t>(s.activated ? 1u : 0u) |
+                                          static_cast<uint64_t>(s.activatedByPlayer1 ? 2u : 0u) |
+                                          static_cast<uint64_t>(s.activatedByPlayer2 ? 4u : 0u) |
+                                          static_cast<uint64_t>(s.destroyed ? 8u : 0u);
+                    osHash ^= (static_cast<uint64_t>(static_cast<uint32_t>(e.first)) | (bits << 32)) * 0x9e3779b97f4a7c15ull;
+                }
+                extra ^= KeyHash::splitmix(osHash);
+            }
+            if (g.objCold) extra ^= KeyHash::splitmix(static_cast<uint64_t>(g.objCold->size()) ^ (static_cast<uint64_t>(g.objColdShadow) << 32));
+            if (!g.triggeredIDs.items.empty()) {
+                uint64_t trHash = 0;
+                for (auto const& id : g.triggeredIDs.items) {
+                    uint64_t const pair = (static_cast<uint64_t>(static_cast<uint32_t>(id.first)) << 32) |
+                                          static_cast<uint32_t>(id.second);
+                    trHash ^= pair * 0xbf58476d1ce4e5b9ull;
+                }
+                extra ^= KeyHash::splitmix(trHash);
+            }
             if (g.isDualMode) {
                 Player const& p2 = g.p2;
-                k.extra ^= static_cast<uint32_t>(std::floor(p2.y / quantY)) * 2654435761u;
-                k.extra ^= static_cast<uint32_t>(std::floor(p2.yVelocity / quantV)) * 40503u;
+                int32_t const p2Dx = static_cast<int32_t>(std::lround(p2.x - p.x));
+                extra ^= KeyHash::splitmix(static_cast<uint64_t>(static_cast<uint32_t>(p2Dx)) ^ 0x2a01d0ull);
+                extra ^= static_cast<uint64_t>(static_cast<uint32_t>(std::floor(p2.y / quantY))) * 2654435761ull;
+                extra ^= static_cast<uint64_t>(static_cast<uint32_t>(std::floor(p2.yVelocity / quantV))) * 40503ull;
+                extra ^= KeyHash::splitmix(static_cast<uint64_t>(static_cast<uint32_t>(std::lround(p2.gravityMod * 10.f))) ^ 0x2b02a0ull);
+                extra ^= KeyHash::splitmix(floatBits(p2.playerSpeed) ^ 0x2c03b0ull);
                 uint32_t flags2 = 0;
                 auto bit2 = [&](bool on, int index) {
                     if (on) flags2 |= 1u << index;
@@ -87,8 +126,13 @@ namespace ap::sim {
                 bit2(g.p2Btn, 23);
                 bit2(p2.holdingJump, 24);
                 bit2(g.p1Btn, 25);
-                k.extra ^= flags2 * 2246822519u + static_cast<uint32_t>(p2.touchingRings.size()) * 3266489917u;
+                bit2(p2.isSideways, 26);
+                bit2(p2.isGoingLeft, 27);
+                bit2(p2.isDead, 28);
+                extra ^= static_cast<uint64_t>(flags2) * 2246822519ull +
+                         static_cast<uint64_t>(p2.touchingRings.size()) * 3266489917ull;
             }
+            k.extra = extra;
             return k;
         }
 

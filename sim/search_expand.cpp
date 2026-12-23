@@ -48,6 +48,8 @@ namespace ap::sim {
         int const nFrag = parent.frag;
         int const nLastPress = parent.lastPress;
         int const nLastRelease = parent.lastRelease;
+        int const nLastPress2 = parent.lastPress2;
+        int const nLastRelease2 = parent.lastRelease2;
         int const nDebt = parent.debt;
         int const nPdebt = parent.pdebt;
         int const nOut = parent.outTicks;
@@ -72,8 +74,9 @@ namespace ap::sim {
         int const prevPersist = persistWatch ? trigPersistChanged(*parentGame) : 0;
         int const prevTraps = cues.traps.empty() ? 0 : trapsTouchedNear(*parentGame, cues, prevX);
 
-        int itemV0[4] = {0, 0, 0, 0};
-        for (size_t q = 0; q < itemTargets.size() && q < 4; ++q) itemV0[q] = itemTargetGap(*parentGame, itemTargets[q]);
+        int itemV0[kMaxItemTargets] = {};
+        for (size_t q = 0; q < itemTargets.size() && q < kMaxItemTargets; ++q)
+            itemV0[q] = itemTargetGap(*parentGame, itemTargets[q]);
         int paceV0[8];
         for (size_t q = 0; q < paceItems.size() && q < 8; ++q)
             paceV0[q] = trigItemValue(*parentGame, paceItems[q].item);
@@ -93,12 +96,14 @@ namespace ap::sim {
         RingList prevRings2;
         if (parentGame->isDualMode) prevRings2 = parentGame->p2.touchingRings;
         bool const nRing = parent.ringSincePress;
+        bool const nRing2 = parent.ringSincePress2;
         int const gapHere = gapNow;
-        bool const canPress = holdingBefore || tick - nLastPress >= gapHere || (nRing && tick - nLastPress >= std::min(gapHere, kRingGap));
+        int const ringGapHere = (currentRung >= 6) ? 1 : ringGap;
+        bool const canPress = holdingBefore || tick - nLastPress >= gapHere || (nRing && tick - nLastPress >= std::min(gapHere, ringGapHere));
 
         uint8_t acts[4];
         int nActs = 0;
-        bool const canPress2 = holding2Before || tick - nLastPress >= gapHere || (nRing && tick - nLastPress >= std::min(gapHere, kRingGap));
+        bool const canPress2 = holding2Before || tick - nLastPress2 >= gapHere || (nRing2 && tick - nLastPress2 >= std::min(gapHere, ringGapHere));
         bool const segMode = parentGame->p1.isDart && !twoButtons;
         int const minSeg = std::max(1, opt.minPressGap / 3);
         for (int buttons = 0; buttons < (twoButtons ? 4 : 2); ++buttons) {
@@ -108,7 +113,7 @@ namespace ap::sim {
         }
         if (nActs > 1 && acts[0] == 0 && parentGame->p1.controlsDisabled &&
             (!parentGame->isDualMode || parentGame->p2.controlsDisabled) && nSpan.cdFrom >= 0 &&
-            parentGame->tick - nSpan.cdFrom >= kCutsceneTicks) {
+            parentGame->tick - nSpan.cdFrom >= cutsceneTicks) {
             bool listening = false;
             if (parentGame->trig.on)
                 for (TouchAction const& a : parentGame->trig.r().touches)
@@ -143,17 +148,17 @@ namespace ap::sim {
                 touchAvoidP |= 1u << q;
         }
 
-        ParentInfo pn{i,         parent,         parentGame, holdingBefore,   holding2Before,
-                    nCost,       nFrag,          nLastPress, nLastRelease,    nDebt,
-                    nPdebt,      nOut,           nBound,     nAway,           nFlyMiss,
-                    parentMode,  nDebtX0,        nDebtX1,    nBackX,          nBackSig,
-                    nBackSigP,   nBackN,         nBackTick0, nSpan,           parentOwner,
-                    prevX,       prevTp1,        prevTp2,    prevItemChanges, persistWatch,
-                    prevPersist, prevTraps,      itemV0,     paceV0,          countV0,
-                    needMask,    prevObbFragile, prevHaz,    prevSpeed,       openPortals,
-                    prevRotAmb,  prevRings1,     prevRings2, nRing,           acts,
-                    nActs,       segMode,        minSeg,     relItemDelta,    deadTakenP,
-                    deadChoiceP, touchAvoidP};
+        ParentInfo pn{i,           parent,         parentGame,    holdingBefore,   holding2Before,
+                    nCost,         nFrag,          nLastPress,    nLastRelease,    nLastPress2,
+                    nLastRelease2, nDebt,          nPdebt,        nOut,            nBound,
+                    nAway,         nFlyMiss,       parentMode,    nDebtX0,         nDebtX1,
+                    nBackX,        nBackSig,       nBackSigP,     nBackN,          nBackTick0,
+                    nSpan,         parentOwner,    prevX,         prevTp1,         prevTp2,
+                    prevItemChanges, persistWatch, prevPersist,   prevTraps,       itemV0,
+                    paceV0,        countV0,        needMask,      prevObbFragile,  prevHaz,
+                    prevSpeed,     openPortals,    prevRotAmb,    prevRings1,      prevRings2,
+                    nRing,         nRing2,         acts,          nActs,           segMode,
+                    minSeg,        relItemDelta,   deadTakenP,    deadChoiceP,     touchAvoidP};
         if (!choiceObjs.empty()) {
             float const px = parentGame->p1.x;
             auto lo = std::lower_bound(choiceObjs.begin(), choiceObjs.end(), std::make_pair(px - 200.f, -1));
@@ -335,7 +340,7 @@ namespace ap::sim {
                 (c.game->p1.tpCount != pn.prevTp1 || (c.game->isDualMode && c.game->p2.tpCount != pn.prevTp2)))
                 c.cAway = -1;
             if (c.cAway > 0) {
-                int limit = opt.awayKill;
+                int limit = awayKill;
                 for (auto const& z : awayZones)
                     if (c.game->p1.x >= z.first && c.game->p1.x <= z.second) {
                         limit *= 4;
@@ -376,19 +381,23 @@ namespace ap::sim {
             c.cSpan.cdFrom = -1;
         else if (c.cSpan.cdFrom < 0)
             c.cSpan.cdFrom = c.game->tick;
-        else if (!c.game->died && !c.game->completed && c.game->tick - c.cSpan.cdFrom > kStallTicks) {
+        else if (!c.game->died && !c.game->completed && c.game->tick - c.cSpan.cdFrom > stallTicks) {
             c.game->died = true;
             c.game->killerUid = kStallKiller;
         }
-        if (!c.game->died && opt.stuckKill > 0 && !c.game->isPlatformer && !c.inEndZone &&
-            c.cSpan.step(c.game->p1.x, c.game->p1.y, c.game->tick, opt.stuckKill, opt.stuckMargin, c.game->p1.isGoingLeft)) {
+        if (!c.game->died && stuckKill > 0 && !c.game->isPlatformer && !c.inEndZone &&
+            c.cSpan.step(c.game->p1.x, c.game->p1.y, c.game->tick, stuckKill, opt.stuckMargin, c.game->p1.isGoingLeft)) {
             c.game->died = true;
             c.game->killerUid = kStuckKiller;
             stuckKillsOf[static_cast<size_t>(wk.worker)].push_back(c.game->p1.x);
         }
-        if (!c.game->died && !mustTakes.empty() && !c.game->isPlatformer && c.game->p1.x > pn.prevX)
+        if (!c.game->died && !mustTakes.empty() && !c.game->isPlatformer &&
+            (c.game->p1.x > pn.prevX || (c.game->p1.isGoingLeft && c.game->p1.x < pn.prevX && pn.prevX - c.game->p1.x < 100.f)))
             for (auto const& mustTake : mustTakes) {
-                if (!(pn.prevX < mustTake.passX && c.game->p1.x >= mustTake.passX)) continue;
+                bool const crossed = c.game->p1.isGoingLeft
+                                             ? (pn.prevX > mustTake.passX && c.game->p1.x <= mustTake.passX)
+                                             : (pn.prevX < mustTake.passX && c.game->p1.x >= mustTake.passX);
+                if (!crossed) continue;
                 World::PortalCluster const& cluster = clusterOf(cues, mustTake.cluster);
                 bool active = false;
                 for (int member : cluster.members)
@@ -414,24 +423,24 @@ namespace ap::sim {
     // escape rules: the child left the level's structure above or below (cost, then kill)
     auto SearchRun::checkEscape(ExpandWorker& wk, ParentInfo& pn, int ai, ChildStep& c) -> void {
         bool const escOn =
-                (opt.escapeKill > 0 || opt.escapeCost > 0) && !c.game->died && !c.game->isPlatformer && !c.inEndZone;
+                (escapeKill > 0 || opt.escapeCost > 0) && !c.game->died && !c.game->isPlatformer && !c.inEndZone;
         bool const roofOn = opt.escapeRoofCost > 0 && !c.game->died && !c.game->isPlatformer && !c.inEndZone;
         if (!c.game->died && !c.game->isPlatformer && !c.inEndZone) c.cSpan.tpNote(*c.game);
         int const escSide = (escOn || roofOn) ? escapeSide(*c.game, c.cSpan) : 0;
         if (escOn) c.cSpan.escStep(escSide == 2 || (escSide == 1 && opt.escapeRoof), 0);
-        if (escOn && opt.escapeCost > 0 && c.cSpan.esc > 2 * opt.escapeGrace) c.escCostNow = opt.escapeCost;
+        if (escOn && opt.escapeCost > 0 && c.cSpan.esc > 2 * escapeGrace) c.escCostNow = opt.escapeCost;
         if (roofOn) {
             c.cSpan.roofStep(escSide == 1);
-            if (c.cSpan.escR > 2 * opt.escapeGrace) c.escCostNow += opt.escapeRoofCost;
+            if (c.cSpan.escR > 2 * escapeGrace) c.escCostNow += opt.escapeRoofCost;
         }
         bool escOk = false;
-        if (escOn && opt.escapeKill > 0 && c.cSpan.esc > 2 * opt.escapeKill)
+        if (escOn && escapeKill > 0 && c.cSpan.esc > 2 * escapeKill)
             for (auto const& z : escOkZones)
                 if (c.game->p1.x >= z.first && c.game->p1.x <= z.second) {
                     escOk = true;
                     break;
                 }
-        if (escOn && opt.escapeKill > 0 && c.cSpan.esc > 2 * opt.escapeKill && !escOk) {
+        if (escOn && escapeKill > 0 && c.cSpan.esc > 2 * escapeKill && !escOk) {
             c.game->died = true;
             c.game->killerUid = kEscapeKiller;
             escapeKillsOf[static_cast<size_t>(wk.worker)].push_back(c.game->p1.x);
@@ -446,7 +455,7 @@ namespace ap::sim {
         if (opt.flyMissKill > 0 && !c.game->died && !c.inEndZone) {
             int const flyMisses = flyExitMisses(
                     *c.game, pn.prevX, cues,
-                    opt.outsideMiss && (c.cSpan.escR > 2 * opt.escapeGrace || c.cSpan.esc > 2 * opt.escapeGrace),
+                    opt.outsideMiss && (c.cSpan.escR > 2 * escapeGrace || c.cSpan.esc > 2 * escapeGrace),
                     opt.flyMissWaveOnly, opt.flyMissWaveOnly ? opt.waveMissReach : 1e30f);
             if (flyMisses > 0) {
                 c.cFlyMiss = static_cast<uint8_t>(std::min(250, c.cFlyMiss + flyMisses));
@@ -471,7 +480,7 @@ namespace ap::sim {
     // kills the child when it passes an item target or a group goal that is not done
     auto SearchRun::checkGoals(ExpandWorker& wk, ParentInfo& pn, int ai, ChildStep& c) -> void {
         if (!c.game->died)
-            for (size_t q = 0; q < itemTargets.size() && q < 4; ++q) {
+            for (size_t q = 0; q < itemTargets.size() && q < kMaxItemTargets; ++q) {
                 ItemTarget const& target = itemTargets[q];
                 bool const missed =(target.cmp >= 0 || target.avoid)
                                 ? pn.prevX < target.x && c.game->p1.x >= target.x && itemTargetGap(*c.game, target) != 0
@@ -541,7 +550,7 @@ namespace ap::sim {
     // free modes: kills a wave that stays outside the level's extent
     auto SearchRun::checkExtent(ExpandWorker& wk, ParentInfo& pn, int ai, ChildStep& c) -> void {
         if (!c.game->died && c.game->isFreeMode && opt.extentCost > 0 && !c.game->isPlatformer && !c.inEndZone &&
-            pn.nOut >= kFreeOutKill && c.game->p1.isDart && outsideExtent(*c.game, cues.extent, opt.extentMargin) &&
+            pn.nOut >= freeOutKill && c.game->p1.isDart && outsideExtent(*c.game, cues.extent, opt.extentMargin) &&
             !movedGameplayNear(*c.game, cues.extent, opt.extentMargin)) {
             c.game->died = true;
             c.game->killerUid = 0;
@@ -600,16 +609,18 @@ namespace ap::sim {
                         c.child->cost -= opt.missedSpeedCost;
 
             if (c.isPress) {
-                bool rewarded =
+                bool const itemChanged =
                         (c.game->itemChanges - pn.prevItemChanges) != (pn.relItemDelta == ~0u ? 0u : pn.relItemDelta);
-                if (rewarded && !trapWin.empty())
+                bool rewarded = false;
+                bool blocked = false;
+                if (itemChanged && !trapWin.empty())
                     for (auto const& win : trapWin)
                         if (c.game->p1.x >= win.first && c.game->p1.x <= win.second) {
-                            rewarded = false;
+                            blocked = true;
                             break;
                         }
-                if (rewarded && c.game->p1.x > itemRewardUntilX && !c.game->isPlatformer) rewarded = false;
-                if (rewarded && !countTargets.empty() && !c.game->isPlatformer) {
+                if (itemChanged && c.game->p1.x > itemRewardUntilX && !c.game->isPlatformer) blocked = true;
+                if (itemChanged && !blocked && !countTargets.empty() && !c.game->isPlatformer) {
                     bool counted = false;
                     bool closer = false;
                     for (size_t q = 0; q < countTargets.size(); ++q) {
@@ -625,7 +636,7 @@ namespace ap::sim {
                             break;
                         }
                     }
-                    if (counted && !closer) rewarded = false;
+                    if (counted && closer) rewarded = true;
                 }
 
                 if (rewarded && !paceItems.empty() && !c.game->isPlatformer) {
@@ -643,9 +654,10 @@ namespace ap::sim {
                             ahead = true;
                             continue;
                         }
-                        float const thresholdX = std::max(it->first, 1.f);
+                        float const sx = start.p1.x;
+                        float const span = std::max(it->first - sx, 1.f);
                         float const expected =
-                                static_cast<float>(it->second) * std::clamp(c.game->p1.x / thresholdX, 0.f, 1.f);
+                                static_cast<float>(it->second) * std::clamp((c.game->p1.x - sx) / span, 0.f, 1.f);
                         if (static_cast<float>(value) > std::ceil(expected))
                             ahead = true;
                         else {
@@ -657,7 +669,7 @@ namespace ap::sim {
                 }
 
                 int movedAway = 0;
-                for (size_t q = 0; q < itemTargets.size() && q < 4; ++q) {
+                for (size_t q = 0; q < itemTargets.size() && q < kMaxItemTargets; ++q) {
                     ItemTarget const& target = itemTargets[q];
                     if (c.game->p1.x >= target.x + 60.f) continue;
                     int const d0 = pn.itemV0[q];
@@ -692,9 +704,10 @@ namespace ap::sim {
                 c.child->cost += opt.trapTouchCost;
 
             int speedMisses = 0;
-            c.child->cost += missedPortalsCost(
+            int const portalsCost = missedPortalsCost(
                     *c.game, pn.prevX, cues, opt, speedMisses,
-                    opt.outsideMiss && (c.cSpan.escR > 2 * opt.escapeGrace || c.cSpan.esc > 2 * opt.escapeGrace));
+                    opt.outsideMiss && (c.cSpan.escR > 2 * escapeGrace || c.cSpan.esc > 2 * escapeGrace));
+            c.child->cost += portalsCost;
             c.child->cost += portalPrepay(*c.game, pn.prevX, cues, opt, pn.openPortals);
             if (c.child->cost < 0) c.child->cost = 0;
             c.child->debt += speedMisses;
@@ -702,7 +715,6 @@ namespace ap::sim {
                 c.child->debtX1 = c.child->debtX0;
                 c.child->debtX0 = g_lastMissX;
             }
-            {}
             c.child->pdebt += g_portalMisses;
             if (!cues.attract.empty()) c.child->cost += attractCost(*c.game, cues);
             if (opt.flyExitCap > 0) c.child->cost += flyExitCost(*c.game, cues, opt);
@@ -727,7 +739,7 @@ namespace ap::sim {
                             atBound ? pn.nBound + 1 : (grounded ? 0 : (pn.nBound > 0 ? pn.nBound + 1 : 0));
                 } else
                     c.child->boundTicks = 0;
-                if (c.child->boundTicks > (flyMode ? 30 : 60)) c.child->cost += opt.boundCost;
+                if (c.child->boundTicks > (flyMode ? scaleTicks(30) : scaleTicks(60))) c.child->cost += opt.boundCost;
             }
             if (opt.slowMoCost > 0 && c.game->timeWarp < 0.5f) c.child->cost += opt.slowMoCost;
             for (auto const& z : clickZones)
@@ -745,7 +757,7 @@ namespace ap::sim {
                     c.child->outTicks = pn.nOut + 1;
                     bool const flying =
                             c.game->p1.isShip || c.game->p1.isBird || c.game->p1.isDart || c.game->p1.isSwing;
-                    if (c.child->outTicks == 90 && flying && opt.portalDebt) {
+                    if (c.child->outTicks == scaleTicks(90) && flying && opt.portalDebt) {
                         ++c.child->debt;
                         ++c.child->pdebt;
                         c.child->outJust = true;
@@ -756,12 +768,12 @@ namespace ap::sim {
 
             if (track.on && c.child->cost != pn.nCost)
                 if (Game const* trackedGame = track.at(tick + 1))
-                    if (makeKey(*trackedGame, qY, qV) == makeKey(*c.game, qY, qV))
+                    if (makeKey(*trackedGame, layerQY, layerQV) == makeKey(*c.game, layerQY, layerQV))
                         std::fprintf(stderr,
                                     "[track-cost] tick %d x %.0f y %.1f : +%d (press %d portals %d orbs %d attract %d "
                                     "band %d empty %d obb %d)\n",
                                     tick + 1, c.game->p1.x, c.game->p1.y, c.child->cost - pn.nCost, c.isPress ? 1 : 0,
-                                    missedPortalsCost(*c.game, pn.prevX, cues, opt, speedMisses),
+                                    portalsCost,
                                     (opt.missedOrbCost > 0 && (pn.prevRings1.n || pn.prevRings2.n))
                                             ? missedOrbsCost(*c.game, pn.prevRings1, pn.prevRings2, opt)
                                             : 0,
@@ -776,20 +788,45 @@ namespace ap::sim {
 
     // press times, key, class and lineage of the child, then merges it with an equal child of this worker
     auto SearchRun::finishChild(ExpandWorker& wk, ParentInfo& pn, int ai, ChildStep& c) -> void {
-        c.child->lastPress = c.isPress ? tick : pn.nLastPress;
+        bool const twoButtons = c.game->twoPlayerMode && c.game->isDualMode;
+        bool const press1 = c.hold && !pn.holdingBefore;
+        bool const hold2 = (c.act & 2) != 0;
+        bool const press2 = twoButtons && hold2 && !pn.holding2Before;
+        c.child->lastPress = press1 ? tick : pn.nLastPress;
         c.child->lastRelease = (pn.holdingBefore && !c.hold) ? tick : pn.nLastRelease;
+        c.child->lastPress2 = press2 ? tick : pn.nLastPress2;
+        c.child->lastRelease2 = (twoButtons && pn.holding2Before && !hold2) ? tick : pn.nLastRelease2;
 
         int const segCost = std::max(1, opt.pressCost / 2);
         if (pn.segMode && opt.preferFewInputs) {
-            if (c.isPress && tick - pn.nLastRelease < pn.minSeg)
+            if (press1 && tick - pn.nLastRelease < pn.minSeg)
                 c.child->cost += segCost;
             else if (pn.holdingBefore && !c.hold && tick - pn.nLastPress < pn.minSeg)
                 c.child->cost += segCost;
+        } else if (opt.preferFewInputs && currentRung == 0) {
+            int const microTicks = scaleTicks(1);
+            if (press1 && tick - pn.nLastRelease <= microTicks)
+                c.child->cost += segCost;
+            else if (pn.holdingBefore && !c.hold && tick - pn.nLastPress <= microTicks)
+                c.child->cost += segCost;
+            if (twoButtons) {
+                if (press2 && tick - pn.nLastRelease2 <= microTicks)
+                    c.child->cost += segCost;
+                else if (pn.holding2Before && !hold2 && tick - pn.nLastPress2 <= microTicks)
+                    c.child->cost += segCost;
+            }
         }
         {
-            bool const ringNow = c.game->p1.touchedRing || c.game->p1.touchedCustomRing ||
-                                (c.game->isDualMode && (c.game->p2.touchedRing || c.game->p2.touchedCustomRing));
-            c.child->ringSincePress = c.isPress ? ringNow : (pn.nRing || ringNow);
+            bool const ringNow1 = c.game->p1.touchedRing || c.game->p1.touchedCustomRing;
+            bool const ringNow2 = c.game->isDualMode && (c.game->p2.touchedRing || c.game->p2.touchedCustomRing);
+            if (twoButtons) {
+                c.child->ringSincePress = press1 ? ringNow1 : (pn.nRing || ringNow1);
+                c.child->ringSincePress2 = press2 ? ringNow2 : (pn.nRing2 || ringNow2);
+            } else {
+                bool const ringNow = ringNow1 || ringNow2;
+                c.child->ringSincePress = c.isPress ? ringNow : (pn.nRing || ringNow);
+                c.child->ringSincePress2 = false;
+            }
         }
 
         c.child->key = makeKey(*c.game, layerQY, layerQV);

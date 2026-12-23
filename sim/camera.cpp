@@ -298,8 +298,9 @@ namespace ap::sim {
                 camera.p18[1],    camera.p19[0],     camera.p19[1],     camera.p20[0],   camera.p20[1],
                 camera.p21[0],    camera.p21[1],     camera.p22[0],     camera.p22[1],   camera.p23[0],
                 camera.p23[1],    camera.p24[0],     camera.p24[1],     camera.gp26[0],  camera.gp26[1],
-                camera.gp27[0],   camera.gp27[1],    camera.gp28[0],    camera.gp28[1],  camera.ease32[0],
-                camera.ease32[1], camera.exitTimer,  camera.easing,     camera.padding,  camera.dualProg};
+                camera.gp27[0],   camera.gp27[1],    camera.gp28[0],    camera.gp28[1],  camera.u30[0],
+                camera.u30[1],    camera.ease32[0],  camera.ease32[1],  camera.exitTimer, camera.easing,
+                camera.padding,   camera.dualProg,   camera.centerY};
         for (float f : fields) h = mix(h, bits(f));
         h = mix(h, static_cast<uint64_t>(static_cast<uint32_t>(camera.gpX)) | (static_cast<uint64_t>(static_cast<uint32_t>(camera.gpY)) << 32));
         h = mix(h, static_cast<uint64_t>(camera.gpLockX) | (static_cast<uint64_t>(camera.gpLockY) << 1) |
@@ -346,21 +347,20 @@ namespace ap::sim {
         float rawMinX = kNoEdge;
         float topY;
         float minY;
-        if (camera.edge[1] >= 1) {
-            groupPos(g, camera.edge[1], edgeX, edgeY);
+        if (camera.edge[1] >= 1 && groupPos(g, camera.edge[1], edgeX, edgeY)) {
             maxX = edgeX - viewWidth;
         }
-        if (camera.edge[0] >= 1) {
-            groupPos(g, camera.edge[0], edgeX, edgeY);
+        if (camera.edge[0] >= 1 && groupPos(g, camera.edge[0], edgeX, edgeY)) {
             rawMinX = edgeX;
         }
-        if (camera.edge[2] >= 1) {
-            groupPos(g, camera.edge[2], edgeX, edgeY);
+        if (camera.edge[2] >= 1 && groupPos(g, camera.edge[2], edgeX, edgeY)) {
             topY = edgeY;
         } else
             topY = g.maxGameplayY - 150.f;
-        groupPos(g, camera.edge[3], edgeX, edgeY);
-        minY = (0.f <= edgeY) ? edgeY : 0.f;
+        if (camera.edge[3] >= 1 && groupPos(g, camera.edge[3], edgeX, edgeY))
+            minY = (0.f <= edgeY) ? edgeY : 0.f;
+        else
+            minY = 0.f;
         float hasMin[2] = {static_cast<float>(camera.edge[0]), static_cast<float>(camera.edge[3])};
         float hasMax[2] = {static_cast<float>(camera.edge[1]), static_cast<float>(camera.edge[2])};
         if (world.hasEndPortal) {

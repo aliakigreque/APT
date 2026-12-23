@@ -1,4 +1,4 @@
-// Simulates the GD 2.2081 triggers, transcribed from GJBaseGameLayer, GJEffectManager and GroupCommandObject2.
+// Simulates the GD 2.2091 triggers, transcribed from GJBaseGameLayer, GJEffectManager and GroupCommandObject2.
 // This file has the easing curves, the constructors of the trigger state and the list of supported triggers; the
 // other triggers_*.cpp files each handle one family of triggers or one stage of a step.
 
@@ -569,7 +569,6 @@ namespace ap::sim {
         case 3016:
             return o.ext >= 0 ? nullptr : "advanced follow (old export: export the level again)";
         case 3022:
-            if (o.tpRedirectDash) return "teleport with dash redirection";
             return nullptr;
         case 3033:
             return o.ext >= 0 ? nullptr : "keyframe (old export: export the level again)";

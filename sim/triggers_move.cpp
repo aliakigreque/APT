@@ -994,7 +994,7 @@ namespace ap::sim {
                             }
                         } else
                             e.first = 0;
-                        float const t = elapsed / dur;
+                        float const t = dur <= 0.f ? 1.f : elapsed / dur;
                         float const ePrev = e.eased;
                         float eased = easedValue(t, trigObj.easing, trigObj.easingRate);
                         if (eased == 1.f && dt < left)
@@ -1175,7 +1175,8 @@ namespace ap::sim {
         auto MoveStep::applyFollows() -> void {
             {
                 struct FNode {
-                    int key, target, center;
+                    uint64_t key;
+                    int target, center;
                     double mx, my;
                     bool finish;
                 };
@@ -1183,7 +1184,8 @@ namespace ap::sim {
                 fnodes.clear();
                 for (auto const& c : T->r().M().cmds) {
                     if (c.type != CmdType::Follow || c.disabled) continue;
-                    int const key = c.target * 1000 + c.center;
+                    uint64_t const key = (static_cast<uint64_t>(static_cast<uint32_t>(c.target)) << 32) |
+                                         static_cast<uint32_t>(c.center);
                     FNode* node = nullptr;
                     for (auto& f : fnodes) {
                         if (f.key == key) {

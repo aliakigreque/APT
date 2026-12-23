@@ -8,6 +8,7 @@ project(AutoPathingTool VERSION 1.1.0)
 add_library(${PROJECT_NAME} SHARED
     src/main.cpp
     src/settings.cpp
+    src/tps_bypass.cpp
     src/log.cpp
     src/player_state.cpp
     src/macro.cpp
@@ -24,6 +25,7 @@ add_library(${PROJECT_NAME} SHARED
     sim/slopes.cpp
     sim/world.cpp
     sim/recording.cpp
+    sim/robust.cpp
     sim/search.cpp
     sim/search_backoff.cpp
     sim/search_causes.cpp

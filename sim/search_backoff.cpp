@@ -21,7 +21,7 @@ namespace ap::sim {
             {
                 deadEndsHere = 0;
                 for (auto& e : deadEndsAt)
-                    if (std::abs(e.first - tick) <= 48) deadEndsHere = ++e.second;
+                    if (std::abs(e.first - tick) <= scaleTicks(48)) deadEndsHere = ++e.second;
                 if (deadEndsHere == 0) {
                     deadEndsAt.emplace_back(tick, 1);
                     deadEndsHere = 1;
@@ -57,7 +57,7 @@ namespace ap::sim {
                     std::fprintf(stderr, "[loop] tick %d (x~%.0f) : dead end on the teleports that send the player back ; " "they are allowed again\n", tick, lastLiveX);
             }
         }
-        if (revisitOn && tick - lastRevisitKillTick <= kFourSeconds) {
+        if (revisitOn && tick - lastRevisitKillTick <= fourSeconds) {
             bool covered = false;
             for (auto const& z : revisitOk)
                 if (lastRevisitX >= z.first && lastRevisitX <= z.second) {
@@ -73,7 +73,7 @@ namespace ap::sim {
                             tick, lastLiveX, lastRevisitX);
             }
         }
-        if (tick - lastFlyKillTick <= 1440) {
+        if (tick - lastFlyKillTick <= scaleTicks(1440)) {
             bool covered = false;
             bool widened = false;
             for (auto& z : flyOkZones)
@@ -94,7 +94,7 @@ namespace ap::sim {
                     std::fprintf(stderr, "[fly] tick %d (x~%.0f) : dead end after \"two missed exits\" kills (x~%.0f) ; rule relaxed from x %.0f to %.0f\n", tick, lastLiveX, lastFlyKillX, flyOkZones.back().first, flyOkZones.back().second);
             }
         }
-        if (tick - lastEscKillTick <= 480) {
+        if (tick - lastEscKillTick <= scaleTicks(480)) {
             bool covered = false;
             for (auto const& z : escOkZones)
                 if (lastEscKillX >= z.first && lastEscKillX <= z.second && lastLiveX <= z.second) {
@@ -107,7 +107,7 @@ namespace ap::sim {
                     std::fprintf(stderr, "[structure] tick %d (x~%.0f) : dead end after \"structure exit\" kills (x~%.0f) ; rule relaxed from x %.0f to %.0f\n", tick, lastLiveX, lastEscKillX, escOkZones.back().first, escOkZones.back().second);
             }
         }
-        if (tick - lastAwayKillTick <= 480 && cues.presence.ok()) {
+        if (tick - lastAwayKillTick <= scaleTicks(480) && cues.presence.ok()) {
             bool covered = false;
             bool extended = false;
             bool chained = false;
@@ -278,7 +278,7 @@ namespace ap::sim {
                         }
                     }
                 size_t const before = soft.size();
-                while (!soft.empty() && soft.back().tick > loopStart - 240) {
+                while (!soft.empty() && soft.back().tick > loopStart - scaleTicks(240)) {
                     soft.pop_back();
                     ++res.stats.softRestarts;
                 }
@@ -318,7 +318,7 @@ namespace ap::sim {
                         std::fprintf(stderr, "[trap] tick %d (x~%.0f) : the learned corridor (from x %.0f) kills everything as soon as it is entered ; given up\n", tick, lastLiveX, corr.xStart);
                 }
             int const best = live.empty() ? -1 : bestOf(false);
-            if (!loopImpasse && opt.stuckKill > 0 && nStuckD > 0 && nStuckD * 2 >= nDead && trapCorr.size() < 8 &&
+            if (!loopImpasse && stuckKill > 0 && nStuckD > 0 && nStuckD * 2 >= nDead && trapCorr.size() < 8 &&
                 best >= 0 && live[static_cast<size_t>(best)]->g && !start.world->platformer) {
                 Game const& bestGame = *live[static_cast<size_t>(best)]->g;
                 size_t hardIdx = hard.size() - 1;
@@ -328,7 +328,7 @@ namespace ap::sim {
                     float const y = hard[hardIdx].g.p1.y;
                     ymin = std::min(ymin, y);
                     ymax = std::max(ymax, y);
-                    if (ymax - ymin > kTrapFloorChange || tick - hard[hardIdx].tick > 14400) break;
+                    if (ymax - ymin > kTrapFloorChange || tick - hard[hardIdx].tick > scaleTicks(14400)) break;
                     --hardIdx;
                 }
                 std::vector<uint8_t> acts(
@@ -368,7 +368,7 @@ namespace ap::sim {
                         }
                     }
                     if (corrStart == path.size()) {
-                        int const tMin = tick - opt.stuckKill - 240;
+                        int const tMin = tick - stuckKill - scaleTicks(240);
                         corrStart = 0;
                         while (corrStart < path.size() && path[corrStart].t < tMin) ++corrStart;
                     }
@@ -406,8 +406,8 @@ namespace ap::sim {
                         corr.startTick = path[corrStart].t;
                         corr.xStart = path[corrStart].x;
                         if (debugOptions().check)
-                            std::fprintf(stderr, "[trap] tick %d (x~%.0f) : trap with no way out ; corridor learned from x %.0f (tick %d, y %.0f) to x %.0f - a lineage entering it dies ; restart from before tick %d\n", tick, lastLiveX, corr.xStart, corr.startTick, path[corrStart].y, xmax, corr.startTick - 240);
-                        popBeforeTick = corr.startTick - 240;
+                            std::fprintf(stderr, "[trap] tick %d (x~%.0f) : trap with no way out ; corridor learned from x %.0f (tick %d, y %.0f) to x %.0f - a lineage entering it dies ; restart from before tick %d\n", tick, lastLiveX, corr.xStart, corr.startTick, path[corrStart].y, xmax, corr.startTick - scaleTicks(240));
+                        popBeforeTick = corr.startTick - scaleTicks(240);
                         trapSoftFrom = corr.startTick;
                         trapCorr.push_back(std::move(corr));
                         trapImpasse = true;
@@ -421,19 +421,19 @@ namespace ap::sim {
     // keeps the furthest path; in live mode, a dead end just after the beam was reduced retries at the nominal beam first
     auto SearchRun::retryNominalBeam() -> Flow {
         if (static_cast<size_t>(tick - res.startTick) + 1 > furthest.size()) furthest = pathTo(bestOf(false));
-        if (opt.playedTicks && lastReducedTick >= tick - 240 && tick >= noReduceUntil && !trapImpasse) {
+        if (opt.playedTicks && lastReducedTick >= tick - scaleTicks(240) && tick >= noReduceUntil && !trapImpasse) {
             bool tried = false;
             for (int spot : nominalSpots)
-                if (std::abs(spot - tick) <= 48) {
+                if (std::abs(spot - tick) <= scaleTicks(48)) {
                     tried = true;
                     break;
                 }
             if (!tried) {
                 nominalSpots.push_back(tick);
-                noReduceUntil = tick + 480;
+                noReduceUntil = tick + scaleTicks(480);
                 if (debugOptions().check)
                     std::fprintf(stderr, "[live] tick %d (x~%.0f) : dead end under a reduced beam ; back to the normal beam\n", tick, lastLiveX);
-                while (!soft.empty() && soft.back().tick > tick - 240) {
+                while (!soft.empty() && soft.back().tick > tick - scaleTicks(240)) {
                     soft.pop_back();
                     ++res.stats.softRestarts;
                 }
@@ -462,13 +462,13 @@ namespace ap::sim {
             popStreak = 0;
             fromStart = false;
             lastPopRestartTick = std::numeric_limits<int>::max();
-            impasseRecord = popBeforeTick + 240;
+            impasseRecord = popBeforeTick + scaleTicks(240);
         } else {
-            if (tick > impasseRecord + 48) {
+            if (tick > impasseRecord + scaleTicks(48)) {
                 popStreak = 0;
                 fromStart = false;
                 lastPopRestartTick = std::numeric_limits<int>::max();
-            } else if (fromStart && tick < impasseRecord - 48 && earlierFromStart < 3) {
+            } else if (fromStart && tick < impasseRecord - scaleTicks(48) && earlierFromStart < 3) {
                 ++earlierFromStart;
                 popStreak = 0;
                 fromStart = false;
@@ -597,10 +597,10 @@ namespace ap::sim {
                     if (group > 0 && std::find(killerGroups.begin(), killerGroups.end(), group) == killerGroups.end())
                         killerGroups.push_back(group);
             }
-            if (!killerGroups.empty() && itemTargets.size() < 4) {
+            if (!killerGroups.empty() && itemTargets.size() < kMaxItemTargets) {
                 float tMinX = 1e30f;
                 for (ItemTarget const& target : itemTargetsFor(w, bestGame, causeIx, killerGroups, frontX)) {
-                    if (itemTargets.size() >= 4) break;
+                    if (itemTargets.size() >= kMaxItemTargets) break;
                     if (std::any_of(itemTargets.begin(), itemTargets.end(), [&](ItemTarget const& known) {
                             return known.idx == target.idx ||
                                     (known.item == target.item && known.count == target.count &&
@@ -785,7 +785,7 @@ namespace ap::sim {
                 if (u == kStallKiller) ++nStall;
             }
         for (auto& choice : deadChoices) {
-            if (choice.off || tick < choice.tick - kStallKeep || tick > choice.tick + 600) continue;
+            if (choice.off || tick < choice.tick - stallKeep || tick > choice.tick + scaleTicks(600)) continue;
             if (++choice.fails < kChoiceTries) continue;
             choice.off = true;
             if (dbg)
@@ -803,7 +803,7 @@ namespace ap::sim {
         for (size_t k = 0; k < hard.size(); ++k) {
             if (hard[k].tick >= cdFrom) break;
             hardIdx = k;
-            if (hard[k].tick >= cdFrom - kStallKeep) break;
+            if (hard[k].tick >= cdFrom - stallKeep) break;
         }
         std::vector<uint8_t> acts(inputs.begin() + static_cast<long>(std::min(hard[hardIdx].inputsLen, inputs.size())), inputs.end());
         {
@@ -873,9 +873,9 @@ namespace ap::sim {
         }
         if (dbg)
             std::fprintf(stderr, "[choice] tick %d : stalemate (controls off since tick %d, %zu of %zu states) ; toggle orb uid %d (x %.0f y %.0f, used at tick %d, group %d) and %zu orb(s) of the same group lead to it - a lineage using one is dropped ; restart from before tick %d\n",
-                        tick, cdFrom, nStall, nDead, picked.uid, picked.x, picked.y, take.tick, choice.group, choice.orbs.size() - 1, take.tick - 240);
+                        tick, cdFrom, nStall, nDead, picked.uid, picked.x, picked.y, take.tick, choice.group, choice.orbs.size() - 1, take.tick - scaleTicks(240));
         deadChoices.push_back(std::move(choice));
-        int const before = take.tick - 240;
+        int const before = take.tick - scaleTicks(240);
         while (!soft.empty() && soft.back().tick > before) {
             soft.pop_back();
             ++res.stats.softRestarts;
@@ -930,13 +930,14 @@ namespace ap::sim {
         if (avoidTouches.size() >= static_cast<size_t>(kMaxAvoidTouches)) return Flow::Next;
         Game const& bestGame = *live[0]->g;
         causeIx.build(w);
+        int const maxG = static_cast<int>(causeIx.byTarget.size());
         std::vector<short> killerGroups;
         for (auto const& e : hist) {
             if (e.first <= 0 || e.second * 10 < total) continue;
             int const killerIdx = w.indexOfUid(e.first);
             if (killerIdx < 0) continue;
             for (short group : w.objs[static_cast<size_t>(killerIdx)].groups)
-                if (group > 0 && group < 10000 && std::find(killerGroups.begin(), killerGroups.end(), group) == killerGroups.end())
+                if (group > 0 && group < maxG && std::find(killerGroups.begin(), killerGroups.end(), group) == killerGroups.end())
                     killerGroups.push_back(group);
         }
         std::vector<int> found;
@@ -953,7 +954,7 @@ namespace ap::sim {
             }
             if (!o.spawnTriggered) return;
             for (short group : o.groups) {
-                if (group <= 0 || group >= 10000) continue;
+                if (group <= 0 || group >= maxG) continue;
                 for (int s : causeIx.byTarget[static_cast<size_t>(group)]) {
                     Obj const& spawner = w.objs[static_cast<size_t>(s)];
                     if (spawner.id == ObjId::SpawnTrigger && spawner.cls == 1) self(self, s, depth + 1);
@@ -1231,7 +1232,7 @@ namespace ap::sim {
         kRungs = ladder;
         rungOf = nullptr;
         for (auto& e : spotRungs)
-            if (std::abs(e.first - tick) <= 48) {
+            if (std::abs(e.first - tick) <= scaleTicks(48)) {
                 rungOf = &e.second;
                 break;
             }
@@ -1321,7 +1322,7 @@ namespace ap::sim {
                             restartAt = it->tick;
                             break;
                         }
-                if (tick - restartAt >= std::min(rung.back, 240) / 2) break;
+                if (tick - restartAt >= std::min(rung.back, scaleTicks(240)) / 2) break;
                 if (hardTick <= res.startTick) break;
                 if (debugOptions().check)
                     std::fprintf(stderr, "[live] tick %d : rung %d skipped (restart at tick %d, %d ticks before the dead end : published prefix)\n", tick, *rungOf, restartAt, tick - restartAt);
@@ -1335,11 +1336,11 @@ namespace ap::sim {
         if (*rungOf >= kNRungs && opt.playedTicks && !loopImpasse) {
             bool tried = false;
             for (int spot : liveRetrySpots)
-                if (std::abs(spot - tick) <= 48) tried = true;
+                if (std::abs(spot - tick) <= scaleTicks(48)) tried = true;
             if (!tried) {
                 liveRetrySpots.push_back(tick);
                 int const played = opt.playedTicks->load(std::memory_order_relaxed);
-                int const popped = retractUnplayed(std::max(played + kFixedAhead, tick - 720), played);
+                int const popped = retractUnplayed(std::max(played + fixedAhead, tick - scaleTicks(720)), played);
                 if (popped > 0) {
                     *rungOf = 0;
                     if (debugOptions().check)
@@ -1356,6 +1357,7 @@ namespace ap::sim {
     auto SearchRun::widenAndRestart() -> Flow {
         if (*rungOf < kNRungs) {
             Rung const rung = kRungs[*rungOf];
+            currentRung = *rungOf;
             gapNow = gapForRung(*rungOf);
 
             if (*rungOf >= 1) {
@@ -1474,7 +1476,7 @@ namespace ap::sim {
                                 tick, lastLiveX);
                 if (canLearn && !undone && !ruledOut) {
                     size_t hardIdx = hard.size() - 1;
-                    while (hardIdx > 0 && tick - hard[hardIdx - 1].tick <= 14400) --hardIdx;
+                    while (hardIdx > 0 && tick - hard[hardIdx - 1].tick <= scaleTicks(14400)) --hardIdx;
                     std::vector<uint8_t> acts(
                             inputs.begin() + static_cast<long>(std::min(hard[hardIdx].inputsLen, inputs.size())),
                             inputs.end());
@@ -1568,7 +1570,7 @@ namespace ap::sim {
                             deadPortals.push_back(DeadPortal{o.uid, take.idx, o.rect.midX(), take.tick, false, 0, lastLiveX, false});
                         ++deadLearns;
                         learnedDead = true;
-                        popBeforeTick = take.tick - 240;
+                        popBeforeTick = take.tick - scaleTicks(240);
                         popStreak = 0;
                         fromStart = false;
                         lastPopRestartTick = std::numeric_limits<int>::max();
@@ -1577,7 +1579,7 @@ namespace ap::sim {
                                     stderr,
                                     "[maze] tick %d (x~%.0f) : portal uid %d (x %.0f y %.0f, taken at tick %d) leads "
                                     "to a dead end - a lineage taking it dies ; restart from before tick %d\n",
-                                    tick, lastLiveX, o.uid, o.x, o.y, take.tick, take.tick - 240);
+                                    tick, lastLiveX, o.uid, o.x, o.y, take.tick, take.tick - scaleTicks(240));
                     }
                 }
                 if (!learnedDead && !deadPortals.empty()) {
@@ -1651,6 +1653,7 @@ namespace ap::sim {
             qY = opt.quantY;
             qV = opt.quantV;
             gapNow = opt.minPressGap;
+            currentRung = 0;
         }
         return Flow::Next;
     }
@@ -1672,7 +1675,6 @@ namespace ap::sim {
         lastPublishCheck = tick;
         lastSoft = tick;
         return Flow::Continue;
-        return Flow::Next;
     }
 
     // true if the toggle orb is part of a learned dead choice

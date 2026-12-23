@@ -566,6 +566,7 @@ namespace ap::sim {
             for (int i = 0; i < 28; ++i) v[i] = inst.v[i];
             float const range = static_cast<float>(static_cast<int>(v[1] + v[0] + v[2] + v[3]));
             float const minMod = std::fabs(v[5]) <= std::fabs(v[4]) ? v[5] : v[4];
+            if (minMod == 0.f) return false;
             float const reach = (1.f / std::fabs(minMod)) * range;
             int cellX0 = World::cellOfF(centerX - reach);
             int cellX1 = World::cellOfF(centerX + reach);
@@ -728,13 +729,19 @@ namespace ap::sim {
                     }
                     float const range = static_cast<float>(static_cast<int>(v[1] + v[0] + v[2] + v[3]));
                     float const minMod = std::fabs(v[5]) <= std::fabs(v[4]) ? v[5] : v[4];
-                    float const reach = (1.f / std::fabs(minMod)) * range;
-                    int cellX0 = World::cellOfF(centerX - reach);
-                    int cellX1 = World::cellOfF(centerX + reach);
-                    int cellY0 = w->cellYOfF(centerY - reach);
-                    int cellY1 = w->cellYOfF(centerY + reach);
                     int const maxCellX = World::cellOfF(1e7f);
                     int const maxCellY = w->cellYOfF(1e7f);
+                    int cellX0 = 0;
+                    int cellX1 = maxCellX;
+                    int cellY0 = 0;
+                    int cellY1 = maxCellY;
+                    if (minMod != 0.f) {
+                        float const reach = (1.f / std::fabs(minMod)) * range;
+                        cellX0 = World::cellOfF(centerX - reach);
+                        cellX1 = World::cellOfF(centerX + reach);
+                        cellY0 = w->cellYOfF(centerY - reach);
+                        cellY1 = w->cellYOfF(centerY + reach);
+                    }
                     if (def.dirType == 1) {
                         cellY0 = 0;
                         cellY1 = maxCellY;

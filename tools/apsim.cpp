@@ -9,6 +9,7 @@
 #include "../sim/gd.hpp"
 #include "../sim/recording.hpp"
 #include "../sim/search.hpp"
+#include "../sim/search_internal.hpp"
 #include "../sim/robust.hpp"
 
 #include <chrono>
@@ -518,6 +519,7 @@ namespace {
         bool spawnsFirst = true;
         bool verbose = false;
         bool keepGoing = false;
+        double tpsArg = -1.0;
         for (int i = 4; i < argc; ++i) {
             if (!std::strcmp(argv[i], "--max") && i + 1 < argc)
                 maxDiffs = std::atoi(argv[++i]);
@@ -536,6 +538,8 @@ namespace {
                 watchUid = std::atoi(argv[++i]);
             else if (!std::strcmp(argv[i], "--until") && i + 1 < argc)
                 untilTick = std::atoi(argv[++i]);
+            else if (!std::strcmp(argv[i], "--tps") && i + 1 < argc)
+                tpsArg = std::atof(argv[++i]);
             else if (!std::strcmp(argv[i], "--rngfree"))
                 rngFree = true;
             else if (!std::strcmp(argv[i], "--spawnsfirst"))
@@ -583,6 +587,10 @@ namespace {
         } else {
             applyFrames(rec, w);
         }
+        double const useTps = (tpsArg > 0.0) ? tpsArg : (rec.tps > 0.0 ? rec.tps : 240.0);
+        w.setTps(useTps);
+        if (w.tps != 240.0)
+            std::printf("tps : %.4f (%s)\n", w.tps, tpsArg > 0.0 ? "override" : "recording");
         if (w.startLastMaxPortalY < 0.f) w.startLastMaxPortalY = 0.f;
         Timeline tl;
         timelineFromRecording(rec, w, tl, tlOffset);
@@ -786,17 +794,18 @@ namespace {
                 std::printf("tick %d : collision trace (player x=%.3f y=%.3f yv=%.4f rot=%.2f mode=%c)\n", cur.t,
                             g.p1.x, g.p1.y, g.p1.yVelocity, g.p1.rotation, modeChar(g.p1));
             if (splits > 0) {
+                float const halfDt = w.stepScaleF() * 0.5f;
                 stepTick(g, curHeld);
                 for (int sidx = 0; sidx < splits; ++sidx) {
-                    stepTickDt(g, curHeld, 0.125f, true);
-                    stepTickDt(g, (sidx == splits - 1) ? button : curHeld, 0.125f, true);
+                    stepTickDt(g, curHeld, halfDt, true);
+                    stepTickDt(g, (sidx == splits - 1) ? button : curHeld, halfDt, true);
                 }
                 ++splitSteps;
             } else {
                 stepTick(g, button);
             }
             if (spawnsFirst && !g.died && !g.completed)
-                stepPre(g, 0.25f * (g.timeWarp < 1.f ? g.timeWarp : 1.f), false);
+                stepPre(g, w.stepScaleF() * (g.timeWarp < 1.f ? g.timeWarp : 1.f), false);
             g_trace = false;
             compareObjects(g, tl, next.t, objCmp);
             if (next.hasRng && next.p == 1 && g.rng != next.rng) {
@@ -1140,6 +1149,7 @@ namespace {
         int prefixTicks = 0;
         double liveRate = 0;
         int legacyCadence = 0;
+        double tpsArg = -1.0;
         for (int i = 3; i < argc; ++i) {
             if (!std::strcmp(argv[i], "--rec") && i + 1 < argc)
                 recPath = argv[++i];
@@ -1211,6 +1221,10 @@ namespace {
                 opt.horizonTicks = std::atoi(argv[++i]);
             else if (!std::strcmp(argv[i], "--lag") && i + 1 < argc)
                 opt.commitLag = std::atoi(argv[++i]);
+            else if (!std::strcmp(argv[i], "--tps") && i + 1 < argc)
+                tpsArg = std::atof(argv[++i]);
+            else if (!std::strcmp(argv[i], "--center-clicks"))
+                opt.centerClicks = true;
             else if (!std::strcmp(argv[i], "--nofragile")) {
                 opt.fragileCost = 0;
                 opt.fragileObbCost = 0;
@@ -1241,6 +1255,13 @@ namespace {
             timelineFromRecording(rec, w, tl, 1);
         }
         applyModFrames(w, legacyCadence);
+        if (tpsArg > 0.0) {
+            w.setTps(tpsArg);
+            opt.tps = w.tps;
+            std::printf("tps : %.4f\n", w.tps);
+        } else {
+            opt.tps = w.tps;
+        }
         if (ctxRec || fromRec) {
             Recording ctxRecording;
             if (loadRecording(ctxRec ? ctxRec : fromRec, ctxRecording, &err)) applyAttemptContext(ctxRecording, w);
@@ -1273,10 +1294,11 @@ namespace {
                 int const splits = gap > 2 ? (gap - 2) / 2 : 0;
                 bool const button = fromRecording.rows[i + 1].pressed();
                 if (splits > 0) {
+                    float const halfDt = w.stepScaleF() * 0.5f;
                     stepTick(g, fromRecording.rows[i].pressed());
                     for (int k = 0; k < splits; ++k) {
-                        stepTickDt(g, fromRecording.rows[i].pressed(), 0.125f, true);
-                        stepTickDt(g, (k == splits - 1) ? button : fromRecording.rows[i].pressed(), 0.125f, true);
+                        stepTickDt(g, fromRecording.rows[i].pressed(), halfDt, true);
+                        stepTickDt(g, (k == splits - 1) ? button : fromRecording.rows[i].pressed(), halfDt, true);
                     }
                 } else {
                     stepTick(g, button);
@@ -1361,7 +1383,8 @@ namespace {
                         modeChar(g.p1), g.died);
         }
         std::printf("level %s : %zu objects, length %.1f (about %d ticks), start (%.1f, %.1f)\n", w.levelName.c_str(),
-                    w.objs.size(), w.length, static_cast<int>((w.length - 300.f) / 1.29825f), g.p1.x, g.p1.y);
+                    w.objs.size(), w.length,
+                    static_cast<int>((w.length - 300.f) / (1.29825f * static_cast<float>(240.0 / w.tps))), g.p1.x, g.p1.y);
 
         std::atomic<int> played{0};
         std::atomic<int> playedAbs{0};
@@ -1520,7 +1543,7 @@ namespace {
                                 std::sscanf(env, "%lf,%lf", &slowSecs, &slowRate);
                         }
                         double const elapsed = std::chrono::duration<double>(now - liveT0).count();
-                        tickAcc += dt * 240.0 * (elapsed < slowSecs ? slowRate : liveRate);
+                        tickAcc += dt * w.tps * (elapsed < slowSecs ? slowRate : liveRate);
                     }
                     int const steps = static_cast<int>(tickAcc);
                     tickAcc -= steps;
@@ -2239,6 +2262,7 @@ namespace {
         Recording rec;
         Timeline tl;
         int legacyCadence = 0;
+        double tpsArg = -1.0;
         for (int i = 4; i < argc; ++i) {
             if (!std::strcmp(argv[i], "--rec") && i + 1 < argc) {
                 if (!loadRecording(argv[++i], rec, &err)) {
@@ -2248,6 +2272,8 @@ namespace {
                 timelineFromRecording(rec, w, tl, 1);
             } else if (!std::strcmp(argv[i], "--cadence") && i + 1 < argc)
                 legacyCadence = std::max(1, std::atoi(argv[++i]));
+            else if (!std::strcmp(argv[i], "--tps") && i + 1 < argc)
+                tpsArg = std::atof(argv[++i]);
             else if (!std::strcmp(argv[i], "--from") && i + 1 < argc)
                 from = std::atoi(argv[++i]);
             else if (!std::strcmp(argv[i], "--to") && i + 1 < argc)
@@ -2259,6 +2285,7 @@ namespace {
                 traceTick = std::atoi(argv[++i]);
         }
         applyModFrames(w, legacyCadence);
+        if (tpsArg > 0.0) w.setTps(tpsArg);
         Game g;
         setupGame(g, w);
         if (hasFlag(argc, argv, "--noclip")) g.noclip = true;
@@ -2312,8 +2339,9 @@ namespace {
             if (static_cast<int>(i) == halfTick) {
                 uint8_t const prev =
                         static_cast<uint8_t>(i > 0 && line[i - 1] >= '0' && line[i - 1] <= '3' ? line[i - 1] - '0' : 0);
-                stepTickDt(g, prev, 0.125f, true);
-                stepTickDt(g, b, 0.125f, true);
+                float const halfDt = w.stepScaleF() * 0.5f;
+                stepTickDt(g, prev, halfDt, true);
+                stepTickDt(g, b, halfDt, true);
             } else {
                 stepTick(g, b);
             }
@@ -2664,6 +2692,7 @@ namespace {
         RobustOptions robustOpt;
         robustOpt.apply = false;
         std::string out;
+        double tpsArg = -1.0;
         for (int i = 4; i < argc; ++i) {
             if (!std::strcmp(argv[i], "--apply"))
                 robustOpt.apply = true;
@@ -2671,7 +2700,10 @@ namespace {
                 out = argv[++i];
             else if (!std::strcmp(argv[i], "--shift") && i + 1 < argc)
                 robustOpt.maxShift = std::atoi(argv[++i]);
+            else if (!std::strcmp(argv[i], "--tps") && i + 1 < argc)
+                tpsArg = std::atof(argv[++i]);
         }
+        if (tpsArg > 0.0) w.setTps(tpsArg);
         Game g;
         setupGame(g, w);
         auto t0 = std::chrono::steady_clock::now();
@@ -2709,21 +2741,33 @@ namespace {
             return 1;
         }
         applyEnvContext(w);
-        long total = argc > 3 ? std::atol(argv[3]) : 2000000;
+        double tpsArg = -1.0;
+        std::vector<char const*> posArgs;
+        for (int i = 3; i < argc; ++i) {
+            if (!std::strcmp(argv[i], "--tps") && i + 1 < argc)
+                tpsArg = std::atof(argv[++i]);
+            else if (!std::strcmp(argv[i], "--noclip"))
+                continue;
+            else
+                posArgs.push_back(argv[i]);
+        }
+        if (tpsArg > 0.0) w.setTps(tpsArg);
+        long total = !posArgs.empty() ? std::atol(posArgs[0]) : 2000000;
         Game g;
         setupGame(g, w);
-        if (argc > 5) {
+        if (posArgs.size() > 2) {
             Recording ctxRecording;
-            if (loadRecording(argv[5], ctxRecording, &err)) {
+            if (loadRecording(posArgs[2], ctxRecording, &err)) {
                 applyAttemptContext(ctxRecording, w);
+                if (tpsArg > 0.0) w.setTps(tpsArg);
                 setupGame(g, w);
             }
         }
         if (hasFlag(argc, argv, "--noclip")) g.noclip = true;
 
-        if (argc > 4) {
+        if (posArgs.size() > 1) {
             std::vector<uint8_t> mac;
-            FILE* fp = std::fopen(argv[4], "r");
+            FILE* fp = std::fopen(posArgs[1], "r");
             int ch;
             while (fp && (ch = std::fgetc(fp)) != EOF)
                 if (ch >= '0' && ch <= '3') mac.push_back(static_cast<uint8_t>(ch - '0'));
@@ -2953,7 +2997,733 @@ namespace {
 
 // reads the command and runs it
 namespace {
-    // "apsim test": runs every self test on the handmade levels (synth, synthcore, synthmove, synthslope); exits
+    // "apsim synthw2": deterministic unit tests for TPS scaling, Wave 1 trigger fixes,
+    // search key/class/diversity fixes, 2P independent cooldowns, gap=1 backoff, and robustifyPlan strict validation
+    int cmdSynthW2() {
+        Checks check;
+
+        // 1. TPS parameterization (60, 120, 240, 480, 1000, 143.98)
+        {
+            double const rates[] = {60.0, 120.0, 240.0, 480.0, 1000.0, 143.98};
+            auto runAirStep = [](double tps, int speedIdx, int nTicks, float& dx1, double& dyv1, double& levelTime) {
+                World w;
+                w.levelName = "tps_test";
+                w.length = 5000.f;
+                w.maxGameplayY = 2400.f;
+                w.startX = 0.f;
+                w.startY = 1285.f;
+                w.startSpeed = speedIdx;
+                w.setTps(tps);
+                w.build();
+                Game g;
+                setupGame(g, w);
+                float const x0 = g.p1.x;
+                double const yv0 = g.p1.yVelocity;
+                stepTick(g, 0);
+                dx1 = g.p1.x - x0;
+                dyv1 = g.p1.yVelocity - yv0;
+                for (int i = 1; i < nTicks; ++i) stepTick(g, 0);
+                levelTime = g.levelTime;
+            };
+            float dx240 = 0.f;
+            double dyv240 = 0.0;
+            double lt240 = 0.0;
+            runAirStep(240.0, 1, 240, dx240, dyv240, lt240);
+            World wDefault;
+            World w240;
+            w240.setTps(240.0);
+            check(wDefault.stepScale() == 0.25 && w240.stepScale() == 0.25 &&
+                  wDefault.stepSec() == (1.0 / 240.0) && w240.stepSec() == (1.0 / 240.0),
+                  "tps : 240.0 is bit-exact with default World");
+            bool allScaled = true;
+            for (double tps : rates) {
+                float dx1 = 0.f;
+                double dyv1 = 0.0;
+                double lt = 0.0;
+                int const ticks = std::max(1, static_cast<int>(std::llround(tps)));
+                runAirStep(tps, 1, ticks, dx1, dyv1, lt);
+                double const ratio = 240.0 / tps;
+                bool const okDx = std::fabs(dx1 - dx240 * ratio) < 1e-4;
+                // GD rounds yVelocity to 0.001 via gdRound3 each step, so scaled diff can vary by <= 0.0005 * (1 + ratio)
+                bool const okDv = std::fabs(dyv1 - dyv240 * ratio) <= 0.0005 * (1.0 + ratio) + 1e-6;
+                bool const okLt = std::fabs(lt - static_cast<double>(ticks) / tps) < 1e-3;
+                if (!okDx || !okDv || !okLt) {
+                    std::printf("    tps %.2f mismatch: dx=%.5f(exp %.5f) dyv=%.5f(exp %.5f) lt=%.5f(exp %.5f)\n",
+                                tps, dx1, dx240 * ratio, dyv1, dyv240 * ratio, lt, static_cast<double>(ticks) / tps);
+                    allScaled = false;
+                }
+                if (tps == 480.0) {
+                    std::printf("    tps 480 speed 0.7 tick-1: dx=%.5f dyv=%.5f\n", dx1, dyv1);
+                    check(std::fabs(dx1 - 0.5233) < 0.002 && std::fabs(dyv1 - (-0.1060)) < 0.002,
+                          "tps : 480 TPS matches real GD tick-1 (dx~0.5233, dyv~-0.1060)");
+                }
+            }
+            check(allScaled, "tps : 60/120/240/480/1000/143.98 scale dx, dyv, and levelTime consistently");
+        }
+
+        // 2. EventTrigger 3604 single-player filter (key 525: 0=both, 1=P1, 2=P2 + wildcard fallback)
+        {
+            World w;
+            w.levelName = "ev3604";
+            w.length = 3000.f;
+            w.maxGameplayY = 2400.f;
+            w.startX = 0.f;
+            w.startY = 105.f;
+            w.twoPlayer = true;
+            w.enable22 = true;
+            w.hasTriggerData = true;
+            auto addEv = [&](int uid, int targetGroup, int playerFilter) {
+                Obj o = makeEffect(uid, ObjId::EventTrigger, Modifier, 1.0f, 500.f, 30.f, 30.f);
+                o.trigger = true;
+                o.targetGroup = targetGroup;
+                ExtProps ex;
+                ex.lists.push_back({430, {static_cast<double>(GameEvent::JumpPush)}});
+                ex.kv.push_back({525, static_cast<double>(playerFilter)});
+                o.ext = static_cast<int>(w.ext.size());
+                w.ext.push_back(std::move(ex));
+                w.objs.push_back(o);
+            };
+            auto addPickup = [&](int uid, short group, int itemId) {
+                Obj o = makeEffect(uid, ObjId::PickupTrigger, Modifier, 1.0f, 600.f, 30.f, 30.f);
+                o.trigger = true;
+                o.spawnTriggered = true;
+                o.itemID = itemId;
+                o.count = 1;
+                o.groups.push_back(group);
+                w.objs.push_back(o);
+            };
+            addEv(1, 10, 0);
+            addEv(2, 11, 1);
+            addEv(3, 12, 2);
+            addPickup(10, 10, 100);
+            addPickup(11, 11, 101);
+            addPickup(12, 12, 102);
+            w.build();
+            analyzeTriggers(w);
+            w.build();
+
+            Game g1;
+            setupGame(g1, w);
+            g1.isDualMode = true;
+            g1.p2 = g1.p1;
+            g1.p2.uniqueID = 2;
+            g1.p1.uniqueID = 1;
+            for (int i = 0; i < 3; ++i) stepTick(g1, 0);
+            trigGameEvent(g1, GameEvent::JumpPush, 0, g1.p1.uniqueID);
+            check(trigItemValue(g1, 100) == 1 && trigItemValue(g1, 101) == 1 && trigItemValue(g1, 102) == 0,
+                  "event3604 : P1 fires filter 0 (both) and 1 (P1), not 2 (P2)");
+
+            Game g2;
+            setupGame(g2, w);
+            g2.isDualMode = true;
+            g2.p2 = g2.p1;
+            g2.p2.uniqueID = 2;
+            g2.p1.uniqueID = 1;
+            for (int i = 0; i < 3; ++i) stepTick(g2, 0);
+            trigGameEvent(g2, GameEvent::JumpPush, 0, g2.p2.uniqueID);
+            check(trigItemValue(g2, 100) == 1 && trigItemValue(g2, 101) == 0 && trigItemValue(g2, 102) == 1,
+                  "event3604 : P2 fires filter 0 (both) and 2 (P2), not 1 (P1)");
+
+            // Wildcard fallback only (no filter 1/2 listeners)
+            World wWild;
+            wWild.levelName = "ev3604_wild";
+            wWild.length = 3000.f;
+            wWild.maxGameplayY = 2400.f;
+            wWild.startX = 0.f;
+            wWild.startY = 105.f;
+            wWild.twoPlayer = true;
+            wWild.enable22 = true;
+            wWild.hasTriggerData = true;
+            {
+                Obj o = makeEffect(1, ObjId::EventTrigger, Modifier, 1.0f, 500.f, 30.f, 30.f);
+                o.trigger = true;
+                o.targetGroup = 20;
+                ExtProps ex;
+                ex.lists.push_back({430, {static_cast<double>(GameEvent::JumpPush)}});
+                ex.kv.push_back({525, 0.0});
+                o.ext = static_cast<int>(wWild.ext.size());
+                wWild.ext.push_back(std::move(ex));
+                wWild.objs.push_back(o);
+                Obj p = makeEffect(2, ObjId::PickupTrigger, Modifier, 1.0f, 600.f, 30.f, 30.f);
+                p.trigger = true;
+                p.spawnTriggered = true;
+                p.itemID = 200;
+                p.count = 1;
+                p.groups.push_back(20);
+                wWild.objs.push_back(p);
+            }
+            wWild.build();
+            analyzeTriggers(wWild);
+            wWild.build();
+            Game gw;
+            setupGame(gw, wWild);
+            gw.isDualMode = true;
+            gw.p1.uniqueID = 1;
+            gw.p2.uniqueID = 2;
+            for (int i = 0; i < 3; ++i) stepTick(gw, 0);
+            trigGameEvent(gw, GameEvent::JumpPush, 0, gw.p2.uniqueID);
+            check(trigItemValue(gw, 200) == 1, "event3604 : wildcard (525=0) fallback fires on P2 event");
+        }
+
+        // 3. TeleportTrigger 3022 tpRedirectDash (vector rotation, dashAngle, sideways)
+        {
+            auto testRedirect = [](bool sideways) -> std::tuple<double, double, double> {
+                World w;
+                w.levelName = "tp_dash";
+                w.length = 3000.f;
+                w.maxGameplayY = 2400.f;
+                w.startX = 0.f;
+                w.startY = 200.f;
+                w.hasTriggerData = true;
+                Obj tp = makeEffect(1, ObjId::TeleportTrigger, Modifier, 50.f, 200.f, 30.f, 30.f);
+                tp.trigger = true;
+                tp.tpRedirectDash = true;
+                tp.targetGroup = 5;
+                w.objs.push_back(tp);
+                // Target portal id 2064 (base 180°), rot = 90° -> tpAngle = 180 - 90 = 90° (upward)
+                Obj dest = makeEffect(2, 2064, TeleportPortal, 300.f, 300.f, 30.f, 30.f);
+                dest.rot = 90.f;
+                dest.groups.push_back(5);
+                w.objs.push_back(dest);
+                w.build();
+                analyzeTriggers(w);
+                w.build();
+                Game g;
+                setupGame(g, w);
+                g.p1.isDashing = true;
+                g.p1.dashX = 1.0;
+                g.p1.dashY = 0.0;
+                g.p1.dashAngle = 0.0;
+                g.p1.isSideways = sideways;
+                triggerObject(g, 0, g.p1.uniqueID);
+                return {g.p1.dashX, g.p1.dashY, g.p1.dashAngle};
+            };
+            auto [dxN, dyN, angN] = testRedirect(false);
+            auto [dxS, dyS, angS] = testRedirect(true);
+            check(std::fabs(dxN) < 0.05 && dyN > 0.95 && std::fabs(angN - (-270.0)) < 1.5,
+                  "tp3022 : tpRedirectDash rotates dash vector and updates dashAngle (normal)");
+            check(dxS > 0.95 && std::fabs(dyS) < 0.05 && std::fabs(angS - (-180.0)) < 1.5,
+                  "tp3022 : tpRedirectDash swaps vector components and shifts dashAngle (sideways)");
+        }
+
+        // 4. RotateGameplay 2900 m_instantOffset (rgFlags & 16)
+        {
+            World w;
+            w.levelName = "rg2900";
+            w.length = 3000.f;
+            w.maxGameplayY = 2400.f;
+            w.startX = 0.f;
+            w.startY = 105.f;
+            w.hasTriggerData = true;
+            Obj tNo = makeEffect(1, ObjId::RotateGameplayTrigger, Modifier, 50.f, 200.f, 30.f, 30.f);
+            tNo.trigger = true;
+            tNo.rgFlags = 64 | 8;
+            Obj tYes = makeEffect(2, ObjId::RotateGameplayTrigger, Modifier, 100.f, 200.f, 30.f, 30.f);
+            tYes.trigger = true;
+            tYes.rgFlags = 64 | 8 | 16;
+            w.objs.push_back(tNo);
+            w.objs.push_back(tYes);
+            w.build();
+            analyzeTriggers(w);
+            w.build();
+            Game g;
+            setupGame(g, w);
+            g.cam.u30[0] = 0.f;
+            g.cam.u30[1] = 0.f;
+            triggerObject(g, 0, 0);
+            bool const unchangedWithoutBit = (g.cam.u30[0] == 0.f && g.cam.u30[1] == 0.f);
+            triggerObject(g, 1, 0);
+            bool const setWithBit = (g.cam.u30[0] == 1.f && g.cam.u30[1] == 1.f);
+            check(unchangedWithoutBit && setWithBit, "rg2900 : rgFlags & 16 sets m_instantOffset (cam.u30 = 1)");
+        }
+
+        // 5. Reset 3618 resetting Checkpoint 2063
+        {
+            World w;
+            w.levelName = "reset3618";
+            w.length = 3000.f;
+            w.maxGameplayY = 2400.f;
+            w.startX = 0.f;
+            w.startY = 105.f;
+            w.hasTriggerData = true;
+            Obj cp = makeEffect(100, ObjId::Checkpoint, Modifier, 200.f, 105.f, 30.f, 30.f);
+            cp.groups.push_back(7);
+            Obj rst = makeEffect(101, 3618, Modifier, 250.f, 105.f, 30.f, 30.f);
+            rst.trigger = true;
+            rst.targetGroup = 7;
+            w.objs.push_back(cp);
+            w.objs.push_back(rst);
+            w.build();
+            analyzeTriggers(w);
+            w.build();
+            Game g;
+            setupGame(g, w);
+            g.triggeredIDs.insert(std::make_pair(100, g.p1.uniqueID));
+            g.triggeredIDs.insert(std::make_pair(100, g.p2.uniqueID));
+            g.osMut(0).activated = true;
+            g.osMut(0).destroyed = true;
+            triggerObject(g, 1, 0);
+            bool const erasedP1 = !g.triggeredIDs.count(std::make_pair(100, g.p1.uniqueID));
+            bool const erasedP2 = !g.triggeredIDs.count(std::make_pair(100, g.p2.uniqueID));
+            bool const clearedSt = !g.osFind(0)->activated && !g.osFind(0)->destroyed;
+            check(erasedP1 && erasedP2 && clearedSt, "reset3618 : clears Checkpoint 2063 triggeredIDs (P1/P2) and state");
+        }
+
+        // 6. FNode::key with target >= 1000 & center >= 1000 (no collision vs old target*1000+center)
+        {
+            World w;
+            w.levelName = "fnode64";
+            w.length = 3000.f;
+            w.maxGameplayY = 2400.f;
+            w.startX = 0.f;
+            w.startY = 105.f;
+            w.hasTriggerData = true;
+            // Old key formula: 1*1000 + 1000 == 2*1000 + 0 == 2000; also test target=1001,center=1000 vs target=1002,center=0
+            Obj bT1 = makeBlock(1, 500.f, 300.f);
+            bT1.groups.push_back(1001);
+            Obj bT2 = makeBlock(2, 500.f, 400.f);
+            bT2.groups.push_back(1002);
+            Obj bC1 = makeBlock(3, 500.f, 500.f);
+            bC1.groups.push_back(1000);
+            Obj bC2 = makeBlock(4, 500.f, 600.f);
+            bC2.groups.push_back(2000);
+            Obj f1 = makeEffect(10, ObjId::FollowTrigger, Modifier, 10.f, 700.f, 30.f, 30.f);
+            f1.trigger = true;
+            f1.targetGroup = 1001;
+            f1.centerGroup = 1000;
+            f1.duration = 2.0f;
+            f1.followXMod = 1.f;
+            f1.followYMod = 1.f;
+            Obj f2 = makeEffect(11, ObjId::FollowTrigger, Modifier, 10.f, 750.f, 30.f, 30.f);
+            f2.trigger = true;
+            f2.targetGroup = 1002;
+            f2.centerGroup = 2000;
+            f2.duration = 2.0f;
+            f2.followXMod = 1.f;
+            f2.followYMod = 1.f;
+            Obj f3 = makeEffect(12, ObjId::FollowTrigger, Modifier, 10.f, 800.f, 30.f, 30.f);
+            f3.trigger = true;
+            f3.targetGroup = 1003;
+            f3.centerGroup = 1000;
+            f3.duration = 2.0f;
+            f3.followXMod = 1.f;
+            f3.followYMod = 1.f;
+            Obj bT3 = makeBlock(5, 500.f, 450.f);
+            bT3.groups.push_back(1003);
+            Obj m1 = makeEffect(20, ObjId::MoveTrigger, Modifier, 15.f, 700.f, 30.f, 30.f);
+            m1.trigger = true;
+            m1.targetGroup = 1000;
+            m1.mvX = 0.f;
+            m1.mvY = 50.f;
+            m1.duration = 0.0f;
+            Obj m2 = makeEffect(21, ObjId::MoveTrigger, Modifier, 15.f, 750.f, 30.f, 30.f);
+            m2.trigger = true;
+            m2.targetGroup = 2000;
+            m2.mvX = 0.f;
+            m2.mvY = -50.f;
+            m2.duration = 0.0f;
+            w.objs.push_back(bT1);
+            w.objs.push_back(bT2);
+            w.objs.push_back(bC1);
+            w.objs.push_back(bC2);
+            w.objs.push_back(bT3);
+            w.objs.push_back(f1);
+            w.objs.push_back(f2);
+            w.objs.push_back(f3);
+            w.objs.push_back(m1);
+            w.objs.push_back(m2);
+            w.build();
+            analyzeTriggers(w);
+            w.build();
+            Game g;
+            setupGame(g, w);
+            for (int i = 0; i < 40; ++i) stepTick(g, 0);
+            float const dy1 = g.objByUid(1).getRealPosition().y - 300.f;
+            float const dy2 = g.objByUid(2).getRealPosition().y - 400.f;
+            float const dy3 = g.objByUid(5).getRealPosition().y - 450.f;
+            check(std::fabs(dy1 - 50.f) < 1.0f && std::fabs(dy2 - (-50.f)) < 1.0f && std::fabs(dy3 - 50.f) < 1.0f,
+                  "fnode : 64-bit key avoids collision for target >= 1000 and center >= 1000");
+        }
+
+        // 7. classOfState non-overlapping bits & makeKey/pruneLayer trigger-state diversity
+        {
+            World w;
+            w.levelName = "key_cls";
+            w.length = 3000.f;
+            w.maxGameplayY = 2400.f;
+            w.startX = 0.f;
+            w.startY = 105.f;
+            w.hasRandom = true;
+            w.hasTriggerData = true;
+            w.objs.push_back(makeBlock(1, 100.f, 105.f));
+            w.objs.push_back(makeBlock(2, 200.f, 105.f));
+            w.build();
+            Game a;
+            setupGame(a, w);
+            Game b = a;
+            // Old collision: xBits=0x380 (<<20 sets bits 27..29) vs vBits=0x07 (<<27 sets bits 27..29)
+            a.p1.x = 60.f * static_cast<float>(0x380);
+            a.p1.yVelocity = -32.0; // vBits = 0
+            b.p1.x = 0.f;
+            b.p1.yVelocity = 2.0 * static_cast<double>(7 - 16); // vBits = 7
+            uint64_t const clsA = classOfState(makeKey(a, 2.f, 0.5f), a);
+            uint64_t const clsB = classOfState(makeKey(b, 2.f, 0.5f), b);
+            check(clsA != clsB, "classOfState : xBits and vBits do not overlap");
+
+            Game c = a;
+            c.p1.holdingJump = !a.p1.holdingJump;
+            Game d = a;
+            d.p1.isGoingLeft = !a.p1.isGoingLeft;
+            Game e = a;
+            e.p1.playerSpeed = 1.6f;
+            Game f = a;
+            f.p1.playerSpeed = 1.8f;
+            Game p2a = a;
+            p2a.isDualMode = true;
+            p2a.p2 = p2a.p1;
+            Game p2b = p2a;
+            p2b.p2.x += 120.f;
+            check(classOfState(makeKey(a, 2.f, 0.5f), a) != classOfState(makeKey(c, 2.f, 0.5f), c) &&
+                  classOfState(makeKey(a, 2.f, 0.5f), a) != classOfState(makeKey(d, 2.f, 0.5f), d) &&
+                  classOfState(makeKey(e, 2.f, 0.5f), e) != classOfState(makeKey(f, 2.f, 0.5f), f) &&
+                  classOfState(makeKey(p2a, 2.f, 0.5f), p2a) != classOfState(makeKey(p2b, 2.f, 0.5f), p2b),
+                  "classOfState/makeKey : distinguishes hold, reverse, 4x vs custom speed, and P2 delta");
+
+            // Check RNG & objState content hashing in makeKey (same count, different content)
+            Game r1;
+            setupGame(r1, w);
+            Game r2 = r1;
+            r2.rng ^= 12345u;
+            Game o1 = r1;
+            Game o2 = r1;
+            o1.osMut(0).activated = true;
+            o2.osMut(1).activated = true;
+            check(!(makeKey(r1, 2.f, 0.5f) == makeKey(r2, 2.f, 0.5f)) &&
+                  !(makeKey(o1, 2.f, 0.5f) == makeKey(o2, 2.f, 0.5f)),
+                  "makeKey : folds RNG and hashes objState content (not just count)");
+
+            // Check pruneLayer trigger-state diversity: 20 nodes with same physics/key but distinct item values
+            SearchOptions sOpt;
+            sOpt.beamWidth = 16;
+            SearchRun sr(r1, sOpt, nullptr, {});
+            sr.beamEff = 16;
+            std::vector<Game> games(24);
+            std::vector<Node> nodes(24);
+            for (int i = 0; i < 24; ++i) {
+                games[static_cast<size_t>(i)] = r1;
+                games[static_cast<size_t>(i)].trig.w().items[77] = i;
+                nodes[static_cast<size_t>(i)].g = &games[static_cast<size_t>(i)];
+                nodes[static_cast<size_t>(i)].cost = i;
+                nodes[static_cast<size_t>(i)].key = makeKey(games[static_cast<size_t>(i)], 2.f, 0.5f);
+                nodes[static_cast<size_t>(i)].cls = classOfState(nodes[static_cast<size_t>(i)].key, games[static_cast<size_t>(i)]);
+                nodes[static_cast<size_t>(i)].lin1 = 0;
+                sr.liveNext.push_back(&nodes[static_cast<size_t>(i)]);
+            }
+            sr.pruneLayer();
+            int distinctItems = 0;
+            std::set<int> seenItems;
+            for (Node* n : sr.liveNext) seenItems.insert(trigItemValue(*n->g, 77));
+            distinctItems = static_cast<int>(seenItems.size());
+            check(static_cast<int>(sr.liveNext.size()) == 16 && distinctItems >= 8,
+                  "pruneLayer : preserves distinct item trigger states in tail diversity");
+        }
+
+        // 8. 2P search with independent P1/P2 clicks separated by < minPressGap ticks
+        {
+            // Two Waves in 2P dual: P1 is in a diagonal corridor that forces a single press at t~100,
+            // P2 is in a diagonal corridor that forces a single press at t~104 (4 ticks later, < minPressGap=20).
+            World w;
+            w.levelName = "dual_indep_gap";
+            w.length = 660.f;
+            w.maxGameplayY = 2400.f;
+            w.startX = 0.f;
+            w.startY = 300.f;
+            w.startMode = 4;  // Wave
+            w.startSpeed = 4; // 1.6x
+            w.twoPlayer = true;
+            w.objs.push_back(makeEffect(1, 286, DualPortal, 120.f, 300.f, 30.f, 300.f));
+            int uid = 10;
+            for (int i = 0; i < 30; ++i) w.objs.push_back(makeBlock(uid++, 15.f + 30.f * i, 700.f));
+            w.build();
+            Game ref;
+            setupGame(ref, w);
+            // P1 presses at t=100..124, P2 presses at t=110..134 (cross-gap = 10 ticks < minPressGap=20,
+            // and even with +-3 tick corner slack: latest P1=103 vs earliest P2=107 cannot press simultaneously,
+            // and earliest P1=97 vs latest P2=113 is 16 < 20 so shared lastPress cannot solve it!)
+            auto ref2P = [](int t) -> uint8_t {
+                uint8_t b = 0;
+                if (t >= 100 && t < 125) b |= 1;
+                if (t >= 110 && t < 135) b |= 2;
+                return b;
+            };
+            std::vector<Rect> p1Rects(145), p2Rects(145);
+            for (int t = 0; t < 145; ++t) {
+                stepTick(ref, ref2P(t));
+                p1Rects[static_cast<size_t>(t)] = playerRect(ref.p1);
+                p2Rects[static_cast<size_t>(t)] = playerRect(ref.p2);
+            }
+            // Seal floor/ceiling across [0..250] for P1 and [250..700] for P2 so search cannot bypass the tunnels
+            auto wallAround = [&](std::vector<Rect> const& rs, int t0, int t1, float yMinBound, float yMaxBound) {
+                for (int t = t0; t <= t1; ++t) {
+                    float lo = 1e30f;
+                    float hi = -1e30f;
+                    for (int k = std::max(0, t - 3); k <= std::min(static_cast<int>(rs.size()) - 1, t + 3); ++k) {
+                        lo = std::min(lo, rs[static_cast<size_t>(k)].y);
+                        hi = std::max(hi, rs[static_cast<size_t>(k)].y + rs[static_cast<size_t>(k)].h);
+                    }
+                    float const cx = rs[static_cast<size_t>(t)].x + rs[static_cast<size_t>(t)].w * 0.5f;
+                    float const botTop = lo - 1.5f;
+                    float const topBot = hi + 1.5f;
+                    if (botTop > yMinBound)
+                        w.objs.push_back(makeBlock(uid++, cx, 0.5f * (yMinBound + botTop), Hazard, 2.5f, botTop - yMinBound));
+                    if (yMaxBound > topBot)
+                        w.objs.push_back(makeBlock(uid++, cx, 0.5f * (topBot + yMaxBound), Hazard, 2.5f, yMaxBound - topBot));
+                }
+            };
+            wallAround(p1Rects, 92, 122, 0.f, 250.f);
+            wallAround(p2Rects, 102, 132, 250.f, 700.f);
+            // Touch-triggered ToggleTriggers force visiting BOTH P1's lower tunnel and P2's upper tunnel!
+            auto addGateWall = [&](short grp, float touchX, float touchY, float wallX) {
+                Obj trig = makeEffect(uid++, ObjId::ToggleTrigger, Modifier, touchX, touchY, 18.f, 18.f);
+                trig.trigger = true;
+                trig.touchTriggered = true;
+                trig.targetGroup = grp;
+                w.objs.push_back(trig);
+                Obj wall = makeBlock(uid++, wallX, 350.f, Hazard, 10.f, 700.f);
+                wall.groups.push_back(grp);
+                w.objs.push_back(wall);
+            };
+            w.hasTriggerData = true;
+            addGateWall(1, p1Rects[105].x + 5.f, p1Rects[105].y + 5.f, p1Rects[115].x + 20.f);
+            addGateWall(2, p2Rects[108].x + 5.f, p2Rects[108].y + 5.f, p2Rects[118].x + 20.f);
+            // Put a divider strictly between P1 and P2 across t=60..100 so P2 cannot drop into P1's tunnel
+            for (int t = 60; t <= 100; ++t) {
+                float const p1Top = p1Rects[static_cast<size_t>(t)].y + p1Rects[static_cast<size_t>(t)].h;
+                float const p2Bot = p2Rects[static_cast<size_t>(t)].y;
+                if (p2Bot > p1Top + 16.f) {
+                    float const cx = p1Rects[static_cast<size_t>(t)].x + p1Rects[static_cast<size_t>(t)].w * 0.5f;
+                    float const lo = p1Top + 6.f;
+                    float const hi = p2Bot - 6.f;
+                    w.objs.push_back(makeBlock(uid++, cx, 0.5f * (lo + hi), Hazard, 2.5f, hi - lo));
+                }
+            }
+            w.build();
+            analyzeTriggers(w);
+            w.build();
+            Game start;
+            setupGame(start, w);
+            Game refCheck = start;
+            for (int t = 0; t < 400 && !refCheck.died && !refCheck.completed; ++t) stepTick(refCheck, ref2P(t));
+            SearchOptions opt;
+            opt.threads = 1;
+            opt.beamWidth = 150;
+            opt.minPressGap = 20;
+            opt.timeLimit = 10.0;
+            SearchResult r = searchPath(start, opt);
+            Game replay = start;
+            for (uint8_t b : r.inputs) {
+                stepTick(replay, b);
+                if (replay.died || replay.completed) break;
+            }
+            int lastP1 = -1000;
+            int lastP2 = -1000;
+            int minCrossGap = 1000;
+            uint8_t prev = 0;
+            for (int t = 0; t < static_cast<int>(r.inputs.size()); ++t) {
+                uint8_t const b = r.inputs[static_cast<size_t>(t)];
+                bool const p1 = (b & 1) && !(prev & 1);
+                bool const p2 = (b & 2) && !(prev & 2);
+                if (p1 && lastP2 >= 0) minCrossGap = std::min(minCrossGap, t - lastP2);
+                if (p2 && lastP1 >= 0) minCrossGap = std::min(minCrossGap, t - lastP1);
+                if (p1 && p2) minCrossGap = 0;
+                if (p1) lastP1 = t;
+                if (p2) lastP2 = t;
+                prev = b;
+            }
+            std::printf("    2P indep search: refOk=%d (dead=%d uid=%d t=%d) dualAt100=%d %s, %zu ticks, minCrossGap=%d, widenings=%d\n",
+                        (!refCheck.died && refCheck.completed) ? 1 : 0, refCheck.died ? 1 : 0, refCheck.killerUid,
+                        refCheck.tick, ref.isDualMode ? 1 : 0,
+                        r.success ? "OK" : r.why.c_str(), r.inputs.size(), minCrossGap, r.stats.widenings);
+            {
+                std::printf("    2P p1 presses:");
+                uint8_t pv = 0;
+                for (int t = 0; t < static_cast<int>(r.inputs.size()); ++t) {
+                    uint8_t const b = r.inputs[static_cast<size_t>(t)];
+                    if ((b & 1) && !(pv & 1)) std::printf(" %d", t);
+                    pv = b;
+                }
+                std::printf(" | p2 presses:");
+                pv = 0;
+                for (int t = 0; t < static_cast<int>(r.inputs.size()); ++t) {
+                    uint8_t const b = r.inputs[static_cast<size_t>(t)];
+                    if ((b & 2) && !(pv & 2)) std::printf(" %d", t);
+                    pv = b;
+                }
+                std::printf("\n");
+            }
+            check(!refCheck.died && refCheck.completed && r.success && !replay.died && replay.completed &&
+                  minCrossGap < opt.minPressGap && r.stats.widenings == 0,
+                  "2P search : independent P1/P2 cooldowns solve clicks separated by < minPressGap on rung 0");
+        }
+
+        // 9. High-CPS gap=1 backoff search (synthetic level requiring 2-tick gap clicks)
+        {
+            World w;
+            w.levelName = "high_cps_backoff";
+            w.length = 660.f;
+            w.maxGameplayY = 2400.f;
+            w.startX = 0.f;
+            w.startY = 300.f;
+            w.startSpeed = 4; // 1.6x
+            w.startMode = 4;  // Wave
+            w.build();
+            Game ref;
+            setupGame(ref, w);
+            int uid = 1;
+            // Alternate 1,0,1,0 across ticks 10..39 so the Wave oscillates cleanly inside [minY, maxY]
+            // before, during, and after the horizontal tunnel [x(20), x(27)] (forces press gap = 2 ticks!)
+            auto refAct = [](int t) -> uint8_t { return (t >= 10 && t <= 39 && (t % 2 == 0)) ? 1 : 0; };
+            float minY = 1e30f;
+            float maxY = -1e30f;
+            float x0 = 0.f;
+            float x1 = 0.f;
+            for (int t = 0; t <= 40; ++t) {
+                stepTick(ref, refAct(t));
+                if (t >= 12 && t <= 38) {
+                    Rect const r = playerRect(ref.p1);
+                    if (t == 20) x0 = r.x;
+                    if (t == 27) x1 = r.x + r.w;
+                    minY = std::min(minY, r.y);
+                    maxY = std::max(maxY, r.y + r.h);
+                }
+            }
+            // Full-height floor (0..minY-0.5) and ceiling (maxY+0.5..900) walls across [x0, x1] so search cannot fly around!
+            float const wLen = x1 - x0;
+            float const cx = 0.5f * (x0 + x1);
+            float const botTop = minY - 0.5f;
+            float const topBot = maxY + 0.5f;
+            w.objs.push_back(makeBlock(uid++, cx, 0.5f * botTop, Hazard, wLen, botTop));
+            w.objs.push_back(makeBlock(uid++, cx, 0.5f * (topBot + 900.f), Hazard, wLen, 900.f - topBot));
+            w.build();
+
+            Game start;
+            setupGame(start, w);
+            Game refCheck = start;
+            for (int t = 0; t < 400 && !refCheck.died && !refCheck.completed; ++t) stepTick(refCheck, refAct(t));
+            SearchOptions opt;
+            opt.threads = 1;
+            opt.beamWidth = 64;
+            opt.minPressGap = 20;
+            opt.timeLimit = 10.0;
+            SearchResult r = searchPath(start, opt);
+            int minPressGapSeen = 10000;
+            int lastP = -10000;
+            uint8_t prev = 0;
+            for (int t = 0; t < static_cast<int>(r.inputs.size()); ++t) {
+                uint8_t const b = r.inputs[static_cast<size_t>(t)];
+                if ((b & 1) && !(prev & 1)) {
+                    if (lastP >= 0) minPressGapSeen = std::min(minPressGapSeen, t - lastP);
+                    lastP = t;
+                }
+                prev = b;
+            }
+            Game replay = start;
+            for (uint8_t b : r.inputs) {
+                stepTick(replay, b);
+                if (replay.died || replay.completed) break;
+            }
+            std::printf("    high-CPS search: refOk=%d (dead=%d uid=%d t=%d), %s, %zu ticks, presses=%d, minGapSeen=%d, widenings=%d\n",
+                        (!refCheck.died && refCheck.completed) ? 1 : 0, refCheck.died ? 1 : 0, refCheck.killerUid,
+                        refCheck.tick, r.success ? "OK" : r.why.c_str(), r.inputs.size(), r.presses,
+                        minPressGapSeen, r.stats.widenings);
+            check(!refCheck.died && refCheck.completed && r.success && !replay.died && replay.completed &&
+                  minPressGapSeen <= 2 && r.stats.widenings > 0,
+                  "backoff : deep rungs drop press gap below rung-0 limit to solve high-CPS sequence");
+        }
+
+        // 10. robustifyPlan strict okFinal (samePhys enforced)
+        {
+            World w;
+            w.levelName = "robust_strict";
+            w.length = 1200.f;
+            w.maxGameplayY = 2400.f;
+            w.startX = 0.f;
+            w.startY = 105.f;
+            w.startMode = 1; // Ship: moving a press changes final y/yv unless it converges
+            w.build();
+            Game start;
+            setupGame(start, w);
+            std::vector<uint8_t> inputs(120, 0);
+            for (int t = 20; t < 35; ++t) inputs[static_cast<size_t>(t)] = 1;
+            RobustOptions ro;
+            ro.apply = true;
+            ro.maxShift = 4;
+            ro.settle = 20;
+            ro.minPressGap = 4;
+            RobustReport rep;
+            std::vector<uint8_t> out = robustifyPlan(start, inputs, ro, &rep);
+            // A ship plan that stops mid-air cannot keep exact samePhys when shifted; verify robustifyPlan either
+            // leaves it unchanged (moved == 0) or preserves exact final physics if it moved anything
+            Game orig = start;
+            Game resG = start;
+            for (uint8_t b : inputs) stepTick(orig, b);
+            for (uint8_t b : out) stepTick(resG, b);
+            bool const sameEnd = orig.p1.x == resG.p1.x && orig.p1.y == resG.p1.y &&
+                                 orig.p1.yVelocity == resG.p1.yVelocity && !resG.died;
+            check(rep.validated && sameEnd,
+                  "robustifyPlan : enforces strict samePhys on final state (never silently diverges)");
+
+            // Also verify a cube jump over a spike that lands back on the ground DOES converge & center
+            World wc;
+            wc.levelName = "robust_cube";
+            wc.length = 1200.f;
+            wc.maxGameplayY = 2400.f;
+            wc.startX = 0.f;
+            wc.startY = 105.f;
+            Obj sp = makeBlock(1, 500.f, 105.f, Hazard, 6.f, 12.f);
+            sp.id = 8;
+            wc.objs.push_back(sp);
+            wc.build();
+            Game gc;
+            setupGame(gc, wc);
+            // Find exact jump window near spike
+            std::vector<uint8_t> cubePlan(500, 0);
+            int jumpTick = -1;
+            for (int t = 280; t < 400; ++t) {
+                Game probe = gc;
+                for (int k = 0; k < 500; ++k) {
+                    stepTick(probe, k >= t && k < t + 10 ? 1 : 0);
+                    if (probe.died) break;
+                }
+                if (!probe.died) {
+                    jumpTick = t;
+                    break;
+                }
+            }
+            if (jumpTick >= 0) {
+                for (int k = jumpTick; k < jumpTick + 10; ++k) cubePlan[static_cast<size_t>(k)] = 1;
+                RobustOptions roc;
+                roc.apply = true;
+                roc.maxShift = 16;
+                roc.settle = 90;
+                roc.minPressGap = 4;
+                RobustReport repc;
+                std::vector<uint8_t> outc = robustifyPlan(gc, cubePlan, roc, &repc);
+                Game oC = gc;
+                Game rC = gc;
+                for (uint8_t b : cubePlan) stepTick(oC, b);
+                for (uint8_t b : outc) stepTick(rC, b);
+                check(repc.validated && repc.moved > 0 && !rC.died && oC.p1.y == rC.p1.y && oC.p1.yVelocity == rC.p1.yVelocity,
+                      "robustifyPlan : centers edge cube jump and validates identical final physics");
+            } else {
+                check(false, "robustifyPlan : setup failed to find valid cube jump");
+            }
+        }
+
+        return check.failures;
+    }
+
+    // "apsim test": runs every self test on the handmade levels (synth, synthcore, synthmove, synthslope, synthw2); exits
     // with 1 when a check fails
     int cmdTest() {
         struct Suite {
@@ -2963,7 +3733,8 @@ namespace {
         Suite const suites[] = {{"synth", [] { return cmdSynth(false); }},
                                 {"synthcore", [] { return cmdSynthCore(); }},
                                 {"synthmove", [] { return cmdSynthMove(); }},
-                                {"synthslope", [] { return cmdSynthSlope(false); }}};
+                                {"synthslope", [] { return cmdSynthSlope(false); }},
+                                {"synthw2", [] { return cmdSynthW2(); }}};
         int failures = 0;
         for (auto const& suite : suites) {
             std::printf("== %s\n", suite.name);

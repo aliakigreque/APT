@@ -704,11 +704,14 @@ namespace ap::sim {
     void trigAfCommands(Game& g, bool half) {
         if (!g.trig.on || !g.world->afRingFloats) return;
         TrigState& T = g.trig;
-        float const warp = std::round(g.timeWarp * 1000.f);
-        if (half) {
-            T.afU6 = static_cast<unsigned>(static_cast<long long>(static_cast<float>(static_cast<int>(warp)) * 0.5f + static_cast<float>(T.afU6)));
-        } else
-            T.afU6 = T.afU6 + static_cast<unsigned>(static_cast<int>(warp));
+        bool const defaultTps = !g.world || g.world->tps == 240.0;
+        int const warp = defaultTps
+                                 ? static_cast<int>(std::round(g.timeWarp * 1000.f))
+                                 : static_cast<int>(std::round(static_cast<double>(g.timeWarp) * 1000.0 * (240.0 / g.world->tps)));
+        if (half)
+            T.afU6 += static_cast<unsigned>(warp / 2);
+        else
+            T.afU6 += static_cast<unsigned>(warp);
     }
 
     // end of step: records the last position of each advanced follow key in its ring, when it's time
@@ -789,9 +792,10 @@ namespace ap::sim {
         if (!yHistory) {
         } else if (g.world && (g.world->fyDelayAlways || !g.world->fyDelayX.empty())) {
             T.yHistAcc += static_cast<float>(dtSec);
-            if (0.01f <= T.yHistAcc) {
+            while (0.01f <= T.yHistAcc) {
                 T.yHistAcc -= 0.01f;
                 ++T.yHistIdx;
+                if (!T.yHist.empty()) T.yHist[static_cast<size_t>(T.yHistIdx % 200)] = g.p1.y;
             }
             World const& w = *g.world;
             bool need = w.fyDelayAlways;
@@ -816,9 +820,10 @@ namespace ap::sim {
             if (!T.yHist.empty()) T.yHist[static_cast<size_t>(T.yHistIdx % 200)] = g.p1.y;
         } else if (!T.yHist.empty()) {
             T.yHistAcc += static_cast<float>(dtSec);
-            if (0.01f <= T.yHistAcc) {
+            while (0.01f <= T.yHistAcc) {
                 T.yHistAcc -= 0.01f;
                 ++T.yHistIdx;
+                T.yHist[static_cast<size_t>(T.yHistIdx % 200)] = g.p1.y;
             }
             T.yHist[static_cast<size_t>(T.yHistIdx % 200)] = g.p1.y;
         }

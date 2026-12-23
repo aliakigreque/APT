@@ -80,7 +80,7 @@ namespace ap::sim {
             if (fly) {
                 bool tried = false;
                 for (auto const& e : pdebtSpots)
-                    if (std::abs(e.first - tick) <= 60) {
+                    if (std::abs(e.first - tick) <= scaleTicks(60)) {
                         tried = true;
                         break;
                     }
@@ -110,11 +110,11 @@ namespace ap::sim {
     // in live mode, a miss right after a beam reduction is retried at the nominal beam
     auto SearchRun::checkNominalBeam() -> void {
         nominal = false;
-        if (!missed && opt.playedTicks && lastReducedTick >= tick - 240 && tick >= noReduceUntil &&
-            liveTryAllowed(effFrom(240))) {
+        if (!missed && opt.playedTicks && lastReducedTick >= tick - scaleTicks(240) && tick >= noReduceUntil &&
+            liveTryAllowed(effFrom(scaleTicks(240)))) {
             nominal = true;
             for (int spot : nominalSpots)
-                if (std::abs(spot - tick) <= 48) {
+                if (std::abs(spot - tick) <= scaleTicks(48)) {
                     nominal = false;
                     break;
                 }
@@ -125,10 +125,10 @@ namespace ap::sim {
     auto SearchRun::restartBeforeMiss() -> void {
         if (nominal) {
             nominalSpots.push_back(tick);
-            noReduceUntil = tick + 480;
+            noReduceUntil = tick + scaleTicks(480);
             if (debugOptions().check)
                 std::fprintf(stderr, "[live] tick %d (x~%.0f) : wanted path lost under a reduced beam (debt %d -> %d) ; back to the normal beam\n", tick, lastLiveX, prevMinDebt, minDebt);
-            while (!soft.empty() && soft.back().tick > tick - 240) {
+            while (!soft.empty() && soft.back().tick > tick - scaleTicks(240)) {
                 soft.pop_back();
                 ++res.stats.softRestarts;
             }
@@ -168,8 +168,8 @@ namespace ap::sim {
     auto SearchRun::effBeam(Rung const& rung, int from) -> int {
         int width = std::min(opt.maxBeamWidth, opt.beamWidth * rung.mul);
         if (opt.playedTicks) {
-            int const window = std::max(240, tick - from);
-            width = std::min(width, opt.beamWidth * std::max(4, (kFourSeconds * 4) / window));
+            int const window = std::max(scaleTicks(240), tick - from);
+            width = std::min(width, opt.beamWidth * std::max(4, (fourSeconds * 4) / window));
         }
         return width;
     }
@@ -178,7 +178,7 @@ namespace ap::sim {
     auto SearchRun::liveTryAllowed(int from) -> bool {
         if (!opt.playedTicks) return true;
         int const lead = from - opt.playedTicks->load(std::memory_order_relaxed);
-        return lead >= kLiveRungLead && 2 * (tick - from) <= lead;
+        return lead >= liveRungLead && 2 * (tick - from) <= lead;
     }
 
     // skips the rungs that would not change anything, and accepts the debt without a try when only touch
@@ -191,7 +191,7 @@ namespace ap::sim {
             int const from = effFrom(ladder[k].back);
             int const width = effBeam(ladder[k], from);
             for (auto const& tried : debtTried)
-                if (std::abs(tried.spot - tick) <= 480 && tried.from == from && tried.beam >= width &&
+                if (std::abs(tried.spot - tick) <= scaleTicks(480) && tried.from == from && tried.beam >= width &&
                     tried.q >= ladder[k].q)
                     return true;
         }
@@ -203,7 +203,7 @@ namespace ap::sim {
         debtRungOf = nullptr;
         if (portalOnly) {
             for (auto& e : pdebtSpots)
-                if (std::abs(e.first - tick) <= 60) {
+                if (std::abs(e.first - tick) <= scaleTicks(60)) {
                     debtRungOf = &e.second;
                     break;
                 }
@@ -213,14 +213,14 @@ namespace ap::sim {
             }
         } else
             for (auto& e : debtSpots)
-                if (std::abs(e.first - tick) <= 480) {
+                if (std::abs(e.first - tick) <= scaleTicks(480)) {
                     debtRungOf = &e.second;
                     break;
                 }
         if (!debtRungOf) {
             int startRung = 0;
             for (auto const& e : spotRungs)
-                if (std::abs(e.first - tick) <= 480) startRung = std::max(startRung, e.second);
+                if (std::abs(e.first - tick) <= scaleTicks(480)) startRung = std::max(startRung, e.second);
             if (startRung >= 6) startRung = kNLadder;
             debtSpots.emplace_back(tick, startRung);
             debtRungOf = &debtSpots.back().second;
@@ -292,9 +292,9 @@ namespace ap::sim {
                     }
             }
             if (!waveExit && opt.playedTicks && elapsed > 2.0 &&
-                static_cast<double>(tick - res.startTick) < 480.0 * elapsed)
+                static_cast<double>(tick - res.startTick) < 480.0 * tpsScale * elapsed)
                 *debtRungOf = kNLadder;
-            if (opt.playedTicks && tick - opt.playedTicks->load(std::memory_order_relaxed) < 480)
+            if (opt.playedTicks && tick - opt.playedTicks->load(std::memory_order_relaxed) < scaleTicks(480))
                 *debtRungOf = kNLadder;
         }
     }
@@ -337,18 +337,17 @@ namespace ap::sim {
         }
     }
 
-    constexpr int kLearnedBack = 720;
     constexpr float kLearnSpan = 1500.f;
 
     // climbs one rung and restarts from its restart point with its beam
     auto SearchRun::restartAtDebtRung() -> void {
         if (!restarted && *debtRungOf < kNLadder && learnSpeedAttract()) {
             if (debugOptions().check)
-                std::fprintf(stderr, "[debt] tick %d (x~%.0f) : debt %d -> %d ; back %d ticks with the learned height, normal beam\n", tick, lastLiveX, prevMinDebt, minDebt, kLearnedBack);
+                std::fprintf(stderr, "[debt] tick %d (x~%.0f) : debt %d -> %d ; back %d ticks with the learned height, normal beam\n", tick, lastLiveX, prevMinDebt, minDebt, learnedBack);
             if (debtTickMark < 0) debtTickMark = simulated.load();
             ++res.stats.widenings;
             float const beforeX = missedClustersX() - 400.f;
-            while (!soft.empty() && (soft.back().tick > tick - kLearnedBack || soft.back().states[0].g.p1.x > beforeX)) {
+            while (!soft.empty() && (soft.back().tick > tick - learnedBack || soft.back().states[0].g.p1.x > beforeX)) {
                 soft.pop_back();
                 ++res.stats.softRestarts;
             }
@@ -356,6 +355,7 @@ namespace ap::sim {
             qY = opt.quantY;
             qV = opt.quantV;
             gapNow = opt.minPressGap;
+            currentRung = 0;
             for (auto& b : nextBuckets)
                 for (auto& node : b) node.kept = false;
             releaseUnkept(nextBuckets);
@@ -373,6 +373,7 @@ namespace ap::sim {
         }
         if (!restarted && *debtRungOf < kNLadder) {
             Rung const rung = ladder[*debtRungOf];
+            currentRung = *debtRungOf;
             gapNow = gapForRung(*debtRungOf);
             ++*debtRungOf;
             ++res.stats.widenings;
@@ -538,7 +539,7 @@ namespace ap::sim {
 
     // learns the speed portals missed before a dead end and restarts
     auto SearchRun::learnSpeedAtDeadEnd() -> Flow {
-        if (live.empty() || !opt.missedPortalCost || tick - usedUpTick > 300) return Flow::Next;
+        if (live.empty() || !opt.missedPortalCost || tick - usedUpTick > scaleTicks(300)) return Flow::Next;
         int debt = std::numeric_limits<int>::max();
         for (Node* node : live) debt = std::min(debt, node->debt);
         if (debt <= 0 || debt == std::numeric_limits<int>::max()) return Flow::Next;
@@ -548,9 +549,9 @@ namespace ap::sim {
         float const beforeX = missedClustersXOf(layer, debt) - 400.f;
         if (!learnSpeedAttractFrom(layer, debt, lastLiveX - kLearnSpan)) return Flow::Next;
         if (debugOptions().check)
-            std::fprintf(stderr, "[speed] tick %d (x~%.0f) : dead end after a missed speed portal ; back %d ticks with the learned height, normal beam\n", tick, lastLiveX, kLearnedBack);
+            std::fprintf(stderr, "[speed] tick %d (x~%.0f) : dead end after a missed speed portal ; back %d ticks with the learned height, normal beam\n", tick, lastLiveX, learnedBack);
         ++res.stats.widenings;
-        while (!soft.empty() && (soft.back().tick > tick - kLearnedBack || soft.back().states[0].g.p1.x > beforeX)) {
+        while (!soft.empty() && (soft.back().tick > tick - learnedBack || soft.back().states[0].g.p1.x > beforeX)) {
             soft.pop_back();
             ++res.stats.softRestarts;
         }
@@ -558,6 +559,7 @@ namespace ap::sim {
         qY = opt.quantY;
         qV = opt.quantV;
         gapNow = opt.minPressGap;
+        currentRung = 0;
         if (!soft.empty())
             restartFromSoft(soft.back());
         else
@@ -572,7 +574,7 @@ namespace ap::sim {
 
     auto SearchRun::predictMovingPortals() -> void {
         constexpr float kPredictAt = 900.f;
-        constexpr int kMaxAhead = 600;
+        int const kMaxAhead = scaleTicks(600);
         if (opt.missedPortalCost <= 0 || live.empty() || !start.trig.on) return;
         int const bestIdx = bestOf(false);
         if (bestIdx < 0 || !live[static_cast<size_t>(bestIdx)]->g) return;

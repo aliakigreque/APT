@@ -126,41 +126,96 @@ namespace ap::sim {
             return n;
         }
 
-        // returns true if a toggle orb on this group changes gameplay (following spawns up to 3 deep)
-        bool ringEffectMatters(World const& w, int group, int depth) {
-            if (group <= 0 || depth > 3) return false;
-            for (int i : w.allOfGroup(group)) {
-                Obj const& t = w.objs[static_cast<size_t>(i)];
-                if (!t.trigger && t.cls != 1) {
-                    if (t.type != Decoration) return true;
-                    continue;
+        namespace {
+            bool ringEffectMattersWalk(World const& w, int group, int depth, std::vector<int>& seenGroups) {
+                if (group <= 0 || depth > 5) return false;
+                if (std::find(seenGroups.begin(), seenGroups.end(), group) != seenGroups.end()) return false;
+                seenGroups.push_back(group);
+                for (int i : w.allOfGroup(group)) {
+                    Obj const& t = w.objs[static_cast<size_t>(i)];
+                    if (!t.trigger && t.cls != 1) {
+                        if (t.type != Decoration) return true;
+                        continue;
+                    }
+                    switch (t.id) {
+                    case 901:
+                    case 1346:
+                    case 1347:
+                    case 1814:
+                    case 3016:
+                        if (w.relevantGroup(t.targetGroup)) return true;
+                        break;
+                    case 3006:
+                    case 3007:
+                    case 3008:
+                    case 3009:
+                    case 3010:
+                    case 3011:
+                    case 3012:
+                    case 3013:
+                        if (t.targetGroup <= 0 || w.relevantGroup(t.targetGroup)) return true;
+                        break;
+                    case 1817:
+                    case 3619:
+                    case 3614:
+                    case 3616:
+                    case 3617:
+                    case 3022:
+                    case 2900:
+                    case 2899:
+                    case 1616:
+                        return true;
+                    case 3615:
+                        if (t.targetGroup <= 0 || ringEffectMattersWalk(w, t.targetGroup, depth + 1, seenGroups)) return true;
+                        break;
+                    case 1811:
+                    case 1049:
+                    case 1268:
+                    case 3643:
+                        if (ringEffectMattersWalk(w, t.targetGroup, depth + 1, seenGroups)) return true;
+                        break;
+                    case 3620:
+                    case 1912:
+                        if (ringEffectMattersWalk(w, t.targetGroup, depth + 1, seenGroups) ||
+                            ringEffectMattersWalk(w, t.centerGroup, depth + 1, seenGroups))
+                            return true;
+                        break;
+                    case 2068:
+                        if (ExtProps const* ex = w.extOf(t))
+                            if (std::vector<double> const* list = ex->list(152))
+                                for (size_t k = 0; k + 1 < list->size(); k += 2)
+                                    if (ringEffectMattersWalk(w, static_cast<int>((*list)[k]), depth + 1, seenGroups))
+                                        return true;
+                        break;
+                    case 3607:
+                        if (ExtProps const* ex = w.extOf(t))
+                            if (std::vector<double> const* list = ex->list(435))
+                                for (size_t k = 0; k + 1 < list->size(); k += 2)
+                                    if (ringEffectMattersWalk(w, static_cast<int>((*list)[k]), depth + 1, seenGroups))
+                                        return true;
+                        break;
+                    default:
+                        break;
+                    }
                 }
-                switch (t.id) {
-                case 901:
-                case 1346:
-                case 1347:
-                case 1814:
-                case 3016:
-                    if (w.relevantGroup(t.targetGroup)) return true;
-                    break;
-                case 1049:
-                case 1268:
-                    if (ringEffectMatters(w, t.targetGroup, depth + 1)) return true;
-                    break;
-                default:
-                    break;
-                }
+                return false;
             }
-            return false;
+        }
+
+        // returns true if a toggle orb on this group changes gameplay (following spawns/chains up to 5 deep)
+        bool ringEffectMatters(World const& w, int group, int depth) {
+            std::vector<int> seenGroups;
+            return ringEffectMattersWalk(w, group, depth, seenGroups);
         }
 
         // at an impasse at x fx: which toggle orbs to take or avoid so the killer groups get moved or turned off
         CauseResult impasseCauses(World const& w, Game const& bg, CauseIndex& ix, std::vector<short> const& killerGroups, float fx) {
             ix.build(w);
+            int const maxG = static_cast<int>(ix.byTarget.size());
             CauseResult out;
             CauseWalk walk{w, bg, ix, fx, out, {}};
             for (short killer : killerGroups) {
-                if (killer <= 0 || killer >= 10000) continue;
+                if (killer <= 0 || killer >= maxG) continue;
                 for (int r : ix.byTarget[static_cast<size_t>(killer)]) {
                     Obj const& o = w.objs[static_cast<size_t>(r)];
                     bool const rescue = o.id == ObjId::MoveTrigger || o.id == ObjId::RotateTrigger ||
@@ -178,6 +233,7 @@ namespace ap::sim {
         // item conditions that would have avoided the impasse (same arguments as impasseCauses)
         std::vector<ItemTarget> itemTargetsFor(World const& w, Game const& bg, CauseIndex& ix, std::vector<short> const& killerGroups, float fx) {
             ix.build(w);
+            int const maxG = static_cast<int>(ix.byTarget.size());
             std::vector<ItemTarget> out;
             auto fromCounters = [&](short group) {
                 for (int a : ix.byTarget[static_cast<size_t>(group)]) {
@@ -219,7 +275,7 @@ namespace ap::sim {
                         o.rect.y > py + 150.f)
                         continue;
                     for (short group : o.groups)
-                        if (group > 0 && group < 10000 && !trigGroupOn(bg, group) &&
+                        if (group > 0 && group < maxG && !trigGroupOn(bg, group) &&
                             std::find(offGroups.begin(), offGroups.end(), group) == offGroups.end())
                             offGroups.push_back(group);
                     if (offGroups.size() > 16) break;
@@ -227,7 +283,7 @@ namespace ap::sim {
                 for (short group : offGroups) fromCounters(group);
             }
             for (short killer : killerGroups) {
-                if (killer <= 0 || killer >= 10000) continue;
+                if (killer <= 0 || killer >= maxG) continue;
                 for (int r : ix.byTarget[static_cast<size_t>(killer)]) {
                     Obj const& o = w.objs[static_cast<size_t>(r)];
                     bool const rescue =
@@ -236,7 +292,7 @@ namespace ap::sim {
                     if (!rescue) continue;
                     if (!o.spawnTriggered && !(o.x > fx - 2400.f && o.x < fx + 600.f)) continue;
                     for (short group : o.groups) {
-                        if (group <= 0 || group >= 10000 || (!o.spawnTriggered && trigGroupOn(bg, group))) continue;
+                        if (group <= 0 || group >= maxG || (!o.spawnTriggered && trigGroupOn(bg, group))) continue;
                         fromCounters(group);
                     }
                 }
@@ -248,6 +304,7 @@ namespace ap::sim {
 
         // returns the item targets that are not met, or that are met but have a trigger that should not have fired, and that can be avoided by not touching some triggers
         void avoidTargets(World const& w, Game const& bg, CauseIndex& ix, std::vector<short> const& killerGroups, float fx, std::vector<ItemTarget>& out) {
+            int const maxG = static_cast<int>(ix.byTarget.size());
             std::vector<short> groups(killerGroups.begin(), killerGroups.end());
             {
                 float const py = bg.p1.y;
@@ -257,14 +314,14 @@ namespace ap::sim {
                         o.rect.y > py + 600.f)
                         continue;
                     for (short gr : o.groups)
-                        if (gr > 0 && gr < 10000 && trigGroupOn(bg, gr) &&
+                        if (gr > 0 && gr < maxG && trigGroupOn(bg, gr) &&
                             std::find(groups.begin(), groups.end(), gr) == groups.end())
                             groups.push_back(gr);
                     if (groups.size() > 64) break;
                 }
             }
             for (short killer : groups) {
-                if (killer <= 0 || killer >= 10000) continue;
+                if (killer <= 0 || killer >= maxG) continue;
                 for (int a : ix.byTarget[static_cast<size_t>(killer)]) {
                     Obj const& c = w.objs[static_cast<size_t>(a)];
                     if ((c.id != ObjId::InstantCountTrigger && c.id != ObjId::CountTrigger) || !causeActivates(c) ||
@@ -301,7 +358,7 @@ namespace ap::sim {
                             x0 = std::min(x0, o.x);
                         else if (o.id == ObjId::PickupTrigger && o.spawnTriggered)
                             for (short gr : o.groups) {
-                                if (gr <= 0 || gr >= 10000) continue;
+                                if (gr <= 0 || gr >= maxG) continue;
                                 for (int s : ix.byTarget[static_cast<size_t>(gr)]) {
                                     Obj const& act = w.objs[static_cast<size_t>(s)];
                                     if ((act.id == 1595 || act.id == ObjId::ToggleOrb) && act.x < c.x &&
@@ -319,11 +376,12 @@ namespace ap::sim {
         // tries to find item compare triggers that would have avoided the impasse
         void compareTargets(World const& w, Game const& bg, CauseIndex& ix, std::vector<short> const& killerGroups, float fx, std::vector<ItemTarget>& out) {
             constexpr int kDepth = 5;
-            std::vector<char> inChain(10000, 0);
+            int const maxG = static_cast<int>(ix.byTarget.size());
+            std::vector<char> inChain(static_cast<size_t>(maxG), 0);
             std::vector<short> chain;
             std::vector<short> todo;
             for (short killer : killerGroups)
-                if (killer > 0 && killer < 10000 && !inChain[static_cast<size_t>(killer)]) {
+                if (killer > 0 && killer < maxG && !inChain[static_cast<size_t>(killer)]) {
                     inChain[static_cast<size_t>(killer)] = 1;
                     todo.push_back(killer);
                     chain.push_back(killer);
@@ -337,7 +395,7 @@ namespace ap::sim {
                                 o.id == ObjId::SpawnTrigger || (o.id == ObjId::ToggleTrigger && causeActivates(o));
                         if (!turnsOn) continue;
                         for (short g2 : o.groups)
-                            if (g2 > 0 && g2 < 10000 && !inChain[static_cast<size_t>(g2)]) {
+                            if (g2 > 0 && g2 < maxG && !inChain[static_cast<size_t>(g2)]) {
                                 inChain[static_cast<size_t>(g2)] = 1;
                                 next.push_back(g2);
                                 chain.push_back(g2);
@@ -352,7 +410,7 @@ namespace ap::sim {
                     if (rescue.id != ObjId::ToggleTrigger || !causeDeactivates(rescue) || !rescue.spawnTriggered)
                         continue;
                     for (short rg : rescue.groups) {
-                        if (rg <= 0 || rg >= 10000) continue;
+                        if (rg <= 0 || rg >= maxG) continue;
                         for (int ci : ix.byTarget[static_cast<size_t>(rg)]) {
                             Obj const& c = w.objs[static_cast<size_t>(ci)];
                             if (c.id != ObjId::ItemCompareTrigger || c.targetGroup != rg || c.spawnTriggered ||
@@ -373,7 +431,7 @@ namespace ap::sim {
                                     continue;
                                 if (!p.spawnTriggered && p.x < c.x && p.x > c.x - 3000.f) t.x0 = std::min(t.x0, p.x);
                                 for (short pg : p.groups) {
-                                    if (pg <= 0 || pg >= 10000) continue;
+                                    if (pg <= 0 || pg >= maxG) continue;
                                     for (int ai : ix.byTarget[static_cast<size_t>(pg)]) {
                                         Obj const& a = w.objs[static_cast<size_t>(ai)];
                                         if (!a.spawnTriggered && a.x < c.x && a.x > c.x - 3000.f)

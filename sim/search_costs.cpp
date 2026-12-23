@@ -200,10 +200,14 @@ namespace ap::sim {
             if (cues.passX.empty()) return 0;
             if (g.p1.isSideways) return 0;
             float const nowX = g.p1.x;
-            if (!(prevX < nowX)) return 0;
-            auto it = std::upper_bound(cues.passX.begin(), cues.passX.end(), std::make_pair(prevX, 1 << 30));
+            bool const rev = g.p1.isGoingLeft && nowX < prevX && (prevX - nowX) < 100.f;
+            if (!(prevX < nowX) && !rev) return 0;
+            float const xLo = rev ? nowX : prevX;
+            float const xHi = rev ? prevX : nowX;
+            auto it = rev ? std::lower_bound(cues.passX.begin(), cues.passX.end(), std::make_pair(xLo, -(1 << 30)))
+                          : std::upper_bound(cues.passX.begin(), cues.passX.end(), std::make_pair(xLo, 1 << 30));
             int cost = 0;
-            for (; it != cues.passX.end() && it->first <= nowX; ++it) {
+            for (; it != cues.passX.end() && (rev ? it->first < xHi : it->first <= xHi); ++it) {
                 int const k = it->second;
                 World::PortalCluster const& c =
                         k >= 0 ? (*cues.clusters)[static_cast<size_t>(k)] : cues.extra[static_cast<size_t>(-k - 1)];
@@ -351,10 +355,14 @@ namespace ap::sim {
             if (!(p.isShip || p.isBird || p.isDart || p.isSwing)) return 0;
             if (waveOnly && !p.isDart) return 0;
             float const nowX = p.x;
-            if (!(prevX < nowX)) return 0;
+            bool const rev = p.isGoingLeft && nowX < prevX && (prevX - nowX) < 100.f;
+            if (!(prevX < nowX) && !rev) return 0;
+            float const xLo = rev ? nowX : prevX;
+            float const xHi = rev ? prevX : nowX;
             int n = 0;
-            auto it = std::upper_bound(cues.passX.begin(), cues.passX.end(), std::make_pair(prevX, 1 << 30));
-            for (; it != cues.passX.end() && it->first <= nowX; ++it) {
+            auto it = rev ? std::lower_bound(cues.passX.begin(), cues.passX.end(), std::make_pair(xLo, -(1 << 30)))
+                          : std::upper_bound(cues.passX.begin(), cues.passX.end(), std::make_pair(xLo, 1 << 30));
+            for (; it != cues.passX.end() && (rev ? it->first < xHi : it->first <= xHi); ++it) {
                 World::PortalCluster const& c = clusterOf(cues, it->second);
                 if (c.speed || c.learned) continue;
                 bool exit = false;

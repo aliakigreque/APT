@@ -93,6 +93,8 @@ namespace ap::sim {
         bool speedSepGround = true;
         int slowMoCost = 0;
         bool floorReserve = false;
+        double tps = 240.0;
+        bool centerClicks = false;
         std::function<void(std::vector<uint8_t> const& prefix)> onPrefix;
         std::function<void()> threadInit;
     };

@@ -5,6 +5,7 @@
 #include "../sim/gd.hpp"
 #include "log.hpp"
 #include "settings.hpp"
+#include "tps_bypass.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -176,11 +177,13 @@ namespace ap {
         pl->m_resumeTimer = 0;
         float timeWarp = pl->m_gameState.m_timeWarp;
         if (!(timeWarp > 0.f) || timeWarp > 1.f) timeWarp = 1.f;
-        float const dt = timeWarp / 240.f;
+        double const tps = Settings::get().effectiveTps();
+        float const dt = timeWarp / static_cast<float>(tps);
 
         int const before = m_stepCounter;
         m_inStep = true;
         for (int guard = 0; guard < 8 && m_stepCounter == before && !m_died && !m_completed; ++guard) {
+            tps_bypass::DrivenStepScope const stepScope(1, tps);
             pl->update(dt);
         }
         m_inStep = false;
@@ -328,6 +331,13 @@ namespace ap {
         m_layer = pl;
         m_playMacro = macro;
         m_playing = true;
+        double const activeTps = Settings::get().effectiveTps();
+        double const macroTps = macro.tps > 0.0 ? macro.tps : 240.0;
+        if (std::abs(macroTps - activeTps) > 1e-3) {
+            Log::printf(
+                "macro playback: macro was made at {:g} TPS, game is running at {:g} TPS (enable/adjust TPS Bypass to match).",
+                macroTps, activeTps);
+        }
         saveFlags(pl);
         dismissPause(pl);
         seedRng(kSeed);

@@ -662,7 +662,7 @@ namespace ap::sim {
     void triggerObject(Game& g, int idx, int playerUid);
     void trigPlayerTouched(Game& g, Player& p, int idx);
     void trigCustomRing(Game& g, Player& p, int idx);
-    void trigGameEvent(Game& g, int event, int extra = 0);
+    void trigGameEvent(Game& g, int event, int extra = 0, int playerId = 0);
     extern thread_local Game* g_evGame;
 
     struct EventGameScope {
@@ -676,8 +676,8 @@ namespace ap::sim {
     };
 
     // sends a game event from player code, if a game is running
-    inline void playerGameEvent(int event, int extra = 0) {
-        if (g_evGame) trigGameEvent(*g_evGame, event, extra);
+    inline void playerGameEvent(int event, int extra = 0, int playerId = 0) {
+        if (g_evGame) trigGameEvent(*g_evGame, event, extra, playerId);
     }
 
     int objectTypeToGameEvent(int type);

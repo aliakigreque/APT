@@ -816,7 +816,7 @@ namespace ap::sim {
                     setPortal();
                     layerFlipGravity(g, player, true, object.o->hasNoEffects || object.o->hide);
                     activatedByPlayer(player, object);
-                    trigGameEvent(g, GameEvent::PortalGravityFlip);
+                    trigGameEvent(g, GameEvent::PortalGravityFlip, 0, player.uniqueID);
                 }
                 break;
             case NormalGravityPortal:
@@ -824,7 +824,7 @@ namespace ap::sim {
                     setPortal();
                     layerFlipGravity(g, player, false, object.o->hasNoEffects || object.o->hide);
                     activatedByPlayer(player, object);
-                    trigGameEvent(g, GameEvent::PortalGravityNormal);
+                    trigGameEvent(g, GameEvent::PortalGravityNormal, 0, player.uniqueID);
                 }
                 break;
             case ShipPortal:
@@ -870,7 +870,7 @@ namespace ap::sim {
                     propellPlayer(player, 0.8f, object.o->hasNoEffects, 10);
                     layerFlipGravity(g, player, newUpsideDown, true);
                     player.padRingRelated = true;
-                    trigGameEvent(g, GameEvent::GravityPad);
+                    trigGameEvent(g, GameEvent::GravityPad, 0, player.uniqueID);
                 }
                 break;
             }
@@ -892,7 +892,7 @@ namespace ap::sim {
                     setPortal();
                     toggleFlipped(g, type == InverseMirrorPortal, object.o->hasNoEffects);
                     triggerActivated(object);
-                    trigGameEvent(g, type == InverseMirrorPortal ? GameEvent::PortalFlip : GameEvent::PortalUnFlip);
+                    trigGameEvent(g, type == InverseMirrorPortal ? GameEvent::PortalFlip : GameEvent::PortalUnFlip, 0, player.uniqueID);
                 }
                 break;
             case BallPortal:
@@ -915,7 +915,7 @@ namespace ap::sim {
                     setPortal();
                     togglePlayerScale(player, false, object.o->hasNoEffects);
                     activatedByPlayer(player, object);
-                    trigGameEvent(g, GameEvent::PortalNormalScale);
+                    trigGameEvent(g, GameEvent::PortalNormalScale, 0, player.uniqueID);
                 }
                 break;
             case MiniSizePortal:
@@ -923,7 +923,7 @@ namespace ap::sim {
                     setPortal();
                     togglePlayerScale(player, true, object.o->hasNoEffects);
                     activatedByPlayer(player, object);
-                    trigGameEvent(g, GameEvent::PortalMiniScale);
+                    trigGameEvent(g, GameEvent::PortalMiniScale, 0, player.uniqueID);
                 }
                 break;
             case UfoPortal:
@@ -957,7 +957,7 @@ namespace ap::sim {
                         trigCoin(g, idx);
                 }
                 object.mut().destroyed = true;
-                if (fire) trigGameEvent(g, type == Collectible ? GameEvent::PickupItem : GameEvent::UserCoin);
+                if (fire) trigGameEvent(g, type == Collectible ? GameEvent::PickupItem : GameEvent::UserCoin, 0, player.uniqueID);
                 break;
             }
             case DualPortal:
@@ -965,7 +965,7 @@ namespace ap::sim {
                     setPortal();
                     toggleDualMode(g, object, true, player, false);
                     triggerActivated(object);
-                    trigGameEvent(g, GameEvent::PortalDualOn);
+                    trigGameEvent(g, GameEvent::PortalDualOn, 0, player.uniqueID);
                 }
                 break;
             case SoloPortal:
@@ -973,7 +973,7 @@ namespace ap::sim {
                     setPortal();
                     toggleDualMode(g, object, false, player, false);
                     triggerActivated(object);
-                    trigGameEvent(g, GameEvent::PortalDualOff);
+                    trigGameEvent(g, GameEvent::PortalDualOff, 0, player.uniqueID);
                 }
                 break;
             case Slope:
@@ -1010,7 +1010,7 @@ namespace ap::sim {
                 break;
             case TeleportPortal:
                 if (canBeActivatedByPlayer(g, player, object)) {
-                    trigGameEvent(g, GameEvent::PortalTeleport);
+                    trigGameEvent(g, GameEvent::PortalTeleport, 0, player.uniqueID);
                     teleportPlayer(g, object, player);
                     refreshRect = true;
                 }
@@ -1089,7 +1089,7 @@ namespace ap::sim {
                     setPortal();
                     layerFlipGravity(g, player, !player.isUpsideDown, object.o->hasNoEffects || object.o->hide);
                     activatedByPlayer(player, object);
-                    trigGameEvent(g, GameEvent::PortalGravityInvert);
+                    trigGameEvent(g, GameEvent::PortalGravityInvert, 0, player.uniqueID);
                 }
                 break;
             case TeleportOrb:
@@ -1651,10 +1651,10 @@ namespace ap::sim {
                 g.hazGap = std::min(g.hazGap, rectGap(playerBox, box));
             } else {
                 hit = playerCircleCollision(g, player, o);
-                Point const center = o.getPosition();
+                Point const center = o.getRealPosition();
                 float const distance = std::sqrt((player.x - center.x) * (player.x - center.x) +
                                                  (player.y - center.y) * (player.y - center.y));
-                float const radius = o.o->radius;
+                float const radius = o.circleRadius();
                 g.tickGap = std::min(g.tickGap, distance - (playerBox.w * 0.5f + radius));
                 g.hazGap = std::min(g.hazGap, distance - (playerBox.w * 0.5f + radius));
             }

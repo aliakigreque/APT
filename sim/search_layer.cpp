@@ -15,8 +15,8 @@ namespace ap::sim {
             int const lostTick = opt.waitFor->load(std::memory_order_relaxed);
             if (lostTick >= 0 && lostTick != lastLostSeen) {
                 lastLostSeen = lostTick;
-                constexpr int kLostBack = 1200;
-                int const keep = std::max(hard.front().tick + kFixedAhead, lostTick - kLostBack);
+                int const kLostBack = scaleTicks(1200);
+                int const keep = std::max(hard.front().tick + fixedAhead, lostTick - kLostBack);
                 int const popped = retractUnplayed(keep, hard.front().tick);
                 for (auto& e : spotRungs)
                     if (e.first > hard.back().tick) e.second = 0;
@@ -71,7 +71,19 @@ namespace ap::sim {
                 minDebtAll = std::min(minDebtAll, node->debt);
                 if (node->g->completed) minDebtDone = std::min(minDebtDone, node->debt);
             }
-            if (minDebtAll < minDebtDone && tick < endTick) anyCompleted = false;
+            if (minDebtAll < minDebtDone && tick < endTick) {
+                if (completedSettleStart < 0 || minDebtAll < completedBestDebt) {
+                    completedSettleStart = tick;
+                    completedBestDebt = minDebtAll;
+                }
+                if (tick - completedSettleStart < scaleTicks(120)) anyCompleted = false;
+            } else {
+                completedSettleStart = -1;
+                completedBestDebt = (1 << 30);
+            }
+        } else {
+            completedSettleStart = -1;
+            completedBestDebt = (1 << 30);
         }
         if (tick >= endTick || anyCompleted) {
             finalResult = finish(bestOf(anyCompleted), true, anyCompleted ? "level complete" : "horizon reached");
@@ -84,16 +96,7 @@ namespace ap::sim {
     auto SearchRun::prepareLayer() -> void {
         nLive = live.size();
         lastLiveX = (nLive && live[0]->g) ? live[0]->g->p1.x : 0.f;
-        if (!mustTakes.empty() && nLive) {
-            float maxLiveX = -1e30f;
-            for (size_t i = 0; i < nLive; ++i)
-                if (live[i]->g) maxLiveX = std::max(maxLiveX, live[i]->g->p1.x);
-            bool const minAll = [&] {
-                for (size_t i = 0; i < nLive; ++i)
-                    if (live[i]->g && live[i]->g->p1.x <= maxLiveX - 1.f) return false;
-                return true;
-            }();
-            (void)minAll;
+        if (!mustTakes.empty() && nLive && !(live[0]->g && live[0]->g->p1.isGoingLeft)) {
             float minLiveX = 1e30f;
             for (size_t i = 0; i < nLive; ++i)
                 if (live[i]->g) minLiveX = std::min(minLiveX, live[i]->g->p1.x);
@@ -103,7 +106,7 @@ namespace ap::sim {
         layerQY = qY;
         layerQV = qV;
         {
-            if (opt.playedTicks && !dynSpeedX.empty() && nLive) {
+            if (!dynSpeedX.empty() && nLive) {
                 auto it = std::lower_bound(dynSpeedX.begin(), dynSpeedX.end(), lastLiveX - 60.f);
                 if (it != dynSpeedX.end() && *it <= lastLiveX + 900.f && qY >= opt.quantY) {
                     layerQY = qY * 0.5f;
@@ -120,7 +123,7 @@ namespace ap::sim {
                     fineNow = true;
                     break;
                 }
-        lineageBoundary = (tick % kLineagePeriod) == 0;
+        lineageBoundary = (tick % lineagePeriod) == 0;
         for (auto& pt : part) pt.clear();
         for (auto& v : killersOf) v.clear();
         for (auto& v : awayKillsOf) v.clear();
@@ -194,7 +197,7 @@ namespace ap::sim {
                 if (!v.empty()) lastRevisitX = v.back();
             }
             if (nRevK) {
-                if (debugOptions().check && tick - lastRevisitKillTick > 240)
+                if (debugOptions().check && tick - lastRevisitKillTick > scaleTicks(240))
                     std::fprintf(stderr, "[back] tick %d : %zu lineage(s) brought back to x %.0f in the part already played, dropped\n", tick, nRevK, lastRevisitX);
                 lastRevisitKillTick = tick;
                 res.stats.revisitKills += static_cast<long>(nRevK);
@@ -262,7 +265,7 @@ namespace ap::sim {
                 track.rankPre = -1;
                 track.nPre = static_cast<int>(liveNext.size());
                 if (Game const* trackedGame = track.at(tick + 1)) {
-                    Key const trackKey = makeKey(*trackedGame, qY, qV);
+                    Key const trackKey = makeKey(*trackedGame, layerQY, layerQV);
                     for (size_t i = 0; i < liveNext.size(); ++i)
                         if (liveNext[i]->key == trackKey) {
                             track.rankPre = static_cast<int>(i);
@@ -319,13 +322,14 @@ namespace ap::sim {
             spotX = -1e30f;
         }
         frontX = (!liveNext.empty() && liveNext[0]->g) ? liveNext[0]->g->p1.x : 0.f;
-        narrowAfter = opt.playedTicks ? 120 : 480;
+        narrowAfter = opt.playedTicks ? scaleTicks(120) : scaleTicks(480);
         if ((beam > opt.beamWidth || qY != opt.quantY || gapNow != opt.minPressGap) && widenedAtTick >= 0 &&
             tick - widenedAtTick > narrowAfter && frontX > holdX + 60.f && spotTick < 0) {
             beam = opt.beamWidth;
             qY = opt.quantY;
             qV = opt.quantV;
             gapNow = opt.minPressGap;
+            currentRung = 0;
         }
     }
 
@@ -336,13 +340,13 @@ namespace ap::sim {
             int const played = opt.playedTicks->load();
             int const lead = tick - played;
             if (played > res.startTick) {
-                if (lead < 240)
+                if (lead < scaleTicks(240))
                     beamEff = std::max(40, beam / 3);
-                else if (lead < 480)
+                else if (lead < scaleTicks(480))
                     beamEff = std::max(50, beam / 2);
-                else if (lead < 1200)
+                else if (lead < scaleTicks(1200))
                     beamEff = std::max(60, beam * 2 / 3);
-                else if (lead < 2400)
+                else if (lead < scaleTicks(2400))
                     beamEff = std::max(75, beam * 5 / 6);
             }
             if (beamEff < beam) lastReducedTick = tick;
@@ -412,7 +416,7 @@ namespace ap::sim {
         if (liveNext.size() > 1) {
             bool allOff = true;
             for (Node* node : liveNext)
-                if (!node->g || node->span.cdFrom < 0 || node->g->tick - node->span.cdFrom < kCutsceneTicks ||
+                if (!node->g || node->span.cdFrom < 0 || node->g->tick - node->span.cdFrom < cutsceneTicks ||
                     (node->g->isDualMode && !node->g->p2.controlsDisabled)) {
                     allOff = false;
                     break;
@@ -436,7 +440,7 @@ namespace ap::sim {
                     TrigHeavy const& H = (node->g->trig.on && node->g->trig.h) ? node->g->trig.r() : noTrig;
                     Key bare = node->key;
                     bare.extra = 0;
-                    bool const still = node->span.held >= kCutsceneTicks;
+                    bool const still = node->span.held >= cutsceneTicks;
                     uint64_t sig = still ? 0x2545f4914f6cdd1dull : mix64(static_cast<uint64_t>(KeyHash{}(bare)), static_cast<uint64_t>(H.offCount));
                     sig = mix64(sig, node->span.choiceSig);
                     if (!still) {
@@ -463,7 +467,7 @@ namespace ap::sim {
             {
                 size_t writePos = 0;
                 for (size_t i = 0; i < liveNext.size(); ++i) {
-                    int& keyUses = keyCount[static_cast<uint32_t>(KeyHash{}(liveNext[i]->key))];
+                    int& keyUses = keyCount[static_cast<uint64_t>(KeyHash{}(liveNext[i]->key))];
                     if (keyUses++ < kVariants)
                         liveNext[writePos++] = liveNext[i];
                     else
@@ -482,7 +486,7 @@ namespace ap::sim {
                     divF.resize(nNodes);
                     for (size_t i = 0; i < nNodes; ++i) {
                         Player const& p = liveNext[i]->g->p1;
-                        divF[i] = DivF{(p.isSideways ? p.x : p.y) * 0.125f, static_cast<float>(p.yVelocity) * 0.5f, liveNext[i]->cls & 0x3ffu};
+                        divF[i] = DivF{(p.isSideways ? p.x : p.y) * 0.125f, static_cast<float>(p.yVelocity) * 0.5f, static_cast<uint32_t>(liveNext[i]->cls & 0x3ffu)};
                     }
                     for (int slot = 0; slot < reserve; ++slot) {
                         size_t pick = static_cast<size_t>(slot);
@@ -516,12 +520,12 @@ namespace ap::sim {
             }
 
             if (opt.floorReserve && static_cast<int>(liveNext.size()) > maxKeep && maxKeep >= 32) {
-                auto coarseOf = [](Node const* node) {
+                auto coarseOf = [](Node const* node) -> uint64_t {
                     Player const& p = node->g->p1;
                     float const pos = p.isSideways ? p.x : p.y;
-                    uint32_t const yBand = static_cast<uint32_t>(
+                    uint64_t const yBand = static_cast<uint64_t>(
                             std::clamp(static_cast<int>(std::floor(pos / 300.f)) + 1024, 0, 0x3fffff));
-                    return (node->cls & 0x3ffu) | (yBand << 10);
+                    return (node->cls & 0x3ffull) | (yBand << 10);
                 };
                 coarseCount.clear();
                 for (Node* node : liveNext) coarseCount[coarseOf(node)] = 0;
@@ -578,32 +582,71 @@ namespace ap::sim {
                 liveNext.insert(liveNext.end(), variantsBuf.begin(), variantsBuf.end());
             if (static_cast<int>(liveNext.size()) > maxKeep && maxKeep >= 16) {
                 size_t replace = static_cast<size_t>(maxKeep);
-                size_t const replaceMin = static_cast<size_t>(maxKeep - std::max(4, maxKeep / 10));
-                auto reserve = [&](auto&& sigOf) {
-                    std::vector<uint64_t> keptSigs;
-                    for (size_t i = 0; i < static_cast<size_t>(maxKeep); ++i) {
-                        uint64_t const sig = sigOf(liveNext[i]);
-                        if (std::find(keptSigs.begin(), keptSigs.end(), sig) == keptSigs.end()) keptSigs.push_back(sig);
-                    }
-                    for (size_t i = static_cast<size_t>(maxKeep); i < liveNext.size() && keptSigs.size() < 8 &&
+                size_t const tailBudget = std::min<size_t>(96, static_cast<size_t>(std::max(4, maxKeep / 8)));
+                size_t const replaceMin = static_cast<size_t>(maxKeep) - tailBudget;
+                size_t const sigCap = std::max<size_t>(8, tailBudget / 2);
+                auto reserveSig = [&](auto&& sigOf) {
+                    coarseCount.clear();
+                    for (size_t i = 0; i < static_cast<size_t>(maxKeep); ++i)
+                        coarseCount[sigOf(liveNext[i])] = 1;
+                    size_t keptCount = coarseCount.size();
+                    for (size_t i = static_cast<size_t>(maxKeep); i < liveNext.size() && keptCount < sigCap &&
                         replace > replaceMin; ++i) {
                         uint64_t const sig = sigOf(liveNext[i]);
-                        if (std::find(keptSigs.begin(), keptSigs.end(), sig) != keptSigs.end()) continue;
-                        keptSigs.push_back(sig);
+                        if (coarseCount.contains(sig)) continue;
+                        coarseCount[sig] = 1;
+                        ++keptCount;
                         --replace;
                         std::swap(liveNext[replace], liveNext[i]);
                     }
                 };
-                reserve([&](Node const* node) {
-                    return node->g->tick - node->span.choiceTick <= kChoiceFresh && node->span.cdFrom >= 0 ? node->span.choiceSig : 0;
+                reserveSig([&](Node const* node) {
+                    return node->g->tick - node->span.choiceTick <= choiceFresh && node->span.cdFrom >= 0 ? node->span.choiceSig : uint64_t{0};
                 });
-                reserve([](Node const* node) {
+                reserveSig([](Node const* node) {
                     if (!node->g->trig.on || !node->g->trig.h) return uint64_t{0};
                     TrigHeavy const& H = node->g->trig.r();
+                    auto mix = [](uint64_t h, uint64_t v) {
+                        h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+                        h *= 0xff51afd7ed558ccdull;
+                        return h;
+                    };
                     uint64_t sig = 0x6c62272e07bb0142ull ^ static_cast<uint64_t>(H.offCount);
-                    for (uint64_t bits : H.offBits) {
-                        sig ^= bits + 0x9e3779b97f4a7c15ull + (sig << 6) + (sig >> 2);
-                        sig *= 0xff51afd7ed558ccdull;
+                    for (uint64_t bits : H.offBits) sig = mix(sig, bits);
+                    for (auto const& kv : H.items.items) {
+                        sig = mix(sig, static_cast<uint64_t>(static_cast<uint32_t>(kv.first)));
+                        sig = mix(sig, static_cast<uint64_t>(static_cast<uint32_t>(kv.second)));
+                    }
+                    for (CountAction const& ca : H.counts) {
+                        uint64_t const packed =
+                                (static_cast<uint64_t>(static_cast<uint32_t>(ca.item)) << 32) ^
+                                (static_cast<uint64_t>(static_cast<uint32_t>(ca.target)) << 8) ^
+                                static_cast<uint64_t>(ca.stopped ? 1u : 0u) ^
+                                static_cast<uint64_t>(ca.paused ? 2u : 0u) ^
+                                (static_cast<uint64_t>(static_cast<uint32_t>(ca.prev)) << 2);
+                        sig = mix(sig, packed);
+                    }
+                    for (TimerItem const& tm : H.timers) {
+                        int64_t const tq = static_cast<int64_t>(std::floor(tm.time * 20.0));
+                        uint64_t const packed =
+                                (static_cast<uint64_t>(static_cast<uint32_t>(tm.id)) << 32) ^
+                                static_cast<uint64_t>(tq) ^
+                                (tm.running ? (1ull << 62) : 0ull) ^
+                                (tm.disabled ? (1ull << 63) : 0ull);
+                        sig = mix(sig, packed);
+                    }
+                    for (auto const& sq : H.seqs.items) {
+                        sig = mix(sig, static_cast<uint64_t>(sq.first));
+                        sig = mix(sig, static_cast<uint64_t>(static_cast<uint32_t>(sq.second.count)));
+                    }
+                    for (SpawnAction const& sp : H.spawnQueue) {
+                        if (sp.finished) continue;
+                        int64_t const rem = static_cast<int64_t>(std::floor((sp.delay - sp.elapsed) * 20.0));
+                        uint64_t const packed =
+                                (static_cast<uint64_t>(static_cast<uint32_t>(sp.group)) << 32) ^
+                                static_cast<uint64_t>(rem) ^
+                                (sp.paused ? (1ull << 63) : 0ull);
+                        sig = mix(sig, packed);
                     }
                     return sig;
                 });
@@ -616,7 +659,7 @@ namespace ap::sim {
     auto SearchRun::traceTracked() -> void {
         if (track.on)
             if (Game const* trackedGame = track.at(tick + 1)) {
-                Key const trackKey = makeKey(*trackedGame, qY, qV);
+                Key const trackKey = makeKey(*trackedGame, layerQY, layerQV);
                 int rank = -1;
                 for (size_t i = 0; i < liveNext.size(); ++i)
                     if (liveNext[i]->key == trackKey) {
@@ -638,9 +681,9 @@ namespace ap::sim {
                             twin.p1.isUpsideDown != trackedGame->p1.isUpsideDown)
                             continue;
                         {
-                            Key const twinKey = makeKey(twin, qY, qV);
-                            Key const trackedKey = makeKey(*trackedGame, qY, qV);
-                            std::fprintf(stderr, "[twin] keys x %d/%d y %d/%d v %d/%d flags %08x/%08x extra %08x/%08x\n", twinKey.x, trackedKey.x, twinKey.y, trackedKey.y, twinKey.v, trackedKey.v, twinKey.flags, trackedKey.flags, twinKey.extra, trackedKey.extra);
+                            Key const twinKey = makeKey(twin, layerQY, layerQV);
+                            Key const trackedKey = makeKey(*trackedGame, layerQY, layerQV);
+                            std::fprintf(stderr, "[twin] keys x %d/%d y %d/%d v %d/%d flags %08x/%08x extra %016llx/%016llx\n", twinKey.x, trackedKey.x, twinKey.y, trackedKey.y, twinKey.v, trackedKey.v, twinKey.flags, trackedKey.flags, static_cast<unsigned long long>(twinKey.extra), static_cast<unsigned long long>(trackedKey.extra));
                         }
                         std::fprintf(stderr, "    [twin] cost %d held %d/%d objects %zu/%zu touched %zu/%zu orbs %zu/%zu :", node->cost, twin.p1.holdingJump, trackedGame->p1.holdingJump,
                                     static_cast<size_t>(twin.objState.size()),
@@ -690,12 +733,13 @@ namespace ap::sim {
                             std::fabs(twin.p1.y - trackedGame->p1.y) > 0.5f ||
                             std::fabs(twin.p1.yVelocity - trackedGame->p1.yVelocity) > 0.5f)
                             continue;
-                        Key const twinKey = makeKey(twin, qY, qV);
-                        Key const trackedKey = makeKey(*trackedGame, qY, qV);
-                        std::fprintf(stderr, "[twin t%d] y %.3f/%.3f yv %.3f/%.3f held %d/%d flags %08x/%08x extra %08x/%08x cost %d last press %d\n",
+                        Key const twinKey = makeKey(twin, layerQY, layerQV);
+                        Key const trackedKey = makeKey(*trackedGame, layerQY, layerQV);
+                        std::fprintf(stderr, "[twin t%d] y %.3f/%.3f yv %.3f/%.3f held %d/%d flags %08x/%08x extra %016llx/%016llx cost %d last press %d\n",
                                     tick + 1, twin.p1.y, trackedGame->p1.y, twin.p1.yVelocity,
                                     trackedGame->p1.yVelocity, twin.p1.holdingJump, trackedGame->p1.holdingJump,
-                                    twinKey.flags, trackedKey.flags, twinKey.extra, trackedKey.extra, node->cost,
+                                    twinKey.flags, trackedKey.flags, static_cast<unsigned long long>(twinKey.extra),
+                                    static_cast<unsigned long long>(trackedKey.extra), node->cost,
                                     node->lastPress);
                         for (uint8_t button = 0; button < 2; ++button) {
                             Game twinNext = twin;
@@ -799,26 +843,27 @@ namespace ap::sim {
 
     // saves a soft restart point when the layer narrowed to one state
     auto SearchRun::keepSoftPoint() -> void {
-        if (tick % 48 == 0 && !live.empty() && live.size() <= 4) {
+        if (tick % scaleTicks(48) == 0 && !live.empty() && live.size() <= 4) {
             for (size_t i = 0; i < live.size(); ++i) {
                 Node const* node = live[i];
                 if (!node->g) continue;
-                bool const off = node->span.cdFrom >= 0 && node->g->tick - node->span.cdFrom >= kCutsceneTicks;
+                bool const off = node->span.cdFrom >= 0 && node->g->tick - node->span.cdFrom >= cutsceneTicks;
                 if (!off && !(live.size() == 1 && !revisitOn)) continue;
                 pubSnaps.push_back(PubSnap{*node->g, pathTo(static_cast<int>(i)), node->span});
             }
             while (pubSnaps.size() > 160) pubSnaps.pop_front();
         }
         if (opt.playedTicks && !live.empty() && live[0]->g && live[0]->span.cdFrom >= 0 &&
-            tick - live[0]->span.cdFrom >= kStallKeep)
+            tick - live[0]->span.cdFrom >= stallKeep)
             return;
-        if (live.size() == 1 && static_cast<int>(history.size()) >= 64 && tick - lastSoft >= 64 &&
+        int const minSoftHist = scaleTicks(64);
+        if (live.size() == 1 && static_cast<int>(history.size()) >= minSoftHist && tick - lastSoft >= minSoftHist &&
             tick >= noSoftBefore) {
             makeSoft();
             beam = opt.beamWidth;
             qY = opt.quantY;
             qV = opt.quantV;
-        } else if (opt.softInterval > 0 && tick - lastSoft >= opt.softInterval && live.size() > 1 && tick >= noSoftBefore) {
+        } else if (softInterval > 0 && tick - lastSoft >= softInterval && live.size() > 1 && tick >= noSoftBefore) {
             makeSoft();
         }
     }
@@ -826,13 +871,13 @@ namespace ap::sim {
     // publishes the part of the path all states agree on, and in live mode the path to play
     auto SearchRun::publishPrefix() -> void {
         if (!decisionZones.empty()) updateDecisionZones();
-        if (opt.commitInterval > 0 && tick - lastPublishCheck >= opt.commitInterval) {
+        if (commitInterval > 0 && tick - lastPublishCheck >= commitInterval) {
             lastPublishCheck = tick;
             int const depthAvail = tick - hard.back().tick;
-            int lag = opt.commitLag;
+            int lag = commitLag;
             int cut = depthAvail - lag;
             if (cut > 0) cut = std::min(cut, convergenceDepth());
-            cut = std::min(cut, depthAvail - 32);
+            cut = std::min(cut, depthAvail - scaleTicks(32));
             if (opt.playedTicks) cut = std::min(cut, choiceHoldTick() - hard.back().tick);
             if (cut > 0) publish(static_cast<size_t>(cut));
         }
@@ -843,7 +888,7 @@ namespace ap::sim {
     auto SearchRun::waitForPlayer() -> void {
         if (opt.playedTicks && opt.maxLead > 0 && (tick & 15) == 0 && tick - leadBase() > opt.maxLead) {
             auto const pauseStart = std::chrono::steady_clock::now();
-            while (!(cancel && cancel->load()) && tick - leadBase() > opt.maxLead - opt.leadResume && !(opt.starving && opt.starving->load(std::memory_order_relaxed))) {
+            while (!(cancel && cancel->load()) && tick - leadBase() > opt.maxLead - leadResume && !(opt.starving && opt.starving->load(std::memory_order_relaxed))) {
                 livePublish();
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }

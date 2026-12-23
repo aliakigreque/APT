@@ -2303,11 +2303,6 @@ namespace ap::sim {
                     auto& list = (o.cls == 1 && cameraOnlyTrigger(o.id)) ? w.cameraUnsupported : w.unsupported;
                     if (std::find(list.begin(), list.end(), entry) == list.end()) list.push_back(entry);
                 }
-                if (o.cls == 1 && o.id == ObjId::EventTrigger && o.ext >= 0 && w.prop(o, 525, 0.0) != 0.0) {
-                    std::string entry = "3604 (Event of a single player: not simulated)";
-                    if (std::find(w.approximations.begin(), w.approximations.end(), entry) == w.approximations.end())
-                        w.approximations.push_back(entry);
-                }
                 if (o.cls == 1 && o.id == ObjId::EventTrigger && o.ext < 0 && o.targetGroup > 0) {
                     std::vector<int> todo{o.targetGroup};
                     std::vector<char> seen(static_cast<size_t>(w.maxGroup) + 2, 0);

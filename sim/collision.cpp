@@ -163,7 +163,7 @@ namespace ap::sim {
                 landEvent = GameEvent::SoftLanding;
             else if (fallVelocity < -1.0)
                 landEvent = p.isOnGround2 ? GameEvent::TinyLanding : GameEvent::FeatherLanding;
-            if (landEvent) trigGameEvent(g, landEvent, material);
+            if (landEvent) trigGameEvent(g, landEvent, material, p.uniqueID);
             if (p.fallStartY != 0.f) {
                 float const fallDistance = std::fabs(p.fallStartY - p.y);
                 int const fallEvent = fallDistance > 450.f   ? GameEvent::FallVHigh
@@ -171,7 +171,7 @@ namespace ap::sim {
                                     : fallDistance > 150.f ? GameEvent::FallMed
                                     : fallDistance > 7.5f  ? GameEvent::FallLow
                                                             : GameEvent::None;
-                if (fallEvent) trigGameEvent(g, fallEvent, material);
+                if (fallEvent) trigGameEvent(g, fallEvent, material, p.uniqueID);
             }
             p.fallStartY = 0.f;
         }
@@ -356,12 +356,16 @@ namespace ap::sim {
         return Rect{centerX - width * 0.5f, centerY - height * 0.5f, width, height};
     }
 
-    static thread_local Game::RotOv tl_rotOv[64];
+    static thread_local std::vector<Game::RotOv> tl_rotOv;
 
     // turns an object 90 degrees around the player (sideways gameplay)
     void rotateGameplayObject(Game& g, Player& p, GObj object) {
-        if (g.rotOvN == 0) g.rotOv = tl_rotOv;
-        if (!object || g.rotOvFind(object.index) || g.rotOvN >= 64) return;
+        if (!object) return;
+        if (g.rotOvN == 0) {
+            tl_rotOv.clear();
+            g.rotOv = nullptr;
+        }
+        if (g.rotOvFind(object.index)) return;
         Point const pos = object.getRealPosition();
         float const sinA = gsin(1.5707964f);
         float const cosA = gcos(1.5707964f);
@@ -369,8 +373,12 @@ namespace ap::sim {
         float const offY = pos.y - p.y;
         float const rotatedX = (cosA * offX - sinA * offY) + p.x;
         float const rotatedY = cosA * offY + sinA * offX + p.y;
-        g.rotOv[g.rotOvN++] =
+        if (static_cast<size_t>(g.rotOvN) >= tl_rotOv.size())
+            tl_rotOv.resize(static_cast<size_t>(g.rotOvN) + 1);
+        tl_rotOv[static_cast<size_t>(g.rotOvN)] =
                 Game::RotOv{object.index, static_cast<double>(rotatedX - pos.x), static_cast<double>(rotatedY - pos.y)};
+        ++g.rotOvN;
+        g.rotOv = tl_rotOv.data();
     }
 
     // runs a collision in the rotated frame then turns the player move back
@@ -379,7 +387,6 @@ namespace ap::sim {
         float const startX = p.x;
         float const startY = p.y;
         int const savedCount = g.rotOvN;
-        Game::RotOv* const savedTable = g.rotOv;
         rotateGameplayObject(g, p, object);
         for (int slopeUid : p.potentialSlopes) rotateGameplayObject(g, p, g.objByUid(slopeUid));
         bool result = false;
@@ -391,7 +398,7 @@ namespace ap::sim {
         float const endY = p.y;
         setPosition(p, (endY - startY) + startX, startY - (endX - startX));
         g.rotOvN = savedCount;
-        g.rotOv = savedTable;
+        g.rotOv = savedCount > 0 ? tl_rotOv.data() : nullptr;
         return result;
     }
 
@@ -624,7 +631,7 @@ namespace ap::sim {
                         ceilingPath = true;
                     } else {
                         if (headSide && 0.0 < (self.isUpsideDown ? -1.0 : 1.0) * self.yVelocity)
-                            trigGameEvent(g, GameEvent::HitHead);
+                            trigGameEvent(g, GameEvent::HitHead, 0, self.uniqueID);
                         setPosition(self, self.x, static_cast<float>(static_cast<double>(halfH) + objectMaxY));
                         if (isCube) checkSnapJumpToObject(g, self, sourceObject);
                         if (!headAllowed || floorSide) {
@@ -695,7 +702,7 @@ namespace ap::sim {
                             if ((0.0 <= self.yVelocity || (self.isPlatformer && 0.0 < self.yVelocityRelated3) || self.wasOnSlope || fastMover) &&
                                 (!nearSlope || !aboveSlope)) {
                                 if (headSide && 0.0 < (self.isUpsideDown ? -1.0 : 1.0) * self.yVelocity) {
-                                    trigGameEvent(g, GameEvent::HitHead);
+                                    trigGameEvent(g, GameEvent::HitHead, 0, self.uniqueID);
                                 }
                                 setPosition(self, self.x, static_cast<float>(objectMinY - static_cast<double>(halfH)));
                                 if (isCube) checkSnapJumpToObject(g, self, sourceObject);
@@ -759,6 +766,8 @@ namespace ap::sim {
                     "%.3f\n",
                     checkInner, in.x, in.y, in.w, in.h, objectBox.x, objectBox.y, objectBox.w, objectBox.h, self.y);
         }
+        // Note: in GD 2.2091 (0x1404efd50:1409,1442), dash orb m_allowCollide stopDashing runs only in
+        // the platformer horizontal push-out branch, which is not modeled here.
         if (checkInner && !self.isPlatformer && !passable) {
             Rect const inner = playerInnerRect(self);
             if (intersectsRect(objectBox, inner)) {
@@ -1048,13 +1057,13 @@ namespace ap::sim {
             double const velocity = self.yVelocity;
             double const prevFallSpeed = self.fallSpeed;
             if (!self.isUpsideDown) {
-                if (velocity < -2.0 && -2.0 < prevFallSpeed) trigGameEvent(g, GameEvent::FallSpeedLow);
-                if (velocity < -7.0 && -7.0 < prevFallSpeed) trigGameEvent(g, GameEvent::FallSpeedMed);
-                if (velocity < -14.0 && -14.0 < prevFallSpeed) trigGameEvent(g, GameEvent::FallSpeedHigh);
+                if (velocity < -2.0 && -2.0 < prevFallSpeed) trigGameEvent(g, GameEvent::FallSpeedLow, 0, self.uniqueID);
+                if (velocity < -7.0 && -7.0 < prevFallSpeed) trigGameEvent(g, GameEvent::FallSpeedMed, 0, self.uniqueID);
+                if (velocity < -14.0 && -14.0 < prevFallSpeed) trigGameEvent(g, GameEvent::FallSpeedHigh, 0, self.uniqueID);
             } else {
-                if (2.0 < velocity && prevFallSpeed < 2.0) trigGameEvent(g, GameEvent::FallSpeedLow);
-                if (7.0 < velocity && prevFallSpeed < 7.0) trigGameEvent(g, GameEvent::FallSpeedMed);
-                if (14.0 < velocity && prevFallSpeed < 14.0) trigGameEvent(g, GameEvent::FallSpeedHigh);
+                if (2.0 < velocity && prevFallSpeed < 2.0) trigGameEvent(g, GameEvent::FallSpeedLow, 0, self.uniqueID);
+                if (7.0 < velocity && prevFallSpeed < 7.0) trigGameEvent(g, GameEvent::FallSpeedMed, 0, self.uniqueID);
+                if (14.0 < velocity && prevFallSpeed < 14.0) trigGameEvent(g, GameEvent::FallSpeedHigh, 0, self.uniqueID);
             }
         }
         self.fallSpeed = self.yVelocity;

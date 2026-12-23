@@ -34,7 +34,7 @@ namespace ap::sim::search_impl {
         int32_t y;
         int32_t v;
         uint32_t flags;
-        uint32_t extra;
+        uint64_t extra;
         // true if both search keys are equal
         bool operator==(Key const& other) const {
             return x == other.x && y == other.y && v == other.v && flags == other.flags && extra == other.extra;
@@ -577,18 +577,51 @@ namespace ap::sim::search_impl {
 
     // lowest x of an end trigger that fires by position, infinity if none
     inline float endActivationX(World const& w) {
-        std::unordered_map<int, std::vector<int>> spawners;
+        std::unordered_map<int, std::vector<int>> activators;
+        auto addTarget = [&](int group, int idx) {
+            if (group > 0) activators[group].push_back(idx);
+        };
         for (size_t i = 0; i < w.objs.size(); ++i) {
             Obj const& o = w.objs[i];
-            if (o.cls == 1 && o.id == ObjId::SpawnTrigger && o.targetGroup > 0)
-                spawners[o.targetGroup].push_back(static_cast<int>(i));
+            if (o.cls != 1) continue;
+            switch (o.id) {
+            case ObjId::SpawnTrigger:
+            case 1595: // Touch
+            case ObjId::EventTrigger:
+            case ObjId::CountTrigger:
+            case ObjId::InstantCountTrigger:
+            case ObjId::TimeEventTrigger:
+            case ObjId::CollisionTrigger:
+                addTarget(o.targetGroup, static_cast<int>(i));
+                break;
+            case ObjId::ItemCompareTrigger:
+            case ObjId::InstantCollisionTrigger:
+            case ObjId::RandomTrigger:
+                addTarget(o.targetGroup, static_cast<int>(i));
+                addTarget(o.centerGroup, static_cast<int>(i));
+                break;
+            case 3607: // Sequence
+                if (ExtProps const* ex = w.extOf(o))
+                    if (std::vector<double> const* list = ex->list(435))
+                        for (size_t k = 0; k + 1 < list->size(); k += 2)
+                            addTarget(static_cast<int>((*list)[k]), static_cast<int>(i));
+                break;
+            case ObjId::AdvancedRandomTrigger:
+                if (ExtProps const* ex = w.extOf(o))
+                    if (std::vector<double> const* list = ex->list(152))
+                        for (size_t k = 0; k + 1 < list->size(); k += 2)
+                            addTarget(static_cast<int>((*list)[k]), static_cast<int>(i));
+                break;
+            default:
+                break;
+            }
         }
         float best = std::numeric_limits<float>::infinity();
         for (size_t i = 0; i < w.objs.size(); ++i) {
             if (!(w.objs[i].cls == 1 && w.objs[i].id == ObjId::EndTrigger)) continue;
             std::vector<int> frontier{static_cast<int>(i)};
             std::vector<int> seen;
-            for (int depth = 0; depth < 6 && !frontier.empty(); ++depth) {
+            for (int depth = 0; depth < 8 && !frontier.empty(); ++depth) {
                 std::vector<int> next;
                 for (int k : frontier) {
                     if (std::find(seen.begin(), seen.end(), k) != seen.end()) continue;
@@ -600,8 +633,8 @@ namespace ap::sim::search_impl {
                     }
                     if (o.spawnTriggered)
                         for (short group : o.groups) {
-                            auto it = spawners.find(group);
-                            if (it != spawners.end()) next.insert(next.end(), it->second.begin(), it->second.end());
+                            auto it = activators.find(group);
+                            if (it != activators.end()) next.insert(next.end(), it->second.begin(), it->second.end());
                         }
                 }
                 frontier.swap(next);
@@ -617,7 +650,7 @@ namespace ap::sim::search_impl {
         bool any = false;
         bool coneMiss = false;
         for (auto const& a : cues.attract) {
-            float const ahead = a.x - p.x;
+            float const ahead = p.isGoingLeft ? (p.x - a.x) : (a.x - p.x);
             if (!(ahead > 0.f && ahead < kAttractAhead)) continue;
             float const dy = p.y < a.yLo ? a.yLo - p.y : (p.y > a.yHi ? p.y - a.yHi : 0.f);
             if (dy <= kAttractTol + (a.cone ? ahead * kAttractCone : 0.f)) return 0;
@@ -964,9 +997,12 @@ namespace ap::sim::search_impl {
         int backTick0 = 0;
         int lastPress = -1000000;
         int lastRelease = -1000000;
+        int lastPress2 = -1000000;
+        int lastRelease2 = -1000000;
         bool ringSincePress = false;
+        bool ringSincePress2 = false;
         Key key{};
-        uint32_t cls = 0;
+        uint64_t cls = 0;
         uint32_t lin0 = 0;
         uint32_t lin1 = 0;
         bool dead = false;
@@ -1028,11 +1064,18 @@ namespace ap::sim::search_impl {
         void build(World const& world) {
             if (w == &world) return;
             w = &world;
-            byTarget.assign(10000, {});
+            int maxTarget = std::max(9999, world.maxGroup);
+            for (Obj const& o : world.objs) {
+                if (o.cls == 1 || o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) {
+                    if (o.targetGroup > maxTarget) maxTarget = o.targetGroup;
+                    if (o.centerGroup > maxTarget) maxTarget = o.centerGroup;
+                }
+            }
+            byTarget.assign(static_cast<size_t>(maxTarget) + 2, {});
             for (size_t i = 0; i < world.objs.size(); ++i) {
                 Obj const& o = world.objs[i];
                 if ((o.cls == 1 || o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) && o.targetGroup > 0 &&
-                    o.targetGroup < 10000)
+                    static_cast<size_t>(o.targetGroup) < byTarget.size())
                     byTarget[static_cast<size_t>(o.targetGroup)].push_back(static_cast<int>(i));
             }
         }
@@ -1245,17 +1288,51 @@ namespace ap::sim::search_impl {
         return a.action < b.action;
     }
 
-    // class of a state for the beam quotas: mode, gravity, size, dual, y/10, x/60, y velocity
-    inline uint32_t classOfState(Key const& k, Game const& g) {
+    // class of a state for the beam quotas (64-bit, non-overlapping bitfields):
+    // mode/ud(0..7), mini(8), dual(9), hold(10), goingLeft(11), speedIdx(12..14),
+    // y/10(15..24), x/60(25..34), vy/2(35..39), sideways(40), p2 summary(41..63)
+    inline uint64_t classOfState(Key const& k, Game const& g) {
         uint32_t const flags = k.flags;
         float const vAxis = g.p1.isSideways ? g.p1.x : g.p1.y;
         float const fAxis = g.p1.isSideways ? g.p1.y : g.p1.x;
-        uint32_t const yBits =
-                static_cast<uint32_t>(std::max(0, static_cast<int>(std::floor(vAxis / 10.f)) + 64)) & 0x3ffu;
-        uint32_t const xBits = static_cast<uint32_t>(std::max(0, static_cast<int>(std::floor(fAxis / 60.f)))) & 0x3ffu;
-        uint32_t const vBits =
-                static_cast<uint32_t>(std::clamp(static_cast<int>(std::floor(g.p1.yVelocity / 2.0)) + 16, 0, 31));
-        return (flags & 0xffu) | (((flags >> 16) & 1u) << 8) | (((flags >> 21) & 1u) << 9) | (yBits << 10) | (xBits << 20) | ((vBits & 31u) << 27);
+        uint64_t const yBits =
+                static_cast<uint64_t>(std::max(0, static_cast<int>(std::floor(vAxis / 10.f)) + 64) & 0x3ff);
+        uint64_t const xBits =
+                static_cast<uint64_t>(std::max(0, static_cast<int>(std::floor(fAxis / 60.f))) & 0x3ff);
+        uint64_t const vBits =
+                static_cast<uint64_t>(std::clamp(static_cast<int>(std::floor(g.p1.yVelocity / 2.0)) + 16, 0, 31));
+        uint64_t cls = static_cast<uint64_t>(flags & 0xffu) |
+                       (static_cast<uint64_t>((flags >> 16) & 1u) << 8) |
+                       (static_cast<uint64_t>((flags >> 21) & 1u) << 9) |
+                       (static_cast<uint64_t>((flags >> 17) & 1u) << 10) |
+                       (static_cast<uint64_t>((flags >> 28) & 1u) << 11) |
+                       (static_cast<uint64_t>((flags >> 24) & 0x7u) << 12) |
+                       (yBits << 15) |
+                       (xBits << 25) |
+                       (vBits << 35) |
+                       (static_cast<uint64_t>((flags >> 27) & 1u) << 40);
+        if (g.isDualMode) {
+            Player const& p2 = g.p2;
+            uint64_t const p2Mode = p2.isShip     ? 1u
+                                  : p2.isBall   ? 2u
+                                  : p2.isBird   ? 3u
+                                  : p2.isDart   ? 4u
+                                  : p2.isRobot  ? 5u
+                                  : p2.isSpider ? 6u
+                                  : p2.isSwing  ? 7u
+                                                : 0u;
+            uint64_t const p2Sum = p2Mode |
+                                   (static_cast<uint64_t>(p2.isUpsideDown ? 1u : 0u) << 3) |
+                                   (static_cast<uint64_t>(p2.holdingJump ? 1u : 0u) << 4) |
+                                   (static_cast<uint64_t>(p2.isGoingLeft ? 1u : 0u) << 5) |
+                                   (static_cast<uint64_t>(p2.isDead ? 1u : 0u) << 6);
+            uint64_t const p2Y =
+                    static_cast<uint64_t>(std::clamp(static_cast<int>(std::floor(p2.y / 30.f)) + 64, 0, 255));
+            uint64_t const p2Dx =
+                    static_cast<uint64_t>(std::clamp(static_cast<int>(std::lround((p2.x - g.p1.x) / 30.f)) + 128, 0, 255));
+            cls |= (p2Sum << 41) | (p2Y << 48) | (p2Dx << 56);
+        }
+        return cls;
     }
 
     class CountTable {
@@ -1271,7 +1348,7 @@ namespace ap::sim::search_impl {
         }
 
         // counter of k, inserted at 0 if missing
-        int& operator[](uint32_t k) {
+        int& operator[](uint64_t k) {
             if ((m_count + 1) * 2 > m_slots.size()) grow();
             size_t const mask = m_slots.size() - 1;
             size_t i = static_cast<size_t>(KeyHash::splitmix(k)) & mask;
@@ -1289,12 +1366,24 @@ namespace ap::sim::search_impl {
             }
         }
 
+        // true if k is already in the table
+        bool contains(uint64_t k) const {
+            size_t const mask = m_slots.size() - 1;
+            size_t i = static_cast<size_t>(KeyHash::splitmix(k)) & mask;
+            for (;;) {
+                Slot const& s = m_slots[i];
+                if (s.gen != m_gen) return false;
+                if (s.key == k) return true;
+                i = (i + 1) & mask;
+            }
+        }
+
         // number of keys in the table
         size_t size() const { return m_count; }
 
     private:
         struct Slot {
-            uint32_t key = 0;
+            uint64_t key = 0;
             int value = 0;
             uint32_t gen = 0;
         };
@@ -1487,11 +1576,13 @@ namespace ap::sim::search_impl {
         bool anchor;
     };
 
+    // gapDiv == 0 forces gap = 1 tick on deep backoff rungs while rung 0 (gapDiv == 1) strictly keeps opt.minPressGap
     constexpr Rung kLadder[] = {{240, 4, 0, 1, false},  {720, 4, 0, 2, true},   {720, 4, 0, 2, false},
                                 {240, 16, 0, 2, false}, {1440, 16, 0, 1, true}, {1440, 16, 0, 4, false},
-                                {240, 16, 1, 4, false}, {240, 16, 2, 4, false}, {2400, 16, 1, 1, false}};
+                                {240, 16, 1, 8, false}, {240, 16, 2, 0, false}, {2400, 16, 1, 0, false}};
 
     constexpr int kNLadder = static_cast<int>(sizeof(kLadder) / sizeof(kLadder[0]));
+    constexpr size_t kMaxItemTargets = 16;
 
     struct Tracker {
         bool on = false;
@@ -1583,6 +1674,44 @@ namespace ap::sim::search_impl {
         float lastLiveX;
         int rootTick;
         static size_t commonPrefixLen(std::vector<uint8_t> const& a, std::vector<uint8_t> const& b);
+        double tps = 240.0;
+        double tpsScale = 1.0;
+        int scaleTicks(int t240) const {
+            if (tpsScale == 1.0) return t240;
+            return std::max(1, static_cast<int>(std::llround(static_cast<double>(t240) * tpsScale)));
+        }
+        int scaleTicks0(int t240) const {
+            if (tpsScale == 1.0) return t240;
+            return t240 <= 0 ? 0 : std::max(1, static_cast<int>(std::llround(static_cast<double>(t240) * tpsScale)));
+        }
+        std::array<Rung, kNLadder> scaledLadder{};
+        int fourSeconds = kFourSeconds;
+        int softRoom = kSoftRoom;
+        int cutsceneTicks = kCutsceneTicks;
+        int fixedAhead = kFixedAhead;
+        int ringGap = kRingGap;
+        int lineagePeriod = kLineagePeriod;
+        int revisitAge = kRevisitAge;
+        int decisionSettle = kDecisionSettle;
+        int stallTicks = kStallTicks;
+        int stallKeep = kStallKeep;
+        int choiceFresh = kChoiceFresh;
+        int freeOutKill = kFreeOutKill;
+        int liveRungLead = kLiveRungLead;
+        int learnedBack = 720;
+        int commitInterval = 240;
+        int commitLag = 2400;
+        int softInterval = 240;
+        int minLead = 480;
+        int minLeadLow = 48;
+        int leadResume = 1200;
+        int stuckKill = 960;
+        int awayKill = 120;
+        int escapeKill = 140;
+        int escapeGrace = 60;
+        int currentRung = 0;
+        int completedSettleStart = -1;
+        int completedBestDebt = (1 << 30);
         int beam;
         int widenedAtTick;
         int gapNow;
@@ -1724,7 +1853,7 @@ namespace ap::sim::search_impl {
         bool inDeadChoice(int idx) const;
         std::vector<std::pair<float, int>> choiceObjs;
         static constexpr int kDeadChoiceKiller = -20;
-        static constexpr int kMaxDeadChoices = 8;
+        static constexpr int kMaxDeadChoices = 32;
         static constexpr int kChoiceTries = 8;
         Flow learnDeadChoice();
         struct AvoidTouch {
@@ -1891,6 +2020,8 @@ namespace ap::sim::search_impl {
             int const& nFrag;
             int const& nLastPress;
             int const& nLastRelease;
+            int const& nLastPress2;
+            int const& nLastRelease2;
             int const& nDebt;
             int const& nPdebt;
             int const& nOut;
@@ -1914,7 +2045,7 @@ namespace ap::sim::search_impl {
             bool const& persistWatch;
             int const& prevPersist;
             int const& prevTraps;
-            int (&itemV0)[4];
+            int (&itemV0)[kMaxItemTargets];
             int (&paceV0)[8];
             std::vector<int>& countV0;
             uint32_t& needMask;
@@ -1926,6 +2057,7 @@ namespace ap::sim::search_impl {
             RingList const& prevRings1;
             RingList& prevRings2;
             bool const& nRing;
+            bool const& nRing2;
             uint8_t (&acts)[4];
             int& nActs;
             bool const& segMode;
@@ -2116,7 +2248,7 @@ namespace ap::sim::search_impl {
         Flow restartBeforeTrap();
         // when the killers are moved by count triggers whose count is not reached, learns those counters as goals
         Flow learnCounterGoals();
-        // learns the items whose triggers move the killers (up to 4) as targets for the next tries
+        // learns the items whose triggers move the killers (up to kMaxItemTargets) as targets for the next tries
         Flow learnItemTargets();
         // remembers the toggle orbs and blocks just behind the front that change the killers
         Flow learnRingGoals();

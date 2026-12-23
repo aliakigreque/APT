@@ -31,6 +31,7 @@ namespace ap {
     class Macro {
     public:
         std::vector<Toggle> toggles;
+        double tps = 240.0;
 
         // removes every toggle
         void clear() { toggles.clear(); }

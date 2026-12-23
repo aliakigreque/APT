@@ -7,6 +7,7 @@
 #include "../simplanner.hpp"
 #include "../overlay.hpp"
 #include "../settings.hpp"
+#include "../tps_bypass.hpp"
 
 #include <Geode/Geode.hpp>
 #include <Geode/loader/SettingV3.hpp>
@@ -15,6 +16,7 @@
 #include <Geode/ui/TextInput.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
@@ -125,15 +127,34 @@ namespace ap::ui {
         class SettingsPopup : public Window {
             struct NumberRow {
                 char const* key;
-                int min;
-                int max;
-                int step;
+                double min;
+                double max;
+                double step;
+                bool isFloat = false;
                 TextInput* input = nullptr;
             };
             std::vector<NumberRow> m_rows;
             CCLabelBMFont* m_corner = nullptr;
-            static constexpr char const* kToggleKeys[] = {"auto-reset", "fast-search"};
+            CCLabelBMFont* m_tpsNote = nullptr;
+            static constexpr char const* kToggleKeys[] = {"auto-reset", "fast-search", "tps-bypass", "center-clicks"};
+            static constexpr int kToggleCount = 4;
             std::vector<CCMenuItemToggler*> m_toggles;
+
+            static std::string formatRowValue(NumberRow const& row) {
+                if (row.isFloat) return fmt::format("{:g}", Mod::get()->getSettingValue<double>(row.key));
+                return std::to_string(Mod::get()->getSettingValue<int64_t>(row.key));
+            }
+
+            void refreshTpsNote() {
+                if (!m_tpsNote) return;
+                if (tps_bypass::conflictDetected()) {
+                    m_tpsNote->setString("TPS bypass deferred: external mod patched GD");
+                    m_tpsNote->setColor({255, 160, 90});
+                    m_tpsNote->setVisible(true);
+                } else {
+                    m_tpsNote->setVisible(false);
+                }
+            }
 
         public:
             // usual cocos create
@@ -148,65 +169,76 @@ namespace ap::ui {
             }
 
         protected:
-            // one row per number setting, then the corner row and reset
+            // one row per number setting, then the corner row, toggles, and reset
             bool initSettings() {
-                if (!initWindow(360.f, 300.f, "Settings")) return false;
+                if (!initWindow(380.f, 365.f, "Settings")) return false;
                 m_rows = {
-                        {"max-cps", 2, 60, 1},
-                        {"search-beam", 100, 2400, 50},
-                        {"search-time-limit", 0, 3600, 10},
+                        {"max-cps", 2.0, 60.0, 1.0, false},
+                        {"search-beam", 100.0, 2400.0, 50.0, false},
+                        {"search-time-limit", 0.0, 3600.0, 10.0, false},
+                        {"tps-value", 10.0, 10000.0, 60.0, true},
                 };
-                char const* names[] = {"Max clicks per second", "Beam (states per tick)", "Offline time budget (s, 0 = none)"};
+                char const* names[] = {"Max clicks per second", "Beam (states per tick)", "Offline time budget (s, 0 = none)", "TPS (when TPS Bypass is on)"};
                 for (size_t i = 0; i < m_rows.size(); ++i) {
-                    float const y = 90.f - 32.f * static_cast<float>(i);
-                    auto* name = label(names[i], .35f);
+                    float const y = 118.f - 28.f * static_cast<float>(i);
+                    auto* name = label(names[i], .34f);
                     name->setAnchorPoint({0.f, .5f});
-                    m_mainLayer->addChildAtPosition(name, Anchor::Center, ccp(-160.f, y));
+                    m_mainLayer->addChildAtPosition(name, Anchor::Center, ccp(-170.f, y));
 
-                    auto* minus = CCMenuItemSpriteExtra::create(buttonSprite("-", "GJ_button_04.png", .6f), this, menu_selector(SettingsPopup::onStep));
+                    auto* minus = CCMenuItemSpriteExtra::create(buttonSprite("-", "GJ_button_04.png", .58f), this, menu_selector(SettingsPopup::onStep));
                     minus->setTag(static_cast<int>(i) * 2);
-                    m_buttonMenu->addChildAtPosition(minus, Anchor::Center, ccp(52.f, y));
+                    m_buttonMenu->addChildAtPosition(minus, Anchor::Center, ccp(54.f, y));
 
-                    auto* input = TextInput::create(60.f, "0", "bigFont.fnt");
-                    input->setCommonFilter(CommonFilter::Uint);
-                    input->setMaxCharCount(4);
-                    input->setScale(.8f);
-                    input->setString(std::to_string(Mod::get()->getSettingValue<int64_t>(m_rows[i].key)));
+                    auto* input = TextInput::create(m_rows[i].isFloat ? 68.f : 60.f, "0", "bigFont.fnt");
+                    input->setCommonFilter(m_rows[i].isFloat ? CommonFilter::UFloat : CommonFilter::Uint);
+                    input->setMaxCharCount(m_rows[i].isFloat ? 8 : 4);
+                    input->setScale(.78f);
+                    input->setString(formatRowValue(m_rows[i]));
                     input->setCallback([this, i](std::string const& text) { this->onTyped(i, text); });
-                    m_mainLayer->addChildAtPosition(input, Anchor::Center, ccp(100.f, y));
+                    m_mainLayer->addChildAtPosition(input, Anchor::Center, ccp(106.f, y));
                     m_rows[i].input = input;
 
-                    auto* plus = CCMenuItemSpriteExtra::create(buttonSprite("+", "GJ_button_04.png", .6f), this, menu_selector(SettingsPopup::onStep));
+                    auto* plus = CCMenuItemSpriteExtra::create(buttonSprite("+", "GJ_button_04.png", .58f), this, menu_selector(SettingsPopup::onStep));
                     plus->setTag(static_cast<int>(i) * 2 + 1);
-                    m_buttonMenu->addChildAtPosition(plus, Anchor::Center, ccp(148.f, y));
+                    m_buttonMenu->addChildAtPosition(plus, Anchor::Center, ccp(158.f, y));
                 }
 
-                float const cornerY = 90.f - 32.f * 3.f;
-                auto* name = label("Bot info position", .35f);
+                float const cornerY = 118.f - 28.f * 4.f;
+                auto* name = label("Bot info position", .34f);
                 name->setAnchorPoint({0.f, .5f});
-                m_mainLayer->addChildAtPosition(name, Anchor::Center, ccp(-160.f, cornerY));
-                auto* prev = CCMenuItemSpriteExtra::create(buttonSprite("<", "GJ_button_04.png", .6f), this, menu_selector(SettingsPopup::onCorner));
+                m_mainLayer->addChildAtPosition(name, Anchor::Center, ccp(-170.f, cornerY));
+                auto* prev = CCMenuItemSpriteExtra::create(buttonSprite("<", "GJ_button_04.png", .58f), this, menu_selector(SettingsPopup::onCorner));
                 prev->setTag(-1);
-                m_buttonMenu->addChildAtPosition(prev, Anchor::Center, ccp(52.f, cornerY));
-                m_corner = label(kStatusCorners[Settings::get().statusCorner], .35f);
-                m_mainLayer->addChildAtPosition(m_corner, Anchor::Center, ccp(100.f, cornerY));
-                auto* next = CCMenuItemSpriteExtra::create(buttonSprite(">", "GJ_button_04.png", .6f), this, menu_selector(SettingsPopup::onCorner));
+                m_buttonMenu->addChildAtPosition(prev, Anchor::Center, ccp(54.f, cornerY));
+                m_corner = label(kStatusCorners[Settings::get().statusCorner], .34f);
+                m_mainLayer->addChildAtPosition(m_corner, Anchor::Center, ccp(106.f, cornerY));
+                auto* next = CCMenuItemSpriteExtra::create(buttonSprite(">", "GJ_button_04.png", .58f), this, menu_selector(SettingsPopup::onCorner));
                 next->setTag(1);
-                m_buttonMenu->addChildAtPosition(next, Anchor::Center, ccp(148.f, cornerY));
+                m_buttonMenu->addChildAtPosition(next, Anchor::Center, ccp(158.f, cornerY));
 
-                char const* toggleNames[] = {"Auto reset (live dead end)", "Fastest search (less smooth)"};
-                for (int i = 0; i < 2; ++i) {
-                    float const y = cornerY - 32.f * static_cast<float>(i + 1);
-                    auto* name = label(toggleNames[i], .35f);
-                    name->setAnchorPoint({0.f, .5f});
-                    m_mainLayer->addChildAtPosition(name, Anchor::Center, ccp(-160.f, y));
+                char const* toggleNames[] = {
+                    "Auto reset (live dead end)",
+                    "Fastest search (less smooth)",
+                    "TPS Bypass (custom Hz)",
+                    "Center clicks (offline)",
+                };
+                for (int i = 0; i < kToggleCount; ++i) {
+                    float const y = cornerY - 28.f * static_cast<float>(i + 1);
+                    auto* tName = label(toggleNames[i], .34f);
+                    tName->setAnchorPoint({0.f, .5f});
+                    m_mainLayer->addChildAtPosition(tName, Anchor::Center, ccp(-170.f, y));
                     auto* toggler = CCMenuItemToggler::createWithStandardSprites(
-                            this, menu_selector(SettingsPopup::onToggle), .6f);
+                            this, menu_selector(SettingsPopup::onToggle), .58f);
                     toggler->toggle(Mod::get()->getSettingValue<bool>(kToggleKeys[i]));
                     toggler->setTag(i);
-                    m_buttonMenu->addChildAtPosition(toggler, Anchor::Center, ccp(148.f, y));
+                    m_buttonMenu->addChildAtPosition(toggler, Anchor::Center, ccp(158.f, y));
                     m_toggles.push_back(toggler);
                 }
+
+                m_tpsNote = CCLabelBMFont::create("", "chatFont.fnt");
+                m_tpsNote->setScale(.52f);
+                m_mainLayer->addChildAtPosition(m_tpsNote, Anchor::Center, ccp(0.f, cornerY - 28.f * 5.f + 2.f));
+                refreshTpsNote();
 
                 auto* reset = CCMenuItemSpriteExtra::create(buttonSprite("Reset to defaults", "GJ_button_06.png", .65f), this, menu_selector(SettingsPopup::onReset));
                 m_buttonMenu->addChildAtPosition(reset, Anchor::Bottom, ccp(0.f, 26.f));
@@ -214,11 +246,19 @@ namespace ap::ui {
             }
 
             // clamps and saves the value, then shows it
-            void setValue(size_t index, int value) {
+            void setValue(size_t index, double value) {
                 auto& row = m_rows[index];
+                if (!std::isfinite(value)) value = row.min;
                 value = std::clamp(value, row.min, row.max);
-                Mod::get()->setSettingValue<int64_t>(row.key, value);
-                row.input->setString(std::to_string(value));
+                if (row.isFloat) {
+                    Mod::get()->setSettingValue<double>(row.key, value);
+                    row.input->setString(fmt::format("{:g}", value));
+                } else {
+                    int64_t const iv = static_cast<int64_t>(std::llround(value));
+                    Mod::get()->setSettingValue<int64_t>(row.key, iv);
+                    row.input->setString(std::to_string(iv));
+                }
+                refreshTpsNote();
             }
 
             // - or + button
@@ -226,15 +266,26 @@ namespace ap::ui {
                 int const tag = sender->getTag();
                 size_t const i = static_cast<size_t>(tag / 2);
                 if (i >= m_rows.size()) return;
-                int const current = static_cast<int>(Mod::get()->getSettingValue<int64_t>(m_rows[i].key));
+                double const current = m_rows[i].isFloat
+                    ? Mod::get()->getSettingValue<double>(m_rows[i].key)
+                    : static_cast<double>(Mod::get()->getSettingValue<int64_t>(m_rows[i].key));
                 setValue(i, current + (tag % 2 ? m_rows[i].step : -m_rows[i].step));
             }
 
             // saves a typed value only if it's in range, onClose fixes the rest
             void onTyped(size_t index, std::string const& text) {
-                if (text.empty() || text.size() > 6) return;
+                if (text.empty() || text.size() > 10) return;
+                if (m_rows[index].isFloat) {
+                    char* end = nullptr;
+                    double const value = std::strtod(text.c_str(), &end);
+                    if (end != text.c_str() && std::isfinite(value) && value >= m_rows[index].min && value <= m_rows[index].max) {
+                        Mod::get()->setSettingValue<double>(m_rows[index].key, value);
+                        refreshTpsNote();
+                    }
+                    return;
+                }
                 int const value = std::atoi(text.c_str());
-                if (value >= m_rows[index].min && value <= m_rows[index].max) {
+                if (value >= static_cast<int>(m_rows[index].min) && value <= static_cast<int>(m_rows[index].max)) {
                     Mod::get()->setSettingValue<int64_t>(m_rows[index].key, value);
                 }
             }
@@ -242,8 +293,9 @@ namespace ap::ui {
             // the toggler state flips after this callback, hence the !
             void onToggle(CCObject* sender) {
                 int const i = sender->getTag();
-                if (i < 0 || i >= 2) return;
+                if (i < 0 || i >= kToggleCount) return;
                 Mod::get()->setSettingValue<bool>(kToggleKeys[i], !static_cast<CCMenuItemToggler*>(sender)->isToggled());
+                refreshTpsNote();
             }
 
             // next or previous corner, wraps around
@@ -257,11 +309,12 @@ namespace ap::ui {
             void onReset(CCObject*) {
                 resetSettingsToDefaults();
                 for (auto& row : m_rows) {
-                    row.input->setString(std::to_string(Mod::get()->getSettingValue<int64_t>(row.key)));
+                    row.input->setString(formatRowValue(row));
                 }
                 m_corner->setString(kStatusCorners[Settings::get().statusCorner]);
                 for (size_t i = 0; i < m_toggles.size(); ++i)
                     m_toggles[i]->toggle(Mod::get()->getSettingValue<bool>(kToggleKeys[i]));
+                refreshTpsNote();
                 Notification::create("Auto Pathing Tool: settings reset to defaults", NotificationIcon::Success)
                         ->show();
             }
@@ -270,8 +323,17 @@ namespace ap::ui {
             // out of range typed values get clamped
             void onClose(CCObject* sender) override {
                 for (size_t i = 0; i < m_rows.size(); ++i) {
-                    int const value = std::atoi(std::string(m_rows[i].input->getString()).c_str());
-                    if (value < m_rows[i].min || value > m_rows[i].max) setValue(i, value);
+                    std::string const raw(m_rows[i].input->getString());
+                    if (m_rows[i].isFloat) {
+                        char* end = nullptr;
+                        double const value = std::strtod(raw.c_str(), &end);
+                        if (end == raw.c_str() || !std::isfinite(value) || value < m_rows[i].min || value > m_rows[i].max)
+                            setValue(i, value);
+                    } else {
+                        int const value = std::atoi(raw.c_str());
+                        if (value < static_cast<int>(m_rows[i].min) || value > static_cast<int>(m_rows[i].max))
+                            setValue(i, static_cast<double>(value));
+                    }
                 }
                 Window::onClose(sender);
             }
@@ -746,7 +808,8 @@ namespace ap::ui {
                 auto const& macro = SimPlanner::get().macro();
                 if (macro.empty()) return "None yet: run the bot, record your inputs or load one.";
                 int const ticks = macro.toggles.back().step + 1;
-                return fmt::format("{} ticks ({:.1f} s), {} inputs", ticks, ticks / 240.0, macro.inputCount());
+                double const tps = macro.tps > 0.0 ? macro.tps : 240.0;
+                return fmt::format("{} ticks ({:.1f} s), {} inputs", ticks, ticks / tps, macro.inputCount());
             }
 
             // toggles an option from its checkbox (the state flips after this callback)

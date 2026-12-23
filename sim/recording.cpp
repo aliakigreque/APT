@@ -58,6 +58,7 @@ namespace ap::sim {
                 }
                 if (v.get("gatt")) rec.gameAttempts = v.intOr("gatt");
                 if (v.get("mp")) rec.modPlays = v.intOr("mp");
+                if (v.get("tps")) rec.tps = v.numOr("tps", 240.0);
                 if (v.get("rng0")) {
                     rec.hasRng0 = true;
                     rec.rng0 = static_cast<uint32_t>(v.numOr("rng0"));

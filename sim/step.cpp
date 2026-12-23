@@ -241,7 +241,7 @@ namespace ap::sim {
         applyCameraMode(g, object);
         int const mode = object.getType();
         updateDualGround(g, p, mode);
-        trigGameEvent(g, objectTypeToGameEvent(mode));
+        trigGameEvent(g, objectTypeToGameEvent(mode), 0, p.uniqueID);
         if (g.isDualMode && !g.twoPlayerMode) {
             Player& other = (p.uniqueID == g.p1.uniqueID) ? g.p2 : g.p1;
             bool otherSameMode = false;
@@ -357,7 +357,14 @@ namespace ap::sim {
             if (apply) flipGravity(p, flip, true);
         }
         if (id != 0xbce) activatedByPlayer(p, object);
-        if (p.isDashing && object.o->tpRedirectDash) updateDashArt(g, p);
+        auto tpAngle = [&]() -> float {
+            if (target) {
+                int const targetId = target.o->id;
+                float const base = (targetId == 38 || targetId == 747 || targetId == 749 || targetId == 2064 || targetId == 2902) ? 180.f : 90.f;
+                return (target.flipXEff() ? 180.f : 0.f) + (base - target.nodeRotX());
+            }
+            return (object.flipXEff() ? 180.f : 0.f) - object.nodeRotX();
+        };
         if (teleported) {
             p.lastPortalX = target.getPosition().x;
             p.lastPortalY = target.getPosition().y;
@@ -367,14 +374,7 @@ namespace ap::sim {
             p.lastGroundedY = 0;
         }
         if (object.o->tpRedirectForce) {
-            float angle;
-            if (target) {
-                int const targetId = target.o->id;
-                float const base = (targetId == 38 || targetId == 747 || targetId == 749 || targetId == 2064 || targetId == 2902) ? 180.f : 90.f;
-                angle = (target.flipXEff() ? 180.f : 0.f) + (base - target.nodeRotX());
-            } else {
-                angle = (object.flipXEff() ? 180.f : 0.f) - object.nodeRotX();
-            }
+            float const angle = tpAngle();
             float const targetAngle = angle * 0.017453292f;
             float vx = 0.f;
             float vy = static_cast<float>(p.yVelocity);
@@ -423,14 +423,7 @@ namespace ap::sim {
                 p.isAccelerating = false;
                 p.yVelocity = 0.0;
             } else {
-                float angle;
-                if (target) {
-                    int const targetId = target.o->id;
-                    float const base = (targetId == 38 || targetId == 747 || targetId == 749 || targetId == 2064 || targetId == 2902) ? 180.f : 90.f;
-                    angle = (target.flipXEff() ? 180.f : 0.f) + (base - target.nodeRotX());
-                } else {
-                    angle = (object.flipXEff() ? 180.f : 0.f) - object.nodeRotX();
-                }
+                float const angle = tpAngle();
                 float const radians = angle * 0.017453292f;
                 float dx = gcos(radians);
                 float dy = gsin(radians);
@@ -453,8 +446,40 @@ namespace ap::sim {
             p.lastGroundedX = p.x;
             p.lastGroundedY = p.y;
         }
+        if (p.isDashing && object.o->tpRedirectDash) {
+            float dx = static_cast<float>(p.dashX);
+            float dy = static_cast<float>(p.dashY);
+            float const targetAngle = tpAngle() * 0.017453292f;
+            float delta = targetAngle - std::atan2(dy, dx);
+            float const pi = 3.1415927f;
+            if (delta < -pi)
+                delta = std::ceil(std::floor(std::fabs(delta) / pi) * 0.5f) * (pi + pi) + delta;
+            else if (pi < delta)
+                delta = delta - std::ceil(std::floor(std::fabs(delta) / pi) * 0.5f) * (pi + pi);
+            if (delta != 0.f) {
+                float const cs = gcos(delta);
+                float const sn = gsin(delta);
+                float const rotatedX = dx * cs - dy * sn;
+                float const rotatedY = dy * cs + dx * sn;
+                dx = rotatedX;
+                dy = rotatedY;
+            }
+            int deg = static_cast<int>(-std::atan2(dy, dx) * 57.29578f);
+            if (p.isSideways) deg -= 90;
+            int mod = deg % 360;
+            if (mod < 0) mod += 360;
+            p.dashAngle = static_cast<double>(-mod);
+            if (p.isSideways) std::swap(dx, dy);
+            p.dashX = static_cast<double>(dx);
+            p.dashY = static_cast<double>(dy);
+            if (p.dashX < 0.0)
+                doReversePlayer(g, p, !p.isSideways);
+            else if (p.dashX > 0.0)
+                doReversePlayer(g, p, p.isSideways);
+            updateDashArt(g, p);
+        }
         if (teleported) cameraCheckLimitAfterTeleport(g, p, object.o->tpEase ? 180.f : 60.f);
-        trigGameEvent(g, GameEvent::Teleported);
+        trigGameEvent(g, GameEvent::Teleported, 0, p.uniqueID);
     }
 
     // copies position, gravity, mode, speed and size from src to dst (entering dual)
@@ -593,7 +618,7 @@ namespace ap::sim {
             if (!g.dualTouchTrigger && g.isDualMode && (!isPlayer1 || !g.twoPlayerMode))
                 handled = down ? pushButton(g, g.p2, button) : releaseButton(g, g.p2, button);
             if (handled && button >= 1 && button <= 3)
-                trigGameEvent(g, GameEvent::JumpPush + 2 * (button - 1) + (down ? 0 : 1));
+                trigGameEvent(g, GameEvent::JumpPush + 2 * (button - 1) + (down ? 0 : 1), 0, (!isPlayer1 && g.isDualMode) ? 2 : 1);
         }
         if (g.trig.on) trigButton(g, down, isPlayer1);
     }
@@ -1127,8 +1152,11 @@ namespace ap::sim {
     void stepTickImpl(Game& g, uint8_t buttonDown) {
         g.tlTick = g.tick;
         Timeline const* timeline = g.world ? g.world->timeline : nullptr;
+        double const baseScale = g.world ? g.world->stepScale() : 0.25;
+        bool const defaultTps = !g.world || g.world->tps == 240.0;
         if (timeline && !timeline->xTicks.empty() && !g.trig.on) {
-            float const dt = 0.25f * (g.timeWarp < 1.f ? g.timeWarp : 1.f);
+            float const twMin = g.timeWarp < 1.f ? g.timeWarp : 1.f;
+            float const dt = defaultTps ? (0.25f * twMin) : static_cast<float>(baseScale * static_cast<double>(twMin));
             float const xNext =
                     g.p1.x + static_cast<float>(static_cast<double>(g.p1.playerSpeed) * g.p1.speedMultiplier *
                                                 static_cast<double>(dt) * (g.p1.isGoingLeft ? -1.0 : 1.0));
@@ -1142,7 +1170,9 @@ namespace ap::sim {
             g.cameraOffsetY = g.camKey->offsetY;
         }
         float const warpBefore = g.timeWarp;
-        stepTickDt(g, buttonDown, 0.25f * (g.timeWarp < 1.f ? g.timeWarp : 1.f), false);
+        float const stepTw = g.timeWarp < 1.f ? g.timeWarp : 1.f;
+        float const stepDt = defaultTps ? (0.25f * stepTw) : static_cast<float>(baseScale * static_cast<double>(stepTw));
+        stepTickDt(g, buttonDown, stepDt, false);
         if (g.world && g.world->canPruneBehind && (g.tick & 63) == 0 && g.objState.size() > 48 && !g.p1.isGoingLeft &&
             !g.p1.isSideways && !(g.isDualMode && g.p2.isGoingLeft)) {
             World const& w = *g.world;
@@ -1163,7 +1193,7 @@ namespace ap::sim {
                     timeline->camAt(timeline->xTicks.empty() ? g.tick : timeline->tickForX(g.p1.x, g.tick));
             if (nextKey && nextKey->timeWarp != warpBefore) {
                 double const ratio = static_cast<double>(std::min(nextKey->timeWarp, 1.f)) / static_cast<double>(std::min(warpBefore, 1.f));
-                g.levelTime += (0.25 * static_cast<double>(std::min(warpBefore, 1.f)) / 60.0) * (ratio - 1.0);
+                g.levelTime += (baseScale * static_cast<double>(std::min(warpBefore, 1.f)) / 60.0) * (ratio - 1.0);
                 g.p1.totalTime = g.levelTime;
                 g.p2.totalTime = g.levelTime;
             }
@@ -1286,7 +1316,7 @@ namespace ap::sim {
                             items.end());
             }
         }
-        if (g.cam.on && !g.playerDied && (!betweenSteps || (g.halfTicks & 1) == 1)) cameraUpdate(g, 0.25f);
+        if (g.cam.on && !g.playerDied && (!betweenSteps || (g.halfTicks & 1) == 1)) cameraUpdate(g, betweenSteps ? dt * 2.f : dt);
         if (!g.died && g.world && g.p1.x >= g.world->length - 300.f / (g.cameraZoom > 0.f ? g.cameraZoom : 1.f))
             g.completed = true;
         if (g.spikeOn && g.spikeVerified && std::fabs(g.p1.x - g.spikeX) > 200.f &&

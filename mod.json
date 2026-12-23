@@ -91,6 +91,35 @@
 			"type": "bool",
 			"default": false
 		},
+		"physics-title": {
+			"type": "title",
+			"name": "Physics"
+		},
+		"tps-bypass": {
+			"name": "TPS Bypass",
+			"description": "Runs physics at a custom ticks-per-second (supports <240, >240, and decimal TPS). Automatically defers if another TPS or CBF mod already patched Geometry Dash.",
+			"type": "bool",
+			"default": false
+		},
+		"tps-value": {
+			"name": "TPS",
+			"description": "Target ticks per second when TPS Bypass is enabled (decimal values supported, e.g. 143.98 or 360.5).",
+			"type": "float",
+			"default": 240.0,
+			"min": 10.0,
+			"max": 10000.0,
+			"enable-if": "tps-bypass",
+			"enable-if-description": "Enable TPS Bypass to change the target TPS.",
+			"control": {
+				"slider": true,
+				"slider-step": 1,
+				"arrows": true,
+				"big-arrows": true,
+				"arrow-step": 1,
+				"big-arrow-step": 60,
+				"input": true
+			}
+		},
 		"search-title": {
 			"type": "title",
 			"name": "Search"
@@ -134,6 +163,12 @@
 		"fast-search": {
 			"name": "Fastest search",
 			"description": "Off (default): in live mode, the search uses one thread per physical core of your CPU but one, so the game keeps a whole core and stays smooth. On: it can use every logical thread but two, and while it searches it measures which thread count is really the fastest on your CPU (one per physical core but one, one per physical core, or all of them) and keeps that one, so it is never slower than Off; the game can lose FPS on heavy levels. The search of the whole path (Find the whole path first) always works this way, since the game waits for it.",
+			"type": "bool",
+			"default": false
+		},
+		"center-clicks": {
+			"name": "Center clicks (offline)",
+			"description": "Runs robustifyPlan after offline solves to center clicks away from tight frame edges.",
 			"type": "bool",
 			"default": false
 		},
