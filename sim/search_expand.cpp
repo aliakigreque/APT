@@ -915,7 +915,12 @@ namespace ap::sim {
             for (int w = 1; w < nThreads; ++w) nextBuckets[static_cast<size_t>(w)].clear();
             expand(0);
         } else {
-            for (int w = 1; w < nThreads; ++w) nextBuckets[static_cast<size_t>(w)].clear();
+            // Clear worker buckets and shards up front: open-gate Pool may skip late workers after job(0) drains work.
+            for (int w = 1; w < nThreads; ++w) {
+                nextBuckets[static_cast<size_t>(w)].clear();
+                for (auto& sl : shardLists[static_cast<size_t>(w)]) sl.clear();
+            }
+            for (auto& sl : shardLists[0]) sl.clear();
             pool->run([&](int w) { expand(w); }, nWorkers);
         }
         if (nThreads > 1)

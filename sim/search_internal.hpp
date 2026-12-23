@@ -1691,14 +1691,17 @@ namespace ap::sim::search_impl {
 #endif
     }
 
-    constexpr long kSpinUs = 40;
+    constexpr long kSpinUs = 50;
 
-    // Spin-then-park lock-free atomic generation barrier pool (zero mutex on active hot path).
+    // Spin-then-park lock-free atomic open-gate generation pool:
+    // - zero mutex/futex on active hot path
+    // - per-worker condvars + parked bitmask avoid spurious wakeups on oversubscribed/smaller runs
+    // - open-gate CAS lets late workers skip already-drained work-stealing layers cleanly
     class Pool {
     public:
         // starts the worker threads
         explicit Pool(int threads, std::function<void()> init = {})
-            : m_T(std::max(1, threads)), m_init(std::move(init)) {
+            : m_T(std::max(1, threads)), m_init(std::move(init)), m_cvs(static_cast<size_t>(std::max(1, threads))) {
             for (int worker = 1; worker < m_T; ++worker) m_workers.emplace_back([this, worker] { loop(worker); });
         }
 
@@ -1708,7 +1711,7 @@ namespace ap::sim::search_impl {
             {
                 std::lock_guard<std::mutex> lock(m_mx);
             }
-            m_cv.notify_all();
+            for (auto& cv : m_cvs) cv.notify_all();
             for (auto& t : m_workers) t.join();
         }
 
@@ -1716,10 +1719,10 @@ namespace ap::sim::search_impl {
         long slowWaits = 0;
         std::atomic<long> lateStarts{0};
 
-        // runs job(worker) on workers 0 to use - 1; callers steal work with relaxed atomics
+        // runs job(worker) on workers 0 to use - 1; callers MUST be work-stealing (late workers may skip after job(0) returns)
         template <class F>
         void run(F&& job, int use) {
-            use = std::max(1, std::min(use, m_T));
+            use = std::max(1, std::min(use, std::min(m_T, 4095)));
             if (use == 1) {
                 job(0);
                 return;
@@ -1727,28 +1730,40 @@ namespace ap::sim::search_impl {
             using Fn = std::remove_reference_t<F>;
             m_ctx = const_cast<void*>(static_cast<void const*>(std::addressof(job)));
             m_fn = [](void* ctx, int w) { (*static_cast<Fn*>(ctx))(w); };
-            m_remaining.store(use - 1, std::memory_order_relaxed);
             uint64_t const nextGen = ++m_gen;
-            m_state.store((nextGen << 16) | static_cast<uint64_t>(use), std::memory_order_seq_cst);
-            if (m_parked.load(std::memory_order_seq_cst) != 0) {
+            m_gate.store((nextGen << kGenShift) | kOpenBit | (static_cast<uint64_t>(use) << kUseShift),
+                         std::memory_order_seq_cst);
+            uint64_t const wakeAll = use >= 64 ? ~1ull : (((1ull << use) - 1ull) & ~1ull);
+            uint64_t const mask = m_parkedMask.load(std::memory_order_seq_cst) & wakeAll;
+            if (mask != 0) {
                 std::lock_guard<std::mutex> lock(m_mx);
-                m_cv.notify_all();
+                if (use > 64) {
+                    for (int w = 1; w < use; ++w) m_cvs[static_cast<size_t>(w)].notify_one();
+                } else {
+                    uint64_t bits = mask;
+                    while (bits) {
+                        int const w = __builtin_ctzll(bits);
+                        m_cvs[static_cast<size_t>(w)].notify_one();
+                        bits &= bits - 1;
+                    }
+                }
             }
             job(0);
-            if (m_remaining.load(std::memory_order_acquire) != 0) {
+            uint64_t const closed = m_gate.fetch_and(~kOpenBit, std::memory_order_seq_cst);
+            if ((closed & kActiveMask) != 0u) {
                 auto const waitStart = std::chrono::steady_clock::now();
-                for (uint32_t spin = 0; m_remaining.load(std::memory_order_acquire) != 0; ++spin) {
+                for (uint32_t spin = 0; (m_gate.load(std::memory_order_acquire) & kActiveMask) != 0u; ++spin) {
                     cpuRelax();
                     if ((spin & 127u) == 127u &&
                         std::chrono::steady_clock::now() - waitStart > std::chrono::microseconds(kSpinUs))
                         break;
                 }
-                if (m_remaining.load(std::memory_order_acquire) != 0) {
+                if ((m_gate.load(std::memory_order_acquire) & kActiveMask) != 0u) {
                     ++slowWaits;
                     m_mainWaiting.store(true, std::memory_order_seq_cst);
-                    if (m_remaining.load(std::memory_order_seq_cst) != 0) {
+                    if ((m_gate.load(std::memory_order_seq_cst) & kActiveMask) != 0u) {
                         std::unique_lock<std::mutex> lock(m_mx);
-                        m_done.wait(lock, [this] { return m_remaining.load(std::memory_order_acquire) == 0; });
+                        m_done.wait(lock, [this] { return (m_gate.load(std::memory_order_acquire) & kActiveMask) == 0u; });
                     }
                     m_mainWaiting.store(false, std::memory_order_relaxed);
                 }
@@ -1763,19 +1778,26 @@ namespace ap::sim::search_impl {
         void run(F&& job) { run(std::forward<F>(job), m_T); }
 
     private:
+        static constexpr uint64_t kActiveMask = 0xfffu;
+        static constexpr int kUseShift = 12;
+        static constexpr uint64_t kUseMask = 0xfffu;
+        static constexpr uint64_t kOpenBit = 1ull << 24;
+        static constexpr int kGenShift = 25;
+
         // worker loop, until the pool is destroyed
         void loop(int worker) {
             if (m_init) m_init();
             uint64_t seen = 0;
             bool spinNext = false;
+            uint64_t const myBit = worker < 64 ? (1ull << worker) : 0ull;
             while (true) {
                 bool got = false;
                 if (spinNext) {
                     auto const spinStart = std::chrono::steady_clock::now();
                     for (uint32_t spin = 0;; ++spin) {
                         if (m_quit.load(std::memory_order_acquire)) return;
-                        uint64_t const cur = m_state.load(std::memory_order_acquire);
-                        if ((cur >> 16) != seen) {
+                        uint64_t const s = m_gate.load(std::memory_order_acquire);
+                        if ((s >> kGenShift) != seen) {
                             got = true;
                             break;
                         }
@@ -1788,31 +1810,37 @@ namespace ap::sim::search_impl {
                 if (!got) {
                     lateStarts.fetch_add(1, std::memory_order_relaxed);
                     std::unique_lock<std::mutex> lock(m_mx);
-                    m_parked.fetch_add(1, std::memory_order_seq_cst);
-                    m_cv.wait(lock, [&] {
+                    if (myBit) m_parkedMask.fetch_or(myBit, std::memory_order_seq_cst);
+                    m_cvs[static_cast<size_t>(worker)].wait(lock, [&] {
                         if (m_quit.load(std::memory_order_acquire)) return true;
-                        uint64_t const cur = m_state.load(std::memory_order_acquire);
-                        return (cur >> 16) != seen && worker < static_cast<int>(cur & 0xffffu);
+                        uint64_t const s = m_gate.load(std::memory_order_acquire);
+                        return (s >> kGenShift) != seen && (s & kOpenBit) != 0u &&
+                               worker < static_cast<int>((s >> kUseShift) & kUseMask);
                     });
-                    m_parked.fetch_sub(1, std::memory_order_relaxed);
+                    if (myBit) m_parkedMask.fetch_and(~myBit, std::memory_order_relaxed);
                 }
                 if (m_quit.load(std::memory_order_acquire)) return;
-                uint64_t const cur = m_state.load(std::memory_order_acquire);
-                uint64_t const gen = cur >> 16;
-                int const use = static_cast<int>(cur & 0xffffu);
-                if (gen == seen) {
+                uint64_t s = m_gate.load(std::memory_order_acquire);
+                bool claimed = false;
+                while ((s >> kGenShift) != seen && (s & kOpenBit) != 0u &&
+                       worker < static_cast<int>((s >> kUseShift) & kUseMask)) {
+                    if (m_gate.compare_exchange_weak(s, s + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        claimed = true;
+                        break;
+                    }
+                }
+                uint64_t const gen = s >> kGenShift;
+                if (!claimed) {
+                    if (gen != seen) seen = gen;
                     spinNext = false;
                     continue;
                 }
                 seen = gen;
-                if (worker >= use) {
-                    spinNext = false;
-                    continue;
-                }
                 auto const fn = m_fn;
                 void* const ctx = m_ctx;
                 fn(ctx, worker);
-                if (m_remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                uint64_t const prev = m_gate.fetch_sub(1, std::memory_order_acq_rel);
+                if ((prev & kActiveMask) == 1u && (prev & kOpenBit) == 0u) {
                     std::atomic_thread_fence(std::memory_order_seq_cst);
                     if (m_mainWaiting.load(std::memory_order_relaxed)) {
                         std::lock_guard<std::mutex> lock(m_mx);
@@ -1826,14 +1854,13 @@ namespace ap::sim::search_impl {
         std::function<void()> m_init;
         std::vector<std::thread> m_workers;
         std::mutex m_mx;
-        std::condition_variable m_cv;
+        std::vector<std::condition_variable> m_cvs;
         std::condition_variable m_done;
         void (*m_fn)(void*, int) = nullptr;
         void* m_ctx = nullptr;
         uint64_t m_gen = 0;
-        std::atomic<uint64_t> m_state{0};
-        std::atomic<int> m_remaining{0};
-        std::atomic<int> m_parked{0};
+        std::atomic<uint64_t> m_gate{0};
+        std::atomic<uint64_t> m_parkedMask{0};
         std::atomic<bool> m_mainWaiting{false};
         std::atomic<bool> m_quit{false};
     };

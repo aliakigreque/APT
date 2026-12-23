@@ -218,62 +218,69 @@ namespace ap::sim {
         if (nWorkers > 1 && total >= 300) {
             mergeShards = nWorkers;
             mergeSorted = true;
+            std::atomic<int> shardCursor{0};
             pool->run(
-                    [&](int s) {
-                        auto& seenS = shardSeen[static_cast<size_t>(s)];
-                        auto& sortS = shardSort[static_cast<size_t>(s)];
-                        seenS.clear();
-                        sortS.clear();
-                        for (int b = 0; b < nWorkers; ++b) {
-                            for (Node* node : shardLists[static_cast<size_t>(b)][static_cast<size_t>(s)]) {
-                                node->sameNextP = nullptr;
-                                auto const found = seenS.findOrInsert(node->key, node->trigH, node->mergeHash, node);
-                                if (!found.second) {
-                                    sortS.emplace_back(0, node);
-                                    continue;
-                                }
-                                Node** link = found.first;
-                                bool merged = false;
-                                for (Node* same = *link; same; link = &same->sameNextP, same = same->sameNextP) {
-                                    if (!sameTrig(*same, *node)) continue;
-                                    if (nodeLess(*node, *same)) {
-                                        same->dead = true;
-                                        node->sameNextP = same->sameNextP;
+                    [&](int) {
+                        for (;;) {
+                            int const s = shardCursor.fetch_add(1, std::memory_order_relaxed);
+                            if (s >= mergeShards) break;
+                            auto& seenS = shardSeen[static_cast<size_t>(s)];
+                            auto& sortS = shardSort[static_cast<size_t>(s)];
+                            seenS.clear();
+                            sortS.clear();
+                            for (int b = 0; b < nWorkers; ++b) {
+                                auto& bucketShard = shardLists[static_cast<size_t>(b)][static_cast<size_t>(s)];
+                                for (Node* node : bucketShard) {
+                                    node->sameNextP = nullptr;
+                                    auto const found = seenS.findOrInsert(node->key, node->trigH, node->mergeHash, node);
+                                    if (!found.second) {
+                                        sortS.emplace_back(0, node);
+                                        continue;
+                                    }
+                                    Node** link = found.first;
+                                    bool merged = false;
+                                    for (Node* same = *link; same; link = &same->sameNextP, same = same->sameNextP) {
+                                        if (!sameTrig(*same, *node)) continue;
+                                        if (nodeLess(*node, *same)) {
+                                            same->dead = true;
+                                            node->sameNextP = same->sameNextP;
+                                            *link = node;
+                                            sortS.emplace_back(0, node);
+                                        } else {
+                                            node->dead = true;
+                                        }
+                                        merged = true;
+                                        break;
+                                    }
+                                    if (!merged) {
                                         *link = node;
                                         sortS.emplace_back(0, node);
-                                    } else {
-                                        node->dead = true;
                                     }
-                                    merged = true;
-                                    break;
                                 }
-                                if (!merged) {
-                                    *link = node;
-                                    sortS.emplace_back(0, node);
-                                }
+                                bucketShard.clear();
                             }
+                            size_t wp = 0;
+                            for (size_t i = 0; i < sortS.size(); ++i) {
+                                Node* p = sortS[i].second;
+                                if (p->dead) continue;
+                                uint64_t const costBits = static_cast<uint64_t>(std::min(p->cost, 0xffff)) & 0xffffu;
+                                uint64_t const fragBits = static_cast<uint64_t>(std::min(p->frag, 0xff)) & 0xffu;
+                                uint64_t const pressBits =
+                                        static_cast<uint64_t>(std::clamp(p->lastPress + 0xffff - tick, 0, 0xffff));
+                                uint64_t const hashBits =
+                                        (tieSalt ? KeyHash::splitmix(p->keyHash ^ tieSalt) : p->keyHash) & 0xfffffu;
+                                uint64_t const debtBits =
+                                        g_debtFirst ? static_cast<uint64_t>(std::clamp(p->debt, 0, 15)) : 0u;
+                                sortS[wp++] = {
+                                        (debtBits << 60) | (costBits << 44) | (fragBits << 36) | (pressBits << 20) |
+                                                hashBits,
+                                        p};
+                            }
+                            sortS.resize(wp);
+                            std::sort(sortS.begin(), sortS.end(), [](auto const& a, auto const& b) {
+                                return a.first != b.first ? a.first < b.first : nodeLess(*a.second, *b.second);
+                            });
                         }
-                        size_t wp = 0;
-                        for (size_t i = 0; i < sortS.size(); ++i) {
-                            Node* p = sortS[i].second;
-                            if (p->dead) continue;
-                            uint64_t const costBits = static_cast<uint64_t>(std::min(p->cost, 0xffff)) & 0xffffu;
-                            uint64_t const fragBits = static_cast<uint64_t>(std::min(p->frag, 0xff)) & 0xffu;
-                            uint64_t const pressBits =
-                                    static_cast<uint64_t>(std::clamp(p->lastPress + 0xffff - tick, 0, 0xffff));
-                            uint64_t const hashBits =
-                                    (tieSalt ? KeyHash::splitmix(p->keyHash ^ tieSalt) : p->keyHash) & 0xfffffu;
-                            uint64_t const debtBits =
-                                    g_debtFirst ? static_cast<uint64_t>(std::clamp(p->debt, 0, 15)) : 0u;
-                            sortS[wp++] = {
-                                    (debtBits << 60) | (costBits << 44) | (fragBits << 36) | (pressBits << 20) |
-                                            hashBits,
-                                    p};
-                        }
-                        sortS.resize(wp);
-                        std::sort(sortS.begin(), sortS.end(), [](auto const& a, auto const& b) {
-                            return a.first != b.first ? a.first < b.first : nodeLess(*a.second, *b.second);
-                        });
                     },
                     mergeShards);
             return;
