@@ -322,7 +322,7 @@ namespace ap::sim {
     extern thread_local long g_trigCounters[8];
     extern thread_local int g_noShare;
 
-    struct TrigDyn {
+    struct TrigDyn : RefHdr {
         ChunkMap<int, ObjDyn, 32, 16> objDyn;
         FlatMap<int, AfPhys> afPhys;
         std::vector<int> afObjs;
@@ -352,6 +352,26 @@ namespace ap::sim {
             ver(o.ver),
             owner(trigThreadId()) {}
         TrigDyn& operator=(TrigDyn const&) = default;
+        void assignClone(TrigDyn const& o) {
+            *this = o;
+            owner = trigThreadId();
+        }
+        void resetForCreate() {
+            objDyn.clear();
+            afPhys.clear();
+            afObjs.clear();
+            dynGroups.clear();
+            hashValue = 0;
+            hashValid = false;
+            keysValue = 0;
+            keysValid = false;
+            exclValue = 0;
+            exclSet = nullptr;
+            ver = 0;
+            owner = trigThreadId();
+        }
+        void onRecycle() noexcept {}
+        bool oversized() const noexcept { return dynGroups.capacity() > 1024 || afObjs.capacity() > 4096; }
     };
 
     // new unique content version (thread id in the high bits, thread counter in the low ones)
@@ -372,7 +392,7 @@ namespace ap::sim {
         uint64_t sig = 0;
     };
 
-    struct TrigPv {
+    struct TrigPv : RefHdr {
         FlatMap<short, GroupOff> off;
         FlatMap<int, ObjDyn, 4> dyn;
         FlatMap<int, AfPhys> af;
@@ -382,14 +402,42 @@ namespace ap::sim {
         uint64_t ver = 0;
         mutable uint64_t hashValue = 0;
         mutable bool hashValid = false;
+        void assignClone(TrigPv const& o) { *this = o; }
+        void resetForCreate() {
+            off.clear();
+            dyn.clear();
+            af.clear();
+            afObjs.clear();
+            dynBloom = 0;
+            kfSnap.clear();
+            ver = 0;
+            hashValue = 0;
+            hashValid = false;
+        }
+        void onRecycle() noexcept {}
+        bool oversized() const noexcept { return afObjs.capacity() > 1024 || kfSnap.capacity() > 1024; }
     };
 
-    struct TrigMotion {
+    struct TrigMotion : RefHdr {
         uint64_t ver = 0;
         FlatMap<short, GroupOff> groupOff;
         std::vector<GroupCmd> cmds;
+        struct CellVec : RefHdr {
+            static constexpr size_t kRecycleCap = 512;
+            std::vector<int> v;
+            CellVec() = default;
+            CellVec(CellVec const& o) : RefHdr(o), v(o.v) {}
+            CellVec& operator=(CellVec const& o) {
+                if (this != &o) v = o.v;
+                return *this;
+            }
+            void assignClone(CellVec const& o) { v = o.v; }
+            void resetForCreate() { v.clear(); }
+            void onRecycle() noexcept {}
+            bool oversized() const noexcept { return v.capacity() > 1024; }
+        };
         struct CellOv {
-            std::shared_ptr<std::vector<int>> v;
+            RefPtr<CellVec> v;
             mutable uint64_t hash = 0;
             mutable bool valid = false;
         };
@@ -403,12 +451,79 @@ namespace ap::sim {
         FlatMap<int, int> blkCell;
         std::vector<std::pair<double, double>> kfSnap;
         mutable uint64_t movedHash = 0;
-        mutable bool movedHashValid = false;
+        mutable std::atomic<bool> movedHashValid{false};
         mutable uint64_t hashValue = 0;
-        mutable bool hashValid = false;
+        mutable std::atomic<bool> hashValid{false};
+        TrigMotion() = default;
+        TrigMotion(TrigMotion const& o)
+            : RefHdr(o),
+              ver(o.ver),
+              groupOff(o.groupOff),
+              cmds(o.cmds),
+              cellOv(o.cellOv),
+              pset(o.pset),
+              movedGroups(o.movedGroups),
+              advs(o.advs),
+              advOrder(o.advOrder),
+              advDirty(o.advDirty),
+              drots(o.drots),
+              blkCell(o.blkCell),
+              kfSnap(o.kfSnap),
+              movedHash(o.movedHash),
+              movedHashValid(o.movedHashValid.load(std::memory_order_acquire)),
+              hashValue(o.hashValue),
+              hashValid(o.hashValid.load(std::memory_order_acquire)) {}
+        TrigMotion& operator=(TrigMotion const& o) {
+            if (this != &o) {
+                ver = o.ver;
+                groupOff = o.groupOff;
+                cmds = o.cmds;
+                cellOv = o.cellOv;
+                pset = o.pset;
+                movedGroups = o.movedGroups;
+                advs = o.advs;
+                advOrder = o.advOrder;
+                advDirty = o.advDirty;
+                drots = o.drots;
+                blkCell = o.blkCell;
+                kfSnap = o.kfSnap;
+                movedHash = o.movedHash;
+                movedHashValid.store(o.movedHashValid.load(std::memory_order_acquire), std::memory_order_relaxed);
+                hashValue = o.hashValue;
+                hashValid.store(o.hashValid.load(std::memory_order_acquire), std::memory_order_relaxed);
+            }
+            return *this;
+        }
+        void assignClone(TrigMotion const& o) { *this = o; }
+        void resetForCreate() {
+            ver = 0;
+            groupOff.clear();
+            cmds.clear();
+            cellOv.clear();
+            pset.reset();
+            movedGroups.clear();
+            advs.clear();
+            advOrder = 0;
+            advDirty = false;
+            drots.clear();
+            blkCell.clear();
+            kfSnap.clear();
+            movedHash = 0;
+            movedHashValid.store(false, std::memory_order_relaxed);
+            hashValue = 0;
+            hashValid.store(false, std::memory_order_relaxed);
+        }
+        void onRecycle() noexcept {
+            pset.reset();
+            cellOv.clear();
+        }
+        bool oversized() const noexcept {
+            return cmds.capacity() > 4096 || advs.capacity() > 4096 || drots.capacity() > 4096 ||
+                   movedGroups.capacity() > 1024;
+        }
     };
 
-    struct AreaLists {
+    struct AreaLists : RefHdr {
         std::vector<AreaInst> L[3];
         mutable std::atomic<uint64_t> hash{0};
         mutable std::atomic<bool> hashValid{false};
@@ -416,31 +531,54 @@ namespace ap::sim {
         AreaLists() = default;
         // copies the lists, the hash starts invalid
         AreaLists(AreaLists const& o) : L{o.L[0], o.L[1], o.L[2]} {}
-        AreaLists& operator=(AreaLists const&) = delete;
+        AreaLists& operator=(AreaLists const& o) {
+            if (this != &o) {
+                L[0] = o.L[0];
+                L[1] = o.L[1];
+                L[2] = o.L[2];
+                hashValid.store(false, std::memory_order_relaxed);
+            }
+            return *this;
+        }
+        void assignClone(AreaLists const& o) { *this = o; }
+        void resetForCreate() {
+            L[0].clear();
+            L[1].clear();
+            L[2].clear();
+            hashValid.store(false, std::memory_order_relaxed);
+        }
+        void onRecycle() noexcept {}
+        bool oversized() const noexcept {
+            return L[0].capacity() > 1024 || L[1].capacity() > 1024 || L[2].capacity() > 1024;
+        }
     };
 
     struct AreasRef {
-        std::shared_ptr<AreaLists> p = emptyAreaLists();
+        RefPtr<AreaLists> p = emptyAreaLists();
 
         // area list number k
         std::vector<AreaInst> const& operator[](int k) const { return p->L[k]; }
 
         // empty lists shared by everyone
-        static std::shared_ptr<AreaLists> const& emptyAreaLists() {
-            static std::shared_ptr<AreaLists> const e = std::make_shared<AreaLists>();
+        static RefPtr<AreaLists> const& emptyAreaLists() {
+            static RefPtr<AreaLists> const e = [] {
+                RefPtr<AreaLists> r = RefPtr<AreaLists>::create();
+                r->immortal = true;
+                return r;
+            }();
             return e;
         }
     };
 
-    struct TrigHeavy {
-        std::shared_ptr<TrigMotion> mo = std::make_shared<TrigMotion>();
+    struct TrigHeavy : RefHdr {
+        RefPtr<TrigMotion> mo = RefPtr<TrigMotion>::create();
 
         // read movement part
         TrigMotion const& M() const { return *mo; }
 
         // write movement part, copies it first if shared
         TrigMotion& Mw() {
-            if (mo.use_count() > 1) mo = std::make_shared<TrigMotion>(*mo);
+            if (mo.use_count() > 1) mo = RefPtr<TrigMotion>::clone(*mo);
             mo->hashValid = false;
             hashValid = false;
             mo->ver = trigNextVer();
@@ -474,7 +612,7 @@ namespace ap::sim {
 
         // write area list k, copies the lists first if shared
         std::vector<AreaInst>& areasW(int k) {
-            if (areas.p.use_count() > 1) areas.p = std::make_shared<AreaLists>(*areas.p);
+            if (areas.p.use_count() > 1) areas.p = RefPtr<AreaLists>::clone(*areas.p);
             areas.p->hashValid.store(false, std::memory_order_relaxed);
             hashValid = false;
             return areas.p->L[k];
@@ -485,24 +623,148 @@ namespace ap::sim {
         mutable uint64_t hashValue = 0;
         mutable uint64_t bodyHash = 0;
         mutable uint64_t offHash = 0;
-        mutable bool hashValid = false;
-        mutable bool bodyHashValid = false;
-        mutable bool offHashValid = false;
+        mutable std::atomic<bool> hashValid{false};
+        mutable std::atomic<bool> bodyHashValid{false};
+        mutable std::atomic<bool> offHashValid{false};
         mutable uint64_t actHash = 0;
-        mutable bool actHashValid = false;
+        mutable std::atomic<bool> actHashValid{false};
         int owner = trigThreadId();
         // empty heavy trigger state
         TrigHeavy() = default;
         // copy of the heavy trigger state
-        TrigHeavy(TrigHeavy const& o) = default;
-        TrigHeavy& operator=(TrigHeavy const&) = default;
+        TrigHeavy(TrigHeavy const& o)
+            : RefHdr(o),
+              mo(o.mo),
+              offBits(o.offBits),
+              offCount(o.offCount),
+              offBloom(o.offBloom),
+              spawnQueue(o.spawnQueue),
+              counts(o.counts),
+              collisions(o.collisions),
+              touches(o.touches),
+              items(o.items),
+              spawnCursor(o.spawnCursor),
+              spawnCursors(o.spawnCursors),
+              anyMotion(o.anyMotion),
+              actBits(o.actBits),
+              spawnStored(o.spawnStored),
+              remapKeys(o.remapKeys),
+              remapSum(o.remapSum),
+              timers(o.timers),
+              timerBuckets(o.timerBuckets),
+              timeEvents(o.timeEvents),
+              seqs(o.seqs),
+              events(o.events),
+              points(o.points),
+              persistItems(o.persistItems),
+              persistTimers(o.persistTimers),
+              areas(o.areas),
+              areaCounter(o.areaCounter),
+              areasUnsorted(o.areasUnsorted),
+              hashValue(o.hashValue),
+              bodyHash(o.bodyHash),
+              offHash(o.offHash),
+              hashValid(o.hashValid.load(std::memory_order_acquire)),
+              bodyHashValid(o.bodyHashValid.load(std::memory_order_acquire)),
+              offHashValid(o.offHashValid.load(std::memory_order_acquire)),
+              actHash(o.actHash),
+              actHashValid(o.actHashValid.load(std::memory_order_acquire)),
+              owner(trigThreadId()) {}
+        TrigHeavy& operator=(TrigHeavy const& o) {
+            if (this != &o) {
+                mo = o.mo;
+                offBits = o.offBits;
+                offCount = o.offCount;
+                offBloom = o.offBloom;
+                spawnQueue = o.spawnQueue;
+                counts = o.counts;
+                collisions = o.collisions;
+                touches = o.touches;
+                items = o.items;
+                spawnCursor = o.spawnCursor;
+                spawnCursors = o.spawnCursors;
+                anyMotion = o.anyMotion;
+                actBits = o.actBits;
+                spawnStored = o.spawnStored;
+                remapKeys = o.remapKeys;
+                remapSum = o.remapSum;
+                timers = o.timers;
+                timerBuckets = o.timerBuckets;
+                timeEvents = o.timeEvents;
+                seqs = o.seqs;
+                events = o.events;
+                points = o.points;
+                persistItems = o.persistItems;
+                persistTimers = o.persistTimers;
+                areas = o.areas;
+                areaCounter = o.areaCounter;
+                areasUnsorted = o.areasUnsorted;
+                hashValue = o.hashValue;
+                bodyHash = o.bodyHash;
+                offHash = o.offHash;
+                hashValid.store(o.hashValid.load(std::memory_order_acquire), std::memory_order_relaxed);
+                bodyHashValid.store(o.bodyHashValid.load(std::memory_order_acquire), std::memory_order_relaxed);
+                offHashValid.store(o.offHashValid.load(std::memory_order_acquire), std::memory_order_relaxed);
+                actHash = o.actHash;
+                actHashValid.store(o.actHashValid.load(std::memory_order_acquire), std::memory_order_relaxed);
+                owner = trigThreadId();
+            }
+            return *this;
+        }
+        void assignClone(TrigHeavy const& o) { *this = o; }
+        void resetForCreate() {
+            mo = RefPtr<TrigMotion>::create();
+            offBits.clear();
+            offCount = 0;
+            offBloom = 0;
+            spawnQueue.clear();
+            counts.clear();
+            collisions.clear();
+            touches.clear();
+            items.clear();
+            spawnCursor = 0;
+            spawnCursors.clear();
+            anyMotion = false;
+            actBits.clear();
+            spawnStored.clear();
+            remapKeys.clear();
+            remapSum = 0;
+            timers.clear();
+            timerBuckets = 8;
+            timeEvents.clear();
+            seqs.clear();
+            events.clear();
+            points = 0;
+            persistItems.clear();
+            persistTimers.clear();
+            areas.p = AreasRef::emptyAreaLists();
+            areaCounter = 0;
+            areasUnsorted = 0;
+            hashValue = 0;
+            bodyHash = 0;
+            offHash = 0;
+            hashValid.store(false, std::memory_order_relaxed);
+            bodyHashValid.store(false, std::memory_order_relaxed);
+            offHashValid.store(false, std::memory_order_relaxed);
+            actHash = 0;
+            actHashValid.store(false, std::memory_order_relaxed);
+            owner = trigThreadId();
+        }
+        void onRecycle() noexcept {
+            mo.reset();
+            areas.p.reset();
+        }
+        bool oversized() const noexcept {
+            return spawnQueue.capacity() > 4096 || counts.capacity() > 4096 || timers.capacity() > 4096 ||
+                   timeEvents.capacity() > 4096 || offBits.capacity() > 1024 || actBits.capacity() > 1024;
+        }
     };
 
     struct TrigLocalCtx {
-        std::vector<std::pair<TrigHeavy const*, std::shared_ptr<TrigHeavy>>> mapH;
-        std::vector<std::pair<TrigDyn const*, std::shared_ptr<TrigDyn>>> mapD;
-        std::vector<std::shared_ptr<TrigHeavy>> deferredH;
-        std::vector<std::shared_ptr<TrigDyn>> deferredD;
+        std::vector<std::pair<TrigHeavy const*, RefPtr<TrigHeavy>>> mapH;
+        std::vector<std::pair<TrigDyn const*, RefPtr<TrigDyn>>> mapD;
+        std::vector<RefPtr<TrigHeavy>> deferredH;
+        std::vector<RefPtr<TrigDyn>> deferredD;
         long localized = 0;
     };
     struct Game;
@@ -512,8 +774,8 @@ namespace ap::sim {
     struct TrigState {
         bool on = false;
         bool camTrack = false;
-        std::shared_ptr<TrigHeavy> h;
-        std::shared_ptr<TrigDyn> d;
+        RefPtr<TrigHeavy> h;
+        RefPtr<TrigDyn> d;
         std::vector<float> yHist;
         int yHistIdx = 0;
         float yHistAcc = 0;
@@ -555,14 +817,14 @@ namespace ap::sim {
         std::vector<std::pair<long long, unsigned>> evStamps;
         std::vector<int> areaMoved;
         std::vector<std::pair<int, int>> stateBlk;
-        std::shared_ptr<TrigPv> pv;
+        RefPtr<TrigPv> pv;
 
         // write player part, creates or copies it if needed
         TrigPv& wp() {
             if (!pv)
-                pv = std::make_shared<TrigPv>();
+                pv = RefPtr<TrigPv>::create();
             else if (pv.use_count() > 1)
-                pv = std::make_shared<TrigPv>(*pv);
+                pv = RefPtr<TrigPv>::clone(*pv);
             pv->hashValid = false;
             pv->ver = trigNextVer();
             return *pv;
@@ -574,8 +836,7 @@ namespace ap::sim {
         // write heavy state, copies it first if shared (invalidates bodyHash + hash)
         TrigHeavy& w() {
             if (h.use_count() > 1) {
-                h = std::make_shared<TrigHeavy>(*h);
-                h->owner = trigThreadId();
+                h = RefPtr<TrigHeavy>::clone(*h);
                 ++g_trigCounters[0];
             }
             h->hashValid = false;
@@ -586,8 +847,7 @@ namespace ap::sim {
         // write motion-only fields (mo, anyMotion); preserves bodyHash, offHash, actHash
         TrigHeavy& wm() {
             if (h.use_count() > 1) {
-                h = std::make_shared<TrigHeavy>(*h);
-                h->owner = trigThreadId();
+                h = RefPtr<TrigHeavy>::clone(*h);
                 ++g_trigCounters[0];
             }
             h->hashValid = false;
@@ -597,8 +857,7 @@ namespace ap::sim {
         // write offBits/offCount/offBloom only; preserves bodyHash, actHash
         TrigHeavy& wOff() {
             if (h.use_count() > 1) {
-                h = std::make_shared<TrigHeavy>(*h);
-                h->owner = trigThreadId();
+                h = RefPtr<TrigHeavy>::clone(*h);
                 ++g_trigCounters[0];
             }
             h->hashValid = false;
@@ -609,8 +868,7 @@ namespace ap::sim {
         // write actBits only; preserves bodyHash, offHash
         TrigHeavy& wAct() {
             if (h.use_count() > 1) {
-                h = std::make_shared<TrigHeavy>(*h);
-                h->owner = trigThreadId();
+                h = RefPtr<TrigHeavy>::clone(*h);
                 ++g_trigCounters[0];
             }
             h->hashValid = false;
@@ -621,8 +879,7 @@ namespace ap::sim {
         // write spawnCursor only; preserves bodyHash, offHash, actHash
         TrigHeavy& wCur() {
             if (h.use_count() > 1) {
-                h = std::make_shared<TrigHeavy>(*h);
-                h->owner = trigThreadId();
+                h = RefPtr<TrigHeavy>::clone(*h);
                 ++g_trigCounters[0];
             }
             h->hashValid = false;
@@ -632,8 +889,7 @@ namespace ap::sim {
         // write areas/areaCounter/areasUnsorted only; preserves bodyHash, offHash, actHash
         TrigHeavy& wAreas() {
             if (h.use_count() > 1) {
-                h = std::make_shared<TrigHeavy>(*h);
-                h->owner = trigThreadId();
+                h = RefPtr<TrigHeavy>::clone(*h);
                 ++g_trigCounters[0];
             }
             h->hashValid = false;
@@ -646,7 +902,7 @@ namespace ap::sim {
         // write single object positions, copies them first if shared
         TrigDyn& wd() {
             if (d.use_count() > 1) {
-                d = std::make_shared<TrigDyn>(*d);
+                d = RefPtr<TrigDyn>::clone(*d);
                 ++g_trigCounters[1];
             }
             d->hashValid = false;
@@ -741,7 +997,7 @@ namespace ap::sim {
     bool isSpawnableTrigger(int id);
     bool hasSimEffect(int id);
     bool shouldLockX(int id);
-    char const* unsupportedReason(Obj const& o);
+    char const* unsupportedReason(World const& w, Obj const& o);
     bool cameraOnlyTrigger(int id);
     void analyzeTriggers(World& w);
 

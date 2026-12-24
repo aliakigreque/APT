@@ -222,9 +222,10 @@ namespace ap::sim {
             bool anyUi = false;
             int maxGrp = 0;
             for (auto const& o : objs) {
-                if (o.cls == 1 && o.id == ObjId::UiTrigger && o.targetGroup > 0 && o.centerGroup > 0) {
+                ObjTrig const& ot = trigOf(o);
+                if (o.cls == 1 && o.id == ObjId::UiTrigger && ot.targetGroup > 0 && ot.centerGroup > 0) {
                     anyUi = true;
-                    maxGrp = std::max(maxGrp, o.centerGroup);
+                    maxGrp = std::max(maxGrp, ot.centerGroup);
                 }
             }
             int uiCount = 0;
@@ -235,13 +236,14 @@ namespace ap::sim {
                 std::vector<uint32_t> grpStamp(static_cast<size_t>(maxGrp) + 1, 0);
                 uint32_t stamp = 0;
                 for (auto const& o : objs) {
-                    if (o.groups.empty()) continue;
+                    auto const oGrps = groupsOf(o);
+                    if (oGrps.empty()) continue;
                     bool const isParent = o.tf(Obj::TF_GroupParent);
                     if (++stamp == 0) {
                         std::fill(grpStamp.begin(), grpStamp.end(), 0u);
                         stamp = 1;
                     }
-                    for (short g : o.groups) {
+                    for (short g : oGrps) {
                         if (g < 1 || g > maxGrp) continue;
                         size_t const gi = static_cast<size_t>(g);
                         if (grpStamp[gi] == stamp) continue;
@@ -252,13 +254,14 @@ namespace ap::sim {
                 }
                 std::vector<char> uiGroups;
                 for (auto const& o : objs) {
-                    if (o.cls != 1 || o.id != ObjId::UiTrigger || o.targetGroup <= 0) continue;
-                    int const cg = o.centerGroup;
+                    ObjTrig const& ot = trigOf(o);
+                    if (o.cls != 1 || o.id != ObjId::UiTrigger || ot.targetGroup <= 0) continue;
+                    int const cg = ot.centerGroup;
                     if (cg < 1 || cg > maxGrp) continue;
                     if (grpCount[static_cast<size_t>(cg)] != 1 && !grpHasParent[static_cast<size_t>(cg)]) continue;
-                    if (uiGroups.size() <= static_cast<size_t>(o.targetGroup))
-                        uiGroups.resize(static_cast<size_t>(o.targetGroup) + 1, 0);
-                    uiGroups[static_cast<size_t>(o.targetGroup)] = 1;
+                    if (uiGroups.size() <= static_cast<size_t>(ot.targetGroup))
+                        uiGroups.resize(static_cast<size_t>(ot.targetGroup) + 1, 0);
+                    uiGroups[static_cast<size_t>(ot.targetGroup)] = 1;
                 }
                 if (!uiGroups.empty()) {
                     for (auto& o : objs) {
@@ -267,7 +270,7 @@ namespace ap::sim {
                         if (positional || o.type == Decoration || o.type == CollisionObject || o.type == Special)
                             continue;
                         bool inUiGroup = false;
-                        for (short group : o.groups) {
+                        for (short group : groupsOf(o)) {
                             if (group > 0 && static_cast<size_t>(group) < uiGroups.size() &&
                                 uiGroups[static_cast<size_t>(group)]) {
                                 inUiGroup = true;
@@ -317,12 +320,13 @@ namespace ap::sim {
                 auto mark = [&](int item) {
                     if (item >= 0 && item < 10000) checkedItems[static_cast<size_t>(item)] = 1;
                 };
-                if (o.id == ObjId::CountTrigger || o.id == ObjId::InstantCountTrigger) mark(o.itemID);
+                ObjTrig const& ot = trigOf(o);
+                if (o.id == ObjId::CountTrigger || o.id == ObjId::InstantCountTrigger) mark(ot.itemID);
                 if (o.id == ObjId::ItemCompareTrigger) {
                     int firstType = static_cast<int>(prop(o, 476));
                     if (firstType < 1) firstType = 1;
-                    if (firstType == 1) mark(o.itemID);
-                    if (static_cast<int>(prop(o, 477)) == 1) mark(o.itemID2);
+                    if (firstType == 1) mark(ot.itemID);
+                    if (static_cast<int>(prop(o, 477)) == 1) mark(ot.itemID2);
                 }
             }
             bool const mayDyn = i < mayHaveDyn.size() && mayHaveDyn[i] != 0;
@@ -388,11 +392,12 @@ namespace ap::sim {
                                     (o.cls == 1 && (o.id == ObjId::TeleportTrigger || o.id == ObjId::TeleportArea));
             if (!isTeleport) continue;
             auto backTarget = [&](Obj const& target) { return target.x < o.x - 300.f; };
-            if (o.tpOrange) {
-                int const targetIdx = indexOfUid(o.tpOrange);
+            ObjTrig const& ot = trigOf(o);
+            if (ot.tpOrange) {
+                int const targetIdx = indexOfUid(ot.tpOrange);
                 if (targetIdx < 0 || backTarget(objs[static_cast<size_t>(targetIdx)])) canPruneBehind = false;
-            } else if (o.targetGroup > 0) {
-                for (int targetIdx : allOfGroup(o.targetGroup)) {
+            } else if (ot.targetGroup > 0) {
+                for (int targetIdx : allOfGroup(ot.targetGroup)) {
                     if (backTarget(objs[static_cast<size_t>(targetIdx)])) {
                         canPruneBehind = false;
                         break;
@@ -453,7 +458,7 @@ namespace ap::sim {
                     entry.dyn = dyn;
                     entry.teleporter = isTeleport;
                     entry.ngroups = 0;
-                    for (short group : o.groups)
+                    for (short group : groupsOf(o))
                         if (entry.ngroups < 10) entry.groups[entry.ngroups++] = group;
                     index.mov.push_back(entry);
                     continue;
@@ -853,10 +858,12 @@ namespace ap::sim {
             size_t end = 0;
             size_t firstLineNo = 0;
             std::vector<Obj> objs;
+            std::vector<ObjTrig> trigs;
+            std::vector<short> groups;
             std::vector<ExtProps> exts;
             std::vector<std::vector<std::pair<int, int>>> remaps;
             std::vector<std::pair<int, std::string>> texts;
-            std::vector<std::pair<size_t, std::string_view>> evLines;
+            std::vector<std::pair<size_t, std::string>> evLines;
             size_t skippedDeco = 0;
             size_t errLine = 0;
         };
@@ -874,7 +881,9 @@ namespace ap::sim {
             jsonl::skipWs(p, end);
 
             o = Obj{};
-            o.optValues = -1;
+            ObjTrig tr{};
+            tr.optValues = -1;
+            bool hasTrig = false;
             o.rotationAligned = false;
             unsigned flags = 0;
             bool hasSp = false;
@@ -1061,11 +1070,14 @@ namespace ap::sim {
                                                 grpStack[nGrpStack++] = gs;
                                             } else {
                                                 grpHeap = true;
-                                                o.groups.assign(grpStack, grpStack + nGrpStack);
-                                                o.groups.push_back(gs);
+                                                o.grpOff = static_cast<uint32_t>(chunk.groups.size());
+                                                chunk.groups.insert(chunk.groups.end(), grpStack, grpStack + nGrpStack);
+                                                chunk.groups.push_back(gs);
+                                                o.grpLen = static_cast<uint16_t>(nGrpStack + 1);
                                             }
                                         } else {
-                                            o.groups.push_back(gs);
+                                            chunk.groups.push_back(gs);
+                                            if (o.grpLen < 65535) ++o.grpLen;
                                         }
                                         jsonl::skipWs(p, end);
                                         if (p >= end) return LineKind::Invalid;
@@ -1089,11 +1101,11 @@ namespace ap::sim {
                         } else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("tgt"):
-                        if (key == "tgt") { if (readOptNumber(p, end, d)) o.targetGroup = static_cast<int>(d); }
+                        if (key == "tgt") { if (readOptNumber(p, end, d)) { tr.targetGroup = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("dur"):
-                        if (key == "dur") { if (readOptNumber(p, end, d)) o.duration = static_cast<float>(d); }
+                        if (key == "dur") { if (readOptNumber(p, end, d)) { tr.duration = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("touch"):
@@ -1158,11 +1170,11 @@ namespace ap::sim {
                         } else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("tp"):
-                        if (key == "tp") { if (readOptNumber(p, end, d)) o.tpOrange = static_cast<int>(d); }
+                        if (key == "tp") { if (readOptNumber(p, end, d)) { tr.tpOrange = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("tpy"):
-                        if (key == "tpy") { if (readOptNumber(p, end, d)) o.tpYOffset = static_cast<float>(d); }
+                        if (key == "tpy") { if (readOptNumber(p, end, d)) { tr.tpYOffset = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("tpyellow"):
@@ -1172,7 +1184,7 @@ namespace ap::sim {
                         } else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("tpgrav"):
-                        if (key == "tpgrav") { if (readOptNumber(p, end, d)) o.tpGravity = static_cast<int>(d); }
+                        if (key == "tpgrav") { if (readOptNumber(p, end, d)) { tr.tpGravity = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("tpsave"):
@@ -1200,7 +1212,7 @@ namespace ap::sim {
                         } else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("tpsfv"):
-                        if (key == "tpsfv") { if (readOptNumber(p, end, d)) o.tpStaticForceV = static_cast<float>(d); }
+                        if (key == "tpsfv") { if (readOptNumber(p, end, d)) { tr.tpStaticForceV = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("tpsfa"):
@@ -1228,15 +1240,15 @@ namespace ap::sim {
                         } else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("tprfm"):
-                        if (key == "tprfm") { if (readOptNumber(p, end, d)) o.tpRedirectMod = static_cast<float>(d); }
+                        if (key == "tprfm") { if (readOptNumber(p, end, d)) { tr.tpRedirectMod = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("tprfmin"):
-                        if (key == "tprfmin") { if (readOptNumber(p, end, d)) o.tpRedirectMin = static_cast<float>(d); }
+                        if (key == "tprfmin") { if (readOptNumber(p, end, d)) { tr.tpRedirectMin = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("tprfmax"):
-                        if (key == "tprfmax") { if (readOptNumber(p, end, d)) o.tpRedirectMax = static_cast<float>(d); }
+                        if (key == "tprfmax") { if (readOptNumber(p, end, d)) { tr.tpRedirectMax = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("tpease"):
@@ -1256,25 +1268,26 @@ namespace ap::sim {
                             int const n = readNumArray(p, end, arr, 6);
                             if (n == -1) return LineKind::Invalid;
                             if (n == 6) {
-                                o.force = static_cast<float>(arr[0]);
-                                o.forceMin = static_cast<float>(arr[1]);
-                                o.forceMax = static_cast<float>(arr[2]);
+                                tr.force = static_cast<float>(arr[0]);
+                                tr.forceMin = static_cast<float>(arr[1]);
+                                tr.forceMax = static_cast<float>(arr[2]);
                                 o.forceRelative = arr[3] != 0.0;
                                 o.forceRange = arr[4] != 0.0;
-                                o.forceKey = static_cast<int>(arr[5]);
+                                tr.forceKey = static_cast<int>(arr[5]);
+                                hasTrig = true;
                             }
                         } else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("dashSpeed"):
-                        if (key == "dashSpeed") { if (readOptNumber(p, end, d)) o.dashSpeed = static_cast<float>(d); }
+                        if (key == "dashSpeed") { if (readOptNumber(p, end, d)) { tr.dashSpeed = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("endBoost"):
-                        if (key == "endBoost") { if (readOptNumber(p, end, d)) o.endBoost = static_cast<float>(d); }
+                        if (key == "endBoost") { if (readOptNumber(p, end, d)) { tr.endBoost = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("maxDur"):
-                        if (key == "maxDur") { if (readOptNumber(p, end, d)) o.maxDuration = static_cast<float>(d); }
+                        if (key == "maxDur") { if (readOptNumber(p, end, d)) { tr.maxDuration = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("allowCollide"):
@@ -1290,7 +1303,7 @@ namespace ap::sim {
                         } else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("ctr"):
-                        if (key == "ctr") { if (readOptNumber(p, end, d)) o.centerGroup = static_cast<int>(d); }
+                        if (key == "ctr") { if (readOptNumber(p, end, d)) { tr.centerGroup = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("mv"):
@@ -1298,53 +1311,54 @@ namespace ap::sim {
                             int const n = readNumArray(p, end, arr, 2);
                             if (n == -1) return LineKind::Invalid;
                             if (n == 2) {
-                                o.mvX = static_cast<float>(arr[0]);
-                                o.mvY = static_cast<float>(arr[1]);
+                                tr.mvX = static_cast<float>(arr[0]);
+                                tr.mvY = static_cast<float>(arr[1]);
+                                hasTrig = true;
                             }
                         } else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("ease"):
-                        if (key == "ease") { if (readOptNumber(p, end, d)) o.easing = static_cast<int>(d); }
+                        if (key == "ease") { if (readOptNumber(p, end, d)) { tr.easing = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("rate"):
-                        if (key == "rate") { if (readOptNumber(p, end, d)) o.easingRate = static_cast<float>(d); }
+                        if (key == "rate") { if (readOptNumber(p, end, d)) { tr.easingRate = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("mtm"):
-                        if (key == "mtm") { if (readOptNumber(p, end, d)) o.moveTargetMode = static_cast<int>(d); }
+                        if (key == "mtm") { if (readOptNumber(p, end, d)) { tr.moveTargetMode = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("tmc"):
-                        if (key == "tmc") { if (readOptNumber(p, end, d)) o.targetModCenter = static_cast<int>(d); }
+                        if (key == "tmc") { if (readOptNumber(p, end, d)) { tr.targetModCenter = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("mmx"):
-                        if (key == "mmx") { if (readOptNumber(p, end, d)) o.moveModX = static_cast<float>(d); }
+                        if (key == "mmx") { if (readOptNumber(p, end, d)) { tr.moveModX = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("mmy"):
-                        if (key == "mmy") { if (readOptNumber(p, end, d)) o.moveModY = static_cast<float>(d); }
+                        if (key == "mmy") { if (readOptNumber(p, end, d)) { tr.moveModY = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("dmd"):
-                        if (key == "dmd") { if (readOptNumber(p, end, d)) o.dirDistance = static_cast<float>(d); }
+                        if (key == "dmd") { if (readOptNumber(p, end, d)) { tr.dirDistance = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("rdeg"):
-                        if (key == "rdeg") { if (readOptNumber(p, end, d)) o.rotDeg = static_cast<float>(d); }
+                        if (key == "rdeg") { if (readOptNumber(p, end, d)) { tr.rotDeg = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("t360"):
-                        if (key == "t360") { if (readOptNumber(p, end, d)) o.times360 = static_cast<int>(d); }
+                        if (key == "t360") { if (readOptNumber(p, end, d)) { tr.times360 = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("rtid"):
-                        if (key == "rtid") { if (readOptNumber(p, end, d)) o.rotTarget = static_cast<int>(d); }
+                        if (key == "rtid") { if (readOptNumber(p, end, d)) { tr.rotTarget = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("roff"):
-                        if (key == "roff") { if (readOptNumber(p, end, d)) o.rotOffset = static_cast<float>(d); }
+                        if (key == "roff") { if (readOptNumber(p, end, d)) { tr.rotOffset = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("aim"):
@@ -1352,101 +1366,102 @@ namespace ap::sim {
                             int const n = readNumArray(p, end, arr, 5);
                             if (n == -1) return LineKind::Invalid;
                             if (n == 5) {
-                                o.rotMinX = static_cast<int>(arr[0]);
-                                o.rotMinY = static_cast<int>(arr[1]);
-                                o.rotMaxX = static_cast<int>(arr[2]);
-                                o.rotMaxY = static_cast<int>(arr[3]);
-                                o.dynEasing = static_cast<int>(arr[4]);
+                                tr.rotMinX = static_cast<int>(arr[0]);
+                                tr.rotMinY = static_cast<int>(arr[1]);
+                                tr.rotMaxX = static_cast<int>(arr[2]);
+                                tr.rotMaxY = static_cast<int>(arr[3]);
+                                tr.dynEasing = static_cast<int>(arr[4]);
+                                hasTrig = true;
                                 o.aimExt = true;
                             }
                         } else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("fxm"):
-                        if (key == "fxm") { if (readOptNumber(p, end, d)) o.followXMod = static_cast<float>(d); }
+                        if (key == "fxm") { if (readOptNumber(p, end, d)) { tr.followXMod = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("fym"):
-                        if (key == "fym") { if (readOptNumber(p, end, d)) o.followYMod = static_cast<float>(d); }
+                        if (key == "fym") { if (readOptNumber(p, end, d)) { tr.followYMod = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("fys"):
-                        if (key == "fys") { if (readOptNumber(p, end, d)) o.fySpeed = static_cast<float>(d); }
+                        if (key == "fys") { if (readOptNumber(p, end, d)) { tr.fySpeed = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("fyd"):
-                        if (key == "fyd") { if (readOptNumber(p, end, d)) o.fyDelay = static_cast<float>(d); }
+                        if (key == "fyd") { if (readOptNumber(p, end, d)) { tr.fyDelay = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("fyo"):
-                        if (key == "fyo") { if (readOptNumber(p, end, d)) o.fyOffset = static_cast<int>(d); }
+                        if (key == "fyo") { if (readOptNumber(p, end, d)) { tr.fyOffset = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("fymax"):
-                        if (key == "fymax") { if (readOptNumber(p, end, d)) o.fyMaxSpeed = static_cast<float>(d); }
+                        if (key == "fymax") { if (readOptNumber(p, end, d)) { tr.fyMaxSpeed = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("ttm"):
-                        if (key == "ttm") { if (readOptNumber(p, end, d)) o.touchToggleMode = static_cast<int>(d); }
+                        if (key == "ttm") { if (readOptNumber(p, end, d)) { tr.touchToggleMode = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("tpm"):
-                        if (key == "tpm") { if (readOptNumber(p, end, d)) o.touchPlayerMode = static_cast<int>(d); }
+                        if (key == "tpm") { if (readOptNumber(p, end, d)) { tr.touchPlayerMode = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("item"):
-                        if (key == "item") { if (readOptNumber(p, end, d)) o.itemID = static_cast<int>(d); }
+                        if (key == "item") { if (readOptNumber(p, end, d)) { tr.itemID = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("item2"):
-                        if (key == "item2") { if (readOptNumber(p, end, d)) o.itemID2 = static_cast<int>(d); }
+                        if (key == "item2") { if (readOptNumber(p, end, d)) { tr.itemID2 = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("ctl"):
-                        if (key == "ctl") { if (readOptNumber(p, end, d)) o.controlID = static_cast<int>(d); }
+                        if (key == "ctl") { if (readOptNumber(p, end, d)) { tr.controlID = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("zoom"):
-                        if (key == "zoom") { if (readOptNumber(p, end, d)) o.zoom = static_cast<float>(d); }
+                        if (key == "zoom") { if (readOptNumber(p, end, d)) { tr.zoom = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("tw"):
-                        if (key == "tw") { if (readOptNumber(p, end, d)) o.timeWarpMod = static_cast<float>(d); }
+                        if (key == "tw") { if (readOptNumber(p, end, d)) { tr.timeWarpMod = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("sdel"):
-                        if (key == "sdel") { if (readOptNumber(p, end, d)) o.spawnDelay = static_cast<float>(d); }
+                        if (key == "sdel") { if (readOptNumber(p, end, d)) { tr.spawnDelay = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("sdr"):
-                        if (key == "sdr") { if (readOptNumber(p, end, d)) o.spawnDelayRange = static_cast<float>(d); }
+                        if (key == "sdr") { if (readOptNumber(p, end, d)) { tr.spawnDelayRange = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("cnt"):
-                        if (key == "cnt") { if (readOptNumber(p, end, d)) o.count = static_cast<int>(d); }
+                        if (key == "cnt") { if (readOptNumber(p, end, d)) { tr.count = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("cmp"):
-                        if (key == "cmp") { if (readOptNumber(p, end, d)) o.compare = static_cast<int>(d); }
+                        if (key == "cmp") { if (readOptNumber(p, end, d)) { tr.compare = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("cmul"):
-                        if (key == "cmul") { if (readOptNumber(p, end, d)) o.countMult = static_cast<float>(d); }
+                        if (key == "cmul") { if (readOptNumber(p, end, d)) { tr.countMult = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("stop"):
-                        if (key == "stop") { if (readOptNumber(p, end, d)) o.stopCmd = static_cast<int>(d); }
+                        if (key == "stop") { if (readOptNumber(p, end, d)) { tr.stopCmd = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("grav"):
-                        if (key == "grav") { if (readOptNumber(p, end, d)) o.gravityValue = static_cast<float>(d); }
+                        if (key == "grav") { if (readOptNumber(p, end, d)) { tr.gravityValue = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("opt"):
-                        if (key == "opt") { if (readOptNumber(p, end, d)) o.optFlags = static_cast<int>(d); }
+                        if (key == "opt") { if (readOptNumber(p, end, d)) { tr.optFlags = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("optv"):
-                        if (key == "optv") { o.optValues = readOptNumber(p, end, d) ? static_cast<int>(d) : 0; }
+                        if (key == "optv") { tr.optValues = readOptNumber(p, end, d) ? static_cast<int>(d) : 0; hasTrig = true; }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("po"):
@@ -1472,7 +1487,7 @@ namespace ap::sim {
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("cpts"):
-                        if (key == "cpts") { if (readOptNumber(p, end, d)) o.collectPoints = static_cast<int>(d); }
+                        if (key == "cpts") { if (readOptNumber(p, end, d)) { tr.collectPoints = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("aot"):
@@ -1482,7 +1497,7 @@ namespace ap::sim {
                         } else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("lnk"):
-                        if (key == "lnk") { if (readOptNumber(p, end, d)) o.linkedGroup = static_cast<int>(d); }
+                        if (key == "lnk") { if (readOptNumber(p, end, d)) { tr.linkedGroup = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("mopt"):
@@ -1496,23 +1511,23 @@ namespace ap::sim {
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("rgm"):
-                        if (key == "rgm") { if (readOptNumber(p, end, d)) o.rgMove = static_cast<int>(d); }
+                        if (key == "rgm") { if (readOptNumber(p, end, d)) { tr.rgMove = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("rgg"):
-                        if (key == "rgg") { if (readOptNumber(p, end, d)) o.rgGround = static_cast<int>(d); }
+                        if (key == "rgg") { if (readOptNumber(p, end, d)) { tr.rgGround = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("rgf"):
-                        if (key == "rgf") { if (readOptNumber(p, end, d)) o.rgFlags = static_cast<int>(d); }
+                        if (key == "rgf") { if (readOptNumber(p, end, d)) { tr.rgFlags = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("rgc"):
-                        if (key == "rgc") { if (readOptNumber(p, end, d)) o.rgChannel = static_cast<int>(d); }
+                        if (key == "rgc") { if (readOptNumber(p, end, d)) { tr.rgChannel = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("cam"):
-                        if (key == "cam") { if (readOptNumber(p, end, d)) o.camFlags = static_cast<int>(d); }
+                        if (key == "cam") { if (readOptNumber(p, end, d)) { tr.camFlags = static_cast<int>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("remap"):
@@ -1543,11 +1558,11 @@ namespace ap::sim {
                         } else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("rgx"):
-                        if (key == "rgx") { if (readOptNumber(p, end, d)) o.rgModX = static_cast<float>(d); }
+                        if (key == "rgx") { if (readOptNumber(p, end, d)) { tr.rgModX = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("rgy"):
-                        if (key == "rgy") { if (readOptNumber(p, end, d)) o.rgModY = static_cast<float>(d); }
+                        if (key == "rgy") { if (readOptNumber(p, end, d)) { tr.rgModY = static_cast<float>(d); hasTrig = true; } }
                         else if (!jsonl::skipJsonValue(p, end)) return LineKind::Invalid;
                         break;
                     case kh("kv"):
@@ -1594,20 +1609,20 @@ namespace ap::sim {
             auto bit = [&](int i) noexcept { return ((flags >> i) & 1u) != 0; };
             o.trigger = bit(2);
 
-            // Fast-skip ungrouped inert decorations is disabled because dropping objects shifts
-            // subsequent objIdx values, which changes trigHeavyHash() and perturbs beam tie-breaking
-            // (e.g. Quality_Control stalls at tick 9994 instead of solving identically to baseline).
-            // Re-enable once trigHeavyHash keys on stable uid instead of objIdx.
-            constexpr bool kSkipInertDeco = false;
+            constexpr bool kSkipInertDeco = true;
             if (kSkipInertDeco && o.cls == 0 && o.type == Decoration && nGrpStack == 0 && !grpHeap && !o.trigger &&
-                !o.touchTriggered && !o.spawnTriggered && o.targetGroup <= 0 && o.centerGroup <= 0 &&
-                o.linkedGroup <= 0 && !o.ringSpawnOnly && o.tpOrange == 0 && !hasKv && !hasTxt && !hasRemap &&
+                !o.touchTriggered && !o.spawnTriggered && tr.targetGroup <= 0 && tr.centerGroup <= 0 &&
+                tr.linkedGroup <= 0 && !o.ringSpawnOnly && tr.tpOrange == 0 && !hasKv && !hasTxt && !hasRemap &&
                 !isSpecialDecoId(o.id)) {
                 ++chunk.skippedDeco;
                 return LineKind::ObjSkipped;
             }
 
-            if (!grpHeap && nGrpStack > 0) o.groups.assign(grpStack, grpStack + nGrpStack);
+            if (!grpHeap && nGrpStack > 0) {
+                o.grpOff = static_cast<uint32_t>(chunk.groups.size());
+                o.grpLen = static_cast<uint16_t>(nGrpStack);
+                chunk.groups.insert(chunk.groups.end(), grpStack, grpStack + nGrpStack);
+            }
 
             o.disabled = false;
             o.extendedCollision = bit(1);
@@ -1646,7 +1661,10 @@ namespace ap::sim {
                 o.startScaleX = o.scaleX;
                 o.startScaleY = o.scaleY;
             }
-            if ((o.type == DashRing || o.type == GravityDashRing) && !(o.dashSpeed > 0.f)) o.dashSpeed = 1.f;
+            if ((o.type == DashRing || o.type == GravityDashRing) && !(tr.dashSpeed > 0.f)) {
+                tr.dashSpeed = 1.f;
+                hasTrig = true;
+            }
             if (hasRemap) {
                 std::vector<std::pair<int, int>> table;
                 for (size_t k = 0; k + 1 < remapScratch.size(); k += 2) {
@@ -1663,7 +1681,8 @@ namespace ap::sim {
                     if (!duplicate) table.emplace_back(a, b);
                 }
                 chunk.remaps.push_back(std::move(table));
-                o.remapIdx = static_cast<int>(chunk.remaps.size()); // 1-based local index
+                tr.remapIdx = static_cast<int>(chunk.remaps.size()); // 1-based local index
+                hasTrig = true;
             }
             if (hasKv) {
                 if (!kvEsc) {
@@ -1681,6 +1700,10 @@ namespace ap::sim {
                     jsonl::decodeJsonString(txtRaw, strScratch);
                     chunk.texts.emplace_back(static_cast<int>(chunk.objs.size()), strScratch);
                 }
+            }
+            if (hasTrig) {
+                o.trigIdx = static_cast<int>(chunk.trigs.size());
+                chunk.trigs.push_back(tr);
             }
             deriveSpriteScales(o);
             return LineKind::ObjKept;
@@ -1783,34 +1806,97 @@ namespace ap::sim {
             return true;
         }
 
-        void parseChunk(char const* data, LoadChunk& chunk) {
+        void parseChunkStream(std::string const& path, LoadChunk& chunk) {
+            constexpr size_t kBufCap = 2u * 1024u * 1024u;
             size_t const chunkBytes = chunk.end - chunk.begin;
             chunk.objs.reserve(std::max<size_t>(16, chunkBytes / 512));
+            chunk.groups.reserve(std::max<size_t>(32, chunkBytes / 512));
+            std::ifstream f(path, std::ios::binary);
+            if (!f.is_open()) {
+                chunk.errLine = 1;
+                return;
+            }
+            f.seekg(static_cast<std::streamoff>(chunk.begin), std::ios::beg);
+            std::string ioBuf(std::min(kBufCap, chunkBytes), '\0');
+            std::string carry;
             Obj o;
             std::string strScratch;
             std::vector<int> remapScratch;
-            size_t pos = chunk.begin;
-            size_t lineNo = chunk.firstLineNo;
-            while (pos < chunk.end) {
-                char const* nl = static_cast<char const*>(std::memchr(data + pos, '\n', chunk.end - pos));
-                size_t const lineEndRaw = nl ? static_cast<size_t>(nl - data) : chunk.end;
-                size_t lineEnd = lineEndRaw;
-                while (lineEnd > pos && data[lineEnd - 1] == '\r') --lineEnd;
+            size_t rem = chunkBytes;
+            size_t lineNo = 0;
+            auto handleLine = [&](std::string_view sv) -> bool {
+                while (!sv.empty() && sv.back() == '\r') sv.remove_suffix(1);
                 ++lineNo;
-                if (lineEnd > pos) {
-                    std::string_view const sv(data + pos, lineEnd - pos);
-                    LineKind const kind = parseObjLine(sv, o, chunk, strScratch, remapScratch);
-                    if (kind == LineKind::ObjKept) {
-                        chunk.objs.push_back(std::move(o));
-                    } else if (kind == LineKind::Event) {
-                        chunk.evLines.emplace_back(lineNo, sv);
-                    } else if (kind == LineKind::Invalid) {
-                        chunk.errLine = lineNo;
-                        return;
-                    }
+                if (sv.empty()) return true;
+                size_t const prevGrpSz = chunk.groups.size();
+                LineKind const kind = parseObjLine(sv, o, chunk, strScratch, remapScratch);
+                if (kind == LineKind::ObjKept) {
+                    chunk.objs.push_back(std::move(o));
+                    return true;
                 }
-                pos = nl ? (lineEndRaw + 1) : chunk.end;
+                if (kind == LineKind::ObjSkipped) {
+                    chunk.groups.resize(prevGrpSz);
+                    return true;
+                }
+                chunk.groups.resize(prevGrpSz);
+                if (kind == LineKind::Event) {
+                    chunk.evLines.emplace_back(lineNo, std::string(sv));
+                    return true;
+                }
+                chunk.errLine = lineNo;
+                return false;
+            };
+            while (rem > 0) {
+                size_t const want = std::min(rem, ioBuf.size());
+                if (!f.read(ioBuf.data(), static_cast<std::streamsize>(want))) {
+                    chunk.errLine = lineNo + 1;
+                    return;
+                }
+                rem -= want;
+                char const* p = ioBuf.data();
+                char const* end = p + want;
+                while (p < end) {
+                    char const* nl = static_cast<char const*>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
+                    if (!nl) {
+                        carry.append(p, static_cast<size_t>(end - p));
+                        break;
+                    }
+                    if (!carry.empty()) {
+                        carry.append(p, static_cast<size_t>(nl - p));
+                        if (!handleLine(carry)) return;
+                        carry.clear();
+                    } else {
+                        if (!handleLine(std::string_view(p, static_cast<size_t>(nl - p)))) return;
+                    }
+                    p = nl + 1;
+                }
             }
+            if (!carry.empty()) {
+                if (!handleLine(carry)) return;
+            }
+        }
+
+        size_t countNewlinesBefore(std::string const& path, size_t limit) {
+            std::ifstream f(path, std::ios::binary);
+            if (!f.is_open()) return 0;
+            constexpr size_t kScanCap = 256u * 1024u;
+            std::string buf(std::min(kScanCap, limit), '\0');
+            size_t rem = limit;
+            size_t lines = 0;
+            while (rem > 0) {
+                size_t const want = std::min(rem, buf.size());
+                if (!f.read(buf.data(), static_cast<std::streamsize>(want))) break;
+                rem -= want;
+                char const* p = buf.data();
+                char const* end = p + want;
+                while (p < end) {
+                    char const* nl = static_cast<char const*>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
+                    if (!nl) break;
+                    ++lines;
+                    p = nl + 1;
+                }
+            }
+            return lines;
         }
     }
 
@@ -1827,13 +1913,6 @@ namespace ap::sim {
             return false;
         }
         size_t const fileSize = static_cast<size_t>(fsizeOff);
-        std::string buf(fileSize, '\0');
-        file.seekg(0, std::ios::beg);
-        if (fileSize > 0 && !file.read(buf.data(), static_cast<std::streamsize>(fileSize))) {
-            if (err) *err = "cannot read " + path;
-            return false;
-        }
-        file.close();
 
         constexpr size_t kParallelThreshold = 2u * 1024u * 1024u;
         size_t nChunks = 1;
@@ -1843,14 +1922,14 @@ namespace ap::sim {
         }
 
         std::vector<LoadChunk> chunks(nChunks);
-        char const* data = buf.data();
         if (nChunks == 1) {
+            file.close();
             chunks[0].begin = 0;
             chunks[0].end = fileSize;
-            chunks[0].firstLineNo = 0;
-            parseChunk(data, chunks[0]);
+            parseChunkStream(path, chunks[0]);
         } else {
             size_t prevEnd = 0;
+            char scanBuf[65536];
             for (size_t c = 0; c < nChunks; ++c) {
                 chunks[c].begin = prevEnd;
                 if (c + 1 == nChunks) {
@@ -1858,41 +1937,39 @@ namespace ap::sim {
                 } else {
                     size_t target = (fileSize * (c + 1)) / nChunks;
                     if (target < prevEnd) target = prevEnd;
-                    if (target < fileSize) {
-                        char const* nl = static_cast<char const*>(std::memchr(data + target, '\n', fileSize - target));
-                        target = nl ? static_cast<size_t>(nl - data) + 1 : fileSize;
+                    while (target < fileSize) {
+                        size_t const want = std::min(sizeof(scanBuf), fileSize - target);
+                        file.seekg(static_cast<std::streamoff>(target), std::ios::beg);
+                        if (!file.read(scanBuf, static_cast<std::streamsize>(want))) {
+                            target = fileSize;
+                            break;
+                        }
+                        char const* nl = static_cast<char const*>(std::memchr(scanBuf, '\n', want));
+                        if (nl) {
+                            target += static_cast<size_t>(nl - scanBuf) + 1;
+                            break;
+                        }
+                        target += want;
                     }
                     chunks[c].end = target;
                 }
                 prevEnd = chunks[c].end;
             }
+            file.close();
             // Drop empty trailing chunks if any split landed on EOF.
             while (chunks.size() > 1 && chunks.back().begin == chunks.back().end) chunks.pop_back();
-            // Compute exact 1-based starting line numbers for error reporting.
-            size_t runningLines = 0;
-            for (size_t c = 0; c < chunks.size(); ++c) {
-                chunks[c].firstLineNo = runningLines;
-                if (c + 1 < chunks.size()) {
-                    size_t p = chunks[c].begin;
-                    while (p < chunks[c].end) {
-                        char const* nl = static_cast<char const*>(std::memchr(data + p, '\n', chunks[c].end - p));
-                        if (!nl) break;
-                        ++runningLines;
-                        p = static_cast<size_t>(nl - data) + 1;
-                    }
-                }
-            }
             std::vector<std::thread> threads;
             threads.reserve(chunks.size() - 1);
             for (size_t c = 1; c < chunks.size(); ++c)
-                threads.emplace_back([data, &ch = chunks[c]] { parseChunk(data, ch); });
-            parseChunk(data, chunks[0]);
+                threads.emplace_back([&path, &ch = chunks[c]] { parseChunkStream(path, ch); });
+            parseChunkStream(path, chunks[0]);
             for (auto& t : threads) t.join();
         }
 
         for (auto const& ch : chunks) {
             if (ch.errLine != 0) {
-                if (err) *err = "invalid JSON line " + std::to_string(ch.errLine);
+                size_t const absLine = countNewlinesBefore(path, ch.begin) + ch.errLine;
+                if (err) *err = "invalid JSON line " + std::to_string(absLine);
                 return false;
             }
         }
@@ -1903,15 +1980,18 @@ namespace ap::sim {
                 if (!applyEventLine(sv, lineNo, world, parentUids, err)) return false;
             }
         }
-        std::string().swap(buf);
 
         size_t totalObjs = world.objs.size();
+        size_t totalTrigs = world.trigParams.size();
+        size_t totalGroups = world.objGroups.size();
         size_t totalExts = world.ext.size();
         size_t totalRemaps = 0;
         size_t totalTexts = world.texts.size();
         size_t totalSkipped = 0;
         for (auto const& ch : chunks) {
             totalObjs += ch.objs.size();
+            totalTrigs += ch.trigs.size();
+            totalGroups += ch.groups.size();
             totalExts += ch.exts.size();
             totalRemaps += ch.remaps.size();
             totalTexts += ch.texts.size();
@@ -1919,6 +1999,8 @@ namespace ap::sim {
         }
         world.skippedDeco += totalSkipped;
         world.objs.reserve(totalObjs);
+        world.trigParams.reserve(totalTrigs);
+        world.objGroups.reserve(totalGroups);
         world.ext.reserve(totalExts);
         world.texts.reserve(totalTexts);
         if (totalRemaps > 0) {
@@ -1928,29 +2010,38 @@ namespace ap::sim {
 
         for (auto& ch : chunks) {
             int const objBase = static_cast<int>(world.objs.size());
+            int const trigBase = static_cast<int>(world.trigParams.size());
+            uint32_t const grpBase = static_cast<uint32_t>(world.objGroups.size());
             int const extBase = static_cast<int>(world.ext.size());
             int const remapBase = world.spawnRemaps.empty() ? 0 : static_cast<int>(world.spawnRemaps.size()) - 1;
+            world.objGroups.insert(world.objGroups.end(), ch.groups.begin(), ch.groups.end());
+            std::vector<short>().swap(ch.groups);
             for (auto& ex : ch.exts) world.ext.push_back(std::move(ex));
+            std::vector<ExtProps>().swap(ch.exts);
             for (auto& rm : ch.remaps) world.spawnRemaps.push_back(std::move(rm));
+            std::vector<std::vector<std::pair<int, int>>>().swap(ch.remaps);
             for (auto& [localIdx, txt] : ch.texts) world.texts.emplace_back(objBase + localIdx, std::move(txt));
+            std::vector<std::pair<int, std::string>>().swap(ch.texts);
+            std::vector<std::pair<size_t, std::string>>().swap(ch.evLines);
+            for (auto& tr : ch.trigs) {
+                if (tr.remapIdx > 0) tr.remapIdx += remapBase;
+                world.trigParams.push_back(tr);
+            }
+            std::vector<ObjTrig>().swap(ch.trigs);
             for (auto& o : ch.objs) {
+                if (o.trigIdx >= 0) o.trigIdx += trigBase;
+                if (o.grpLen > 0) o.grpOff += grpBase;
                 if (o.ext >= 0) o.ext += extBase;
-                if (o.remapIdx > 0) o.remapIdx += remapBase;
                 world.objs.push_back(std::move(o));
             }
             std::vector<Obj>().swap(ch.objs);
-            std::vector<ExtProps>().swap(ch.exts);
-            std::vector<std::vector<std::pair<int, int>>>().swap(ch.remaps);
-            std::vector<std::pair<int, std::string>>().swap(ch.texts);
-            std::vector<std::pair<size_t, std::string_view>>().swap(ch.evLines);
         }
         std::vector<LoadChunk>().swap(chunks);
 
         world.buildStatic();
         {
             int maxGroupId = 0;
-            for (auto const& o : world.objs)
-                for (short group : o.groups) maxGroupId = std::max(maxGroupId, static_cast<int>(group));
+            for (short group : world.objGroups) maxGroupId = std::max(maxGroupId, static_cast<int>(group));
             world.exportParents.assign(static_cast<size_t>(maxGroupId) + 1, -1);
             for (auto const& [group, uid] : parentUids) {
                 int const idx = world.indexOfUid(uid);

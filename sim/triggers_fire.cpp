@@ -24,14 +24,14 @@ namespace ap::sim {
                 if (reset) {
                     if (auto* listeners = H.events.find(key)) {
                         listeners->erase(
-                                std::remove_if(listeners->begin(), listeners->end(), [&](EventListener const& l) { return l.target == o.targetGroup; }),
+                                std::remove_if(listeners->begin(), listeners->end(), [&](EventListener const& l) { return l.target == trigOfObj(g, o).targetGroup; }),
                                 listeners->end());
                     }
                 } else {
                     EventListener listener;
-                    listener.target = o.targetGroup;
+                    listener.target = trigOfObj(g, o).targetGroup;
                     listener.uid = o.uid;
-                    listener.control = o.controlID;
+                    listener.control = trigOfObj(g, o).controlID;
                     if (keys) listener.keys = *keys;
                     H.events[key].push_back(listener);
                 }
@@ -195,17 +195,17 @@ namespace ap::sim {
             tl_sideEffect = true;
             break;
         case 1814:
-            if (o.fyDelay > 0.f) tl_sideEffect = true;
+            if (trigOfObj(g, o).fyDelay > 0.f) tl_sideEffect = true;
             break;
         default:
             break;
         }
         if (g_trace)
-            std::printf("[trig] tick %d : trigger uid %d id %d (x %.1f) -> group %d\n", g.tick, o.uid, o.id, o.startX, o.targetGroup);
+            std::printf("[trig] tick %d : trigger uid %d id %d (x %.1f) -> group %d\n", g.tick, o.uid, o.id, o.startX, trigOfObj(g, o).targetGroup);
         {
             if (debugOptions().trigLogAt(g.tick)) {
-                char const* why = unsupportedReason(o);
-                std::printf("[triglog] t=%d uid %d id %d x=%.0f y=%.0f tgt %d ctr %d%s%s\n", g.tick, o.uid, o.id, o.x, o.y, o.targetGroup, o.centerGroup, why ? " NOT SIMULATED: " : "", why ? why : "");
+                char const* why = unsupportedReason(*g.world, o);
+                std::printf("[triglog] t=%d uid %d id %d x=%.0f y=%.0f tgt %d ctr %d%s%s\n", g.tick, o.uid, o.id, o.x, o.y, trigOfObj(g, o).targetGroup, trigOfObj(g, o).centerGroup, why ? " NOT SIMULATED: " : "", why ? why : "");
             }
         }
         switch (o.id) {
@@ -213,15 +213,15 @@ namespace ap::sim {
             triggerMoveCommand(g, idx);
             break;
         case 1049:
-            toggleGroup(g, o.targetGroup, o.tf(Obj::TF_ActivateGroup));
+            toggleGroup(g, trigOfObj(g, o).targetGroup, o.tf(Obj::TF_ActivateGroup));
             break;
         case 1268: {
             double const stored = g.trig.r().spawnStored.find(idx) ? *g.trig.r().spawnStored.find(idx) : 0.0;
-            float delay = o.spawnDelay;
-            if (o.spawnDelayRange != 0.f) {
+            float delay = trigOfObj(g, o).spawnDelay;
+            if (trigOfObj(g, o).spawnDelayRange != 0.f) {
                 tl_sideEffect = true;
                 float const r = g.rand01();
-                float const d = ((r + r) - 1.f) * o.spawnDelayRange + delay;
+                float const d = ((r + r) - 1.f) * trigOfObj(g, o).spawnDelayRange + delay;
                 delay = 0.f <= d ? d : 0.f;
             }
             float const remaining = static_cast<float>(static_cast<double>(delay) - stored);
@@ -234,8 +234,8 @@ namespace ap::sim {
                 bool const reset = o.tf(Obj::TF_ResetRemap);
                 bool const parentEmpty = !parent || parent->n == 0;
                 bool set = true;
-                if (o.remapIdx >= 1) {
-                    newKeys.push_back(o.remapIdx);
+                if (trigOfObj(g, o).remapIdx >= 1) {
+                    newKeys.push_back(trigOfObj(g, o).remapIdx);
                     if (!reset && parent) {
                         for (int k : *parent) newKeys.push_back(k);
                     }
@@ -250,17 +250,18 @@ namespace ap::sim {
                     bool const same = old && old->n == newKeys.n && std::equal(old->begin(), old->end(), newKeys.begin());
                     if (!same && (newKeys.n || old)) {
                         TrigHeavy& H = g.trig.w();
-                        if (old) H.remapSum -= remapEntryHash(idx, *old);
+                        int const objUid = objAt(g, idx).uid;
+                        if (old) H.remapSum -= remapEntryHash(objUid, *old);
                         H.remapKeys[idx] = newKeys;
-                        H.remapSum += remapEntryHash(idx, newKeys);
+                        H.remapSum += remapEntryHash(objUid, newKeys);
                     }
                 }
                 if (newKeys.n) keys = &newKeys;
             }
             if (0.f < remaining)
-                queueSpawn(g, o.targetGroup, remaining, ordered, o.uid, o.controlID, keys);
+                queueSpawn(g, trigOfObj(g, o).targetGroup, remaining, ordered, o.uid, trigOfObj(g, o).controlID, keys);
             else
-                spawnGroupLayer(g, o.targetGroup, ordered, static_cast<double>(-remaining), o.uid, o.controlID, keys);
+                spawnGroupLayer(g, trigOfObj(g, o).targetGroup, ordered, static_cast<double>(-remaining), o.uid, trigOfObj(g, o).controlID, keys);
             if (g.trig.r().spawnStored.find(idx)) g.trig.w().spawnStored.erase(idx);
             break;
         }
@@ -269,19 +270,19 @@ namespace ap::sim {
             if (o.ext < 0 || idx < 0 || static_cast<size_t>(idx) >= w.kfFirst.size()) break;
             int first = w.kfFirst[static_cast<size_t>(idx)];
             int count = w.kfCount[static_cast<size_t>(idx)];
-            if (o.kfGroup != w.objs[static_cast<size_t>(idx)].kfGroup) {
-                auto it = w.kfAlt.find((static_cast<long long>(idx) << 20) | static_cast<long long>(o.kfGroup));
+            if (trigOfObj(g, o).kfGroup != trigOfObj(g, w.objs[static_cast<size_t>(idx)]).kfGroup) {
+                auto it = w.kfAlt.find((static_cast<long long>(idx) << 20) | static_cast<long long>(trigOfObj(g, o).kfGroup));
                 if (it != w.kfAlt.end()) {
                     first = it->second.first;
                     count = it->second.second;
                 } else
                     count = 0;
             }
-            bool const trigTarget = w.objs[static_cast<size_t>(idx)].targetGroup != 0;
+            bool const trigTarget = trigOfObj(g, w.objs[static_cast<size_t>(idx)]).targetGroup != 0;
             for (int a = 0; a < count; ++a) {
                 auto const& baseAnim = w.kfAnims[static_cast<size_t>(first + a)];
                 if (baseAnim.e.empty()) continue;
-                int const target = trigTarget ? o.targetGroup : baseAnim.target;
+                int const target = trigTarget ? trigOfObj(g, o).targetGroup : baseAnim.target;
                 if (!baseAnim.spawns && !w.relevantGroup(target)) continue;
                 uint64_t dynKey = 0;
                 if (baseAnim.dynKeys) {
@@ -306,7 +307,7 @@ namespace ap::sim {
                 GroupCmd& c = newCmd(g);
                 c.type = CmdType::Keyframe;
                 c.uid = o.uid;
-                c.control = o.controlID;
+                c.control = trigOfObj(g, o).controlID;
                 c.target = target;
                 c.center = target;
                 c.kf = first + a;
@@ -314,7 +315,7 @@ namespace ap::sim {
                 c.kfSpawned = 0;
                 c.duration = anim.duration;
                 {
-                    int const centerIdx = o.centerGroup > 0 ? w.mainObjectOf(o.centerGroup) : -1;
+                    int const centerIdx = trigOfObj(g, o).centerGroup > 0 ? w.mainObjectOf(trigOfObj(g, o).centerGroup) : -1;
                     c.kfCenterP1 = centerIdx + 1;
                 }
                 {
@@ -329,34 +330,34 @@ namespace ap::sim {
             break;
         }
         case 1346: {
-            float rot = static_cast<float>(o.times360) * 360.f + o.rotDeg;
+            float rot = static_cast<float>(trigOfObj(g, o).times360) * 360.f + trigOfObj(g, o).rotDeg;
             bool const targetMode = o.tf(Obj::TF_UseMoveTarget) || o.tf(Obj::TF_DirSnap);
-            if (targetMode && o.tf(Obj::TF_Dynamic) && o.duration != 0.f) {
+            if (targetMode && o.tf(Obj::TF_Dynamic) && trigOfObj(g, o).duration != 0.f) {
                 triggerDynamicRotateCommand(g, idx, o);
                 break;
             }
             if (targetMode) {
-                int const center = tryGetObjectRef(g, o.centerGroup != 0 ? o.centerGroup : o.targetGroup);
-                int const target = tryGetObjectRef(g, o.targetGroup);
+                int const center = tryGetObjectRef(g, trigOfObj(g, o).centerGroup != 0 ? trigOfObj(g, o).centerGroup : trigOfObj(g, o).targetGroup);
+                int const target = tryGetObjectRef(g, trigOfObj(g, o).targetGroup);
                 int aim = playerRef(g, o);
-                if (aim == kRefNone) aim = tryGetObjectRef(g, o.rotTarget);
+                if (aim == kRefNone) aim = tryGetObjectRef(g, trigOfObj(g, o).rotTarget);
                 if (center != kRefNone && aim != kRefNone && target != kRefNone) {
-                    int const maxY = tryGetObjectRef(g, o.rotMaxY);
-                    int const maxX = tryGetObjectRef(g, o.rotMaxX);
-                    int const minY = tryGetObjectRef(g, o.rotMinY);
-                    int const minX = tryGetObjectRef(g, o.rotMinX);
-                    rot = rotateTargetAngle(g, o, center, target, aim, minX, minY, maxX, maxY);
+                    int const maxY = tryGetObjectRef(g, trigOfObj(g, o).rotMaxY);
+                    int const maxX = tryGetObjectRef(g, trigOfObj(g, o).rotMaxX);
+                    int const minY = tryGetObjectRef(g, trigOfObj(g, o).rotMinY);
+                    int const minX = tryGetObjectRef(g, trigOfObj(g, o).rotMinX);
+                    rot = rotateTargetAngle(g, o, trigOfObj(g, o), center, target, aim, minX, minY, maxX, maxY);
                 }
                 {
                     if (debugOptions().trigLogAt(g.tick)) {
                         std::printf("[triglog]   rotate to a target : group %d, center %d, aim %d -> %.4f degrees\n",
-                                    o.targetGroup, center >= 0 ? objAt(g, center).uid : center,
+                                    trigOfObj(g, o).targetGroup, center >= 0 ? objAt(g, center).uid : center,
                                     aim >= 0 ? objAt(g, aim).uid : aim, rot);
                     }
                 }
             }
-            createRotateCommand(g, rot, o.duration, o.targetGroup, o.centerGroup, o.easing, o.easingRate,
-                                o.tf(Obj::TF_LockObjRot), o.uid, o.controlID);
+            createRotateCommand(g, rot, trigOfObj(g, o).duration, trigOfObj(g, o).targetGroup, trigOfObj(g, o).centerGroup, trigOfObj(g, o).easing, trigOfObj(g, o).easingRate,
+                                o.tf(Obj::TF_LockObjRot), o.uid, trigOfObj(g, o).controlID);
             break;
         }
         case 2067: {
@@ -370,7 +371,7 @@ namespace ap::sim {
             if (w.prop(o, 154, 0.0) != 0.0) scaleY = 1.0 / scaleY;
             int const raw71 = static_cast<int>(w.prop(o, 71, 0.0));
             int const center =
-                    (idx >= 0 && raw71 == w.objs[static_cast<size_t>(idx)].centerGroup) ? o.centerGroup : raw71;
+                    (idx >= 0 && raw71 == trigOfObj(g, w.objs[static_cast<size_t>(idx)]).centerGroup) ? trigOfObj(g, o).centerGroup : raw71;
             if (w.prop(o, 577, 0.0) != 0.0) {
                 int const mainIdx = w.mainObjectOf(center);
                 if (mainIdx >= 0) {
@@ -383,46 +384,46 @@ namespace ap::sim {
                     if (mulY != 0.f) scaleY = (scaleY - 1.0) / static_cast<double>(mulY) + 1.0;
                 }
             }
-            createTransformCommand(g, scaleX, scaleY, o.targetGroup, center, w.prop(o, 133, 0.0) != 0.0, w.prop(o, 452, 0.0) != 0.0, o.duration, o.easing, o.easingRate, o.uid, o.controlID);
+            createTransformCommand(g, scaleX, scaleY, trigOfObj(g, o).targetGroup, center, w.prop(o, 133, 0.0) != 0.0, w.prop(o, 452, 0.0) != 0.0, trigOfObj(g, o).duration, trigOfObj(g, o).easing, trigOfObj(g, o).easingRate, o.uid, trigOfObj(g, o).controlID);
             break;
         }
         case 1347:
-            createFollowCommand(g, o.followXMod, o.followYMod, o.duration, o.targetGroup, o.centerGroup, o.uid,
-                                o.controlID);
+            createFollowCommand(g, trigOfObj(g, o).followXMod, trigOfObj(g, o).followYMod, trigOfObj(g, o).duration, trigOfObj(g, o).targetGroup, trigOfObj(g, o).centerGroup, o.uid,
+                                trigOfObj(g, o).controlID);
             break;
         case 1814:
-            createPlayerFollowCommand(g, o.fySpeed, o.fyDelay, o.fyOffset, o.fyMaxSpeed, o.duration, o.targetGroup, o.uid, o.controlID);
+            createPlayerFollowCommand(g, trigOfObj(g, o).fySpeed, trigOfObj(g, o).fyDelay, trigOfObj(g, o).fyOffset, trigOfObj(g, o).fyMaxSpeed, trigOfObj(g, o).duration, trigOfObj(g, o).targetGroup, o.uid, trigOfObj(g, o).controlID);
             break;
         case 1815: {
             auto addAction = [&](int a, int b) {
                 CollisionAction c;
                 c.a = a < b ? b : a;
                 c.b = a < b ? a : b;
-                c.group = o.targetGroup;
+                c.group = trigOfObj(g, o).targetGroup;
                 c.onExit = o.tf(Obj::TF_TriggerOnExit);
                 c.activate = o.tf(Obj::TF_ActivateGroup);
                 c.uid = o.uid;
-                c.control = o.controlID;
+                c.control = trigOfObj(g, o).controlID;
                 if (RemapKeys const* k = activationKeys(idx)) c.keys = *k;
                 g.trig.w().collisions.push_back(c);
             };
             if (o.tf(Obj::TF_FollowCPP))
                 addAction(10000, 10001);
             else {
-                addAction(o.tf(Obj::TF_TargetP1) ? 10000 : (o.tf(Obj::TF_TargetP2) ? 10001 : o.itemID), o.itemID2);
-                if (o.tf(Obj::TF_TargetP1) && o.tf(Obj::TF_TargetP2)) addAction(10001, o.itemID2);
+                addAction(o.tf(Obj::TF_TargetP1) ? 10000 : (o.tf(Obj::TF_TargetP2) ? 10001 : trigOfObj(g, o).itemID), trigOfObj(g, o).itemID2);
+                if (o.tf(Obj::TF_TargetP1) && o.tf(Obj::TF_TargetP2)) addAction(10001, trigOfObj(g, o).itemID2);
             }
             break;
         }
         case 1595: {
             TouchAction t;
-            t.group = o.targetGroup;
+            t.group = trigOfObj(g, o).targetGroup;
             t.hold = o.tf(Obj::TF_TouchHold);
-            t.toggleMode = o.touchToggleMode;
-            t.playerMode = o.touchPlayerMode;
+            t.toggleMode = trigOfObj(g, o).touchToggleMode;
+            t.playerMode = trigOfObj(g, o).touchPlayerMode;
             t.dual = o.tf(Obj::TF_DualMode);
             t.uid = o.uid;
-            t.control = o.controlID;
+            t.control = trigOfObj(g, o).controlID;
             if (RemapKeys const* k = activationKeys(idx)) t.keys = *k;
             {
                 if (debugOptions().trigLogAt(g.tick)) {
@@ -434,52 +435,52 @@ namespace ap::sim {
         }
         case 1616:
             if (!o.tf(Obj::TF_TargetControlID))
-                controlTriggersInGroup(g, o.targetGroup, o.stopCmd);
+                controlTriggersInGroup(g, trigOfObj(g, o).targetGroup, trigOfObj(g, o).stopCmd);
             else {
-                controlCommands(g, 0, o.targetGroup, o.stopCmd);
-                controlAreaWithControl(g, o.targetGroup, o.stopCmd);
+                controlCommands(g, 0, trigOfObj(g, o).targetGroup, trigOfObj(g, o).stopCmd);
+                controlAreaWithControl(g, trigOfObj(g, o).targetGroup, trigOfObj(g, o).stopCmd);
             }
             break;
         case 1611: {
             CountAction action;
-            action.item = o.itemID;
-            action.target = o.count;
-            action.group = o.targetGroup;
+            action.item = trigOfObj(g, o).itemID;
+            action.target = trigOfObj(g, o).count;
+            action.group = trigOfObj(g, o).targetGroup;
             action.activate = o.tf(Obj::TF_ActivateGroup);
             action.multi = o.tf(Obj::TF_CountMulti);
             action.uid = o.uid;
-            action.control = o.controlID;
-            action.prev = countForItem(g, o.itemID);
+            action.control = trigOfObj(g, o).controlID;
+            action.prev = countForItem(g, trigOfObj(g, o).itemID);
             if (RemapKeys const* k = activationKeys(idx)) action.keys = *k;
             g.trig.w().counts.push_back(action);
             break;
         }
         case 1811: {
-            int const count = countForItem(g, o.itemID);
+            int const count = countForItem(g, trigOfObj(g, o).itemID);
             bool fire = false;
-            if (o.compare == 0)
-                fire = count == o.count;
-            else if (o.compare == 1)
-                fire = o.count < count;
-            else if (o.compare == 2)
-                fire = count < o.count;
+            if (trigOfObj(g, o).compare == 0)
+                fire = count == trigOfObj(g, o).count;
+            else if (trigOfObj(g, o).compare == 1)
+                fire = trigOfObj(g, o).count < count;
+            else if (trigOfObj(g, o).compare == 2)
+                fire = count < trigOfObj(g, o).count;
             if (fire) {
-                toggleGroupTriggered(g, o.targetGroup, o.tf(Obj::TF_ActivateGroup), o.uid, o.controlID, activationKeys(idx));
+                toggleGroupTriggered(g, trigOfObj(g, o).targetGroup, o.tf(Obj::TF_ActivateGroup), o.uid, trigOfObj(g, o).controlID, activationKeys(idx));
             }
             break;
         }
         case 1817: {
-            int const item = o.itemID;
+            int const item = trigOfObj(g, o).itemID;
             int newCount;
-            if (o.compare == 1) {
-                newCount = static_cast<int>(std::round(static_cast<float>(countForItem(g, item)) * o.countMult));
-            } else if (o.compare == 2) {
-                if (o.countMult == 0.f) break;
-                newCount = static_cast<int>(std::round(static_cast<float>(countForItem(g, item)) / o.countMult));
+            if (trigOfObj(g, o).compare == 1) {
+                newCount = static_cast<int>(std::round(static_cast<float>(countForItem(g, item)) * trigOfObj(g, o).countMult));
+            } else if (trigOfObj(g, o).compare == 2) {
+                if (trigOfObj(g, o).countMult == 0.f) break;
+                newCount = static_cast<int>(std::round(static_cast<float>(countForItem(g, item)) / trigOfObj(g, o).countMult));
             } else if (o.tf(Obj::TF_CountOverride))
-                newCount = o.count;
+                newCount = trigOfObj(g, o).count;
             else
-                newCount = countForItem(g, item) + o.count;
+                newCount = countForItem(g, item) + trigOfObj(g, o).count;
             updateCountForItem(g, item, newCount);
             break;
         }
@@ -504,7 +505,7 @@ namespace ap::sim {
             activateInstantCollision(g, idx, o);
             break;
         case 3640: {
-            spawnGroupLayer(g, o.targetGroup, false, 0.0, o.uid, o.controlID, activationKeys(idx));
+            spawnGroupLayer(g, trigOfObj(g, o).targetGroup, false, 0.0, o.uid, trigOfObj(g, o).controlID, activationKeys(idx));
             auto& blocks = g.trig.stateBlk;
             auto it = std::find_if(blocks.begin(), blocks.end(), [idx](auto const& e) { return e.first == idx; });
             if (it == blocks.end())
@@ -575,11 +576,11 @@ namespace ap::sim {
                 }
             };
             if (!byControl) {
-                for (int t : w.allOfGroup(o.targetGroup)) edit(t);
+                for (int t : w.allOfGroup(trigOfObj(g, o).targetGroup)) edit(t);
             } else {
                 std::vector<AdvInst> const advs = g.trig.r().M().advs;
                 for (auto const& inst : advs) {
-                    if (inst.control != o.targetGroup) continue;
+                    if (inst.control != trigOfObj(g, o).targetGroup) continue;
                     World::AdvDef const& def = w.advDefs[static_cast<size_t>(inst.def)];
                     if (auto const* targetGroups =
                                 w.targetGroupsOf(inst.target, def.ignoreGroupParent, def.ignoreLinked)) {
@@ -596,14 +597,14 @@ namespace ap::sim {
             int key = o.tf(Obj::TF_TargetP1)    ? -1
                     : o.tf(Obj::TF_TargetP2)  ? -2
                     : o.tf(Obj::TF_FollowCPP) ? -3
-                    : o.centerGroup;
+                    : trigOfObj(g, o).centerGroup;
             if (key == 0) break;
             World const& w = *g.world;
             if (g.trig.r().M().advs.empty()) break;
             bool any = false;
             TrigMotion& motion = g.trig.wm().Mw();
             if (!o.tf(Obj::TF_TargetControlID)) {
-                for (int t : w.allOfGroup(o.targetGroup)) {
+                for (int t : w.allOfGroup(trigOfObj(g, o).targetGroup)) {
                     if (w.objs[static_cast<size_t>(t)].id != ObjId::AdvancedFollowTrigger) continue;
                     int const def =
                             static_cast<size_t>(t) < w.advDefOf.size() ? w.advDefOf[static_cast<size_t>(t)] : -1;
@@ -617,7 +618,7 @@ namespace ap::sim {
                 }
             } else {
                 for (auto& inst : motion.advs) {
-                    if (inst.control == o.targetGroup) {
+                    if (inst.control == trigOfObj(g, o).targetGroup) {
                         inst.key = key;
                         any = true;
                     }
@@ -630,7 +631,7 @@ namespace ap::sim {
             break;
         }
         case 3618:
-            for (int t : g.world->allOfGroup(o.targetGroup)) {
+            for (int t : g.world->allOfGroup(trigOfObj(g, o).targetGroup)) {
                 Obj const& targetObj = g.world->objs[static_cast<size_t>(t)];
                 if (targetObj.id == ObjId::Checkpoint) {
                     g.triggeredIDs.erase(std::make_pair(targetObj.uid, g.p1.uniqueID));
@@ -648,19 +649,19 @@ namespace ap::sim {
             }
             break;
         case 3608:
-            if (o.centerGroup > 0 && g.world->hasRandom) (void)tryGetObjectRef(g, o.centerGroup);
+            if (trigOfObj(g, o).centerGroup > 0 && g.world->hasRandom) (void)tryGetObjectRef(g, trigOfObj(g, o).centerGroup);
             break;
         case 3016: {
             int const def = (static_cast<size_t>(idx) < g.world->advDefOf.size()) ? g.world->advDefOf[static_cast<size_t>(idx)] : -1;
             if (def < 0) break;
             World::AdvDef const& advDef = g.world->advDefs[static_cast<size_t>(def)];
             bool const rngOnly = !advDef.relevant && tl_remap.idx != idx;
-            int const key = advDef.key < 0 ? advDef.key : o.centerGroup;
+            int const key = advDef.key < 0 ? advDef.key : trigOfObj(g, o).centerGroup;
             TrigHeavy& H = g.trig.w();
             bool found = false;
             TrigMotion& motion = H.Mw();
             for (auto& inst : motion.advs) {
-                if (inst.def == def && inst.target == o.targetGroup && inst.key == key && inst.control == o.controlID) {
+                if (inst.def == def && inst.target == trigOfObj(g, o).targetGroup && inst.key == key && inst.control == trigOfObj(g, o).controlID) {
                     inst.finished = 0;
                     inst.doStart = 0;
                     inst.order = ++motion.advOrder;
@@ -670,9 +671,9 @@ namespace ap::sim {
             if (!found) {
                 AdvInst inst;
                 inst.def = def;
-                inst.target = o.targetGroup;
+                inst.target = trigOfObj(g, o).targetGroup;
                 inst.key = key;
-                inst.control = o.controlID;
+                inst.control = trigOfObj(g, o).controlID;
                 inst.order = ++motion.advOrder;
                 inst.rngOnly = rngOnly ? 1 : 0;
                 motion.advs.push_back(inst);
@@ -683,7 +684,7 @@ namespace ap::sim {
         case 1912: {
             tl_sideEffect = true;
             float const r = g.rand01() * 100.f;
-            spawnGroupLayer(g, o.duration < r ? o.centerGroup : o.targetGroup, false, -0.0, o.uid, o.controlID, activationKeys(idx));
+            spawnGroupLayer(g, trigOfObj(g, o).duration < r ? trigOfObj(g, o).centerGroup : trigOfObj(g, o).targetGroup, false, -0.0, o.uid, trigOfObj(g, o).controlID, activationKeys(idx));
             break;
         }
         case 2068: {
@@ -707,7 +708,7 @@ namespace ap::sim {
                 }
             }
             group = remapForActivation(g, idx, group);
-            spawnGroupLayer(g, group, false, -0.0, o.uid, o.controlID, activationKeys(idx));
+            spawnGroupLayer(g, group, false, -0.0, o.uid, trigOfObj(g, o).controlID, activationKeys(idx));
             break;
         }
         case 3006:
@@ -725,7 +726,7 @@ namespace ap::sim {
             break;
         }
         case 3024: {
-            int const effectId = o.targetGroup;
+            int const effectId = trigOfObj(g, o).targetGroup;
             World const& w = *g.world;
             for (int kind = 0; kind < 3; ++kind) {
                 bool any = false;
@@ -749,23 +750,23 @@ namespace ap::sim {
             break;
         }
         case 1913:
-            updateZoom(g, o.zoom, o.duration, o.easing, o.easingRate, o.uid, o.controlID);
+            updateZoom(g, trigOfObj(g, o).zoom, trigOfObj(g, o).duration, trigOfObj(g, o).easing, trigOfObj(g, o).easingRate, o.uid, trigOfObj(g, o).controlID);
             break;
         case 1916:
-            if (o.moveTargetMode != 2) {
-                updateCameraOffsetX(g, o.mvX, o.duration, o.easing, o.easingRate, o.uid, o.controlID);
+            if (trigOfObj(g, o).moveTargetMode != 2) {
+                updateCameraOffsetX(g, trigOfObj(g, o).mvX, trigOfObj(g, o).duration, trigOfObj(g, o).easing, trigOfObj(g, o).easingRate, o.uid, trigOfObj(g, o).controlID);
             }
-            if (o.moveTargetMode != 1) {
-                updateCameraOffsetY(g, o.mvY, o.duration, o.easing, o.easingRate, o.uid, o.controlID);
+            if (trigOfObj(g, o).moveTargetMode != 1) {
+                updateCameraOffsetY(g, trigOfObj(g, o).mvY, trigOfObj(g, o).duration, trigOfObj(g, o).easing, trigOfObj(g, o).easingRate, o.uid, trigOfObj(g, o).controlID);
             }
             break;
         case 1935:
-            g.trig.queuedTimeWarp = o.timeWarpMod;
+            g.trig.queuedTimeWarp = trigOfObj(g, o).timeWarpMod;
             break;
         case 3600:
             if (!g.died && !g.completed) {
-                if (o.targetGroup > 0) {
-                    spawnGroupLayer(g, o.targetGroup, false, 0.0, o.uid, o.controlID, activationKeys(idx));
+                if (trigOfObj(g, o).targetGroup > 0) {
+                    spawnGroupLayer(g, trigOfObj(g, o).targetGroup, false, 0.0, o.uid, trigOfObj(g, o).controlID, activationKeys(idx));
                 }
                 g.completed = true;
             }
@@ -796,11 +797,11 @@ namespace ap::sim {
             if (g.isDualMode && !g.p2.isPlatformer) doReversePlayer(g, g.p2, !g.p2.isGoingLeft);
             break;
         case 1932: {
-            if (!(o.optFlags & 16)) break;
+            if (!(trigOfObj(g, o).optFlags & 16)) break;
             bool const targetP1 = o.tf(Obj::TF_TargetP1);
             bool const targetP2 = o.tf(Obj::TF_TargetP2);
             auto apply = [&](Player& p) {
-                if (o.optFlags & 1) {
+                if (trigOfObj(g, o).optFlags & 1) {
                     if (!p.inputsLocked) p.holdingJump = false;
                     if (!p.controlsDisabled) {
                         p.jumpBuffered = false;
@@ -809,17 +810,17 @@ namespace ap::sim {
                         if (p.isDashing) stopDashing(g, p);
                     }
                 }
-                if ((o.optFlags & 2) && g.isPlatformer) {
+                if ((trigOfObj(g, o).optFlags & 2) && g.isPlatformer) {
                     releaseButton(g, p, 2);
                     releaseButton(g, p, 3);
                 }
-                if (o.optFlags & 4) {
+                if (trigOfObj(g, o).optFlags & 4) {
                     p.isRotating = false;
                     p.isBallRotating = false;
                     p.isBallRotating2 = false;
                     p.rotationSpeed = 0;
                 }
-                if (o.optFlags & 8) {
+                if (trigOfObj(g, o).optFlags & 8) {
                     p.isAccelerating = false;
                     p.affectedByForces = false;
                 }
@@ -829,22 +830,22 @@ namespace ap::sim {
             break;
         }
         case 2899: {
-            if (o.optValues < 0) break;
-            auto on = [&](int bit) { return (o.optValues & bit) != 0; };
-            if (o.optFlags & 1) g.unlinkDualGravity = on(1);
-            if (o.optFlags & 2) {
+            if (trigOfObj(g, o).optValues < 0) break;
+            auto on = [&](int bit) { return (trigOfObj(g, o).optValues & bit) != 0; };
+            if (trigOfObj(g, o).optFlags & 1) g.unlinkDualGravity = on(1);
+            if (trigOfObj(g, o).optFlags & 2) {
                 if (on(2))
                     disablePlayerControls(g, g.p1);
                 else
                     enablePlayerControls(g, g.p1);
             }
-            if (o.optFlags & 4) {
+            if (trigOfObj(g, o).optFlags & 4) {
                 if (on(4))
                     disablePlayerControls(g, g.p2);
                 else
                     enablePlayerControls(g, g.p2);
             }
-            if (o.optFlags & 8) {
+            if (trigOfObj(g, o).optFlags & 8) {
                 g.p1.decreaseBoostSlide = on(8);
                 g.p2.decreaseBoostSlide = on(8);
             }
@@ -875,53 +876,53 @@ namespace ap::sim {
             bool const instant = ex && ex->num(465) != 0.0;
             float const followEasing = ex ? static_cast<float>(ex->num(213)) : 0.f;
             float const velocityMod = ex ? static_cast<float>(ex->num(454)) : 0.f;
-            int const mode = o.moveTargetMode;
+            int const mode = trigOfObj(g, o).moveTargetMode;
             if (!exitStatic) {
-                cameraStaticToGroup(g, o.centerGroup, mode != 2, mode != 1, follow, followEasing, o.duration, o.easing,
-                                    o.easingRate, smooth, velocityMod);
+                cameraStaticToGroup(g, trigOfObj(g, o).centerGroup, mode != 2, mode != 1, follow, followEasing, trigOfObj(g, o).duration, trigOfObj(g, o).easing,
+                                    trigOfObj(g, o).easingRate, smooth, velocityMod);
             } else {
-                cameraExitStatic(g, mode != 2, mode != 1, o.duration, o.easing, o.easingRate, smooth, velocityMod, instant);
+                cameraExitStatic(g, mode != 2, mode != 1, trigOfObj(g, o).duration, trigOfObj(g, o).easing, trigOfObj(g, o).easingRate, smooth, velocityMod, instant);
             }
             break;
         }
         case 2062: {
             ExtProps const* ex = g.world->extOf(o);
             int const dir = ex ? static_cast<int>(ex->num(164)) : 0;
-            if (dir >= 1 && dir <= 4) g.cam.edge[dir - 1] = o.targetGroup;
+            if (dir >= 1 && dir <= 4) g.cam.edge[dir - 1] = trigOfObj(g, o).targetGroup;
             break;
         }
         case 2901: {
-            if (o.moveTargetMode != 2) {
-                g.cam.gpX = static_cast<int>(o.mvX);
+            if (trigOfObj(g, o).moveTargetMode != 2) {
+                g.cam.gpX = static_cast<int>(trigOfObj(g, o).mvX);
                 g.cam.gpLockX = o.tf(Obj::TF_LockPX);
             }
-            if (o.moveTargetMode != 1) {
-                g.cam.gpY = static_cast<int>(o.mvY);
+            if (trigOfObj(g, o).moveTargetMode != 1) {
+                g.cam.gpY = static_cast<int>(trigOfObj(g, o).mvY);
                 g.cam.gpLockY = o.tf(Obj::TF_LockPY);
             }
             break;
         }
         case 2900: {
-            if (!(o.rgFlags & 64)) break;
-            if (o.rgFlags & 4) {
-                g.currentChannel = o.rgChannel;
-                bool const rev = static_cast<unsigned>(o.rgGround - 2) < 2u;
-                bool const has = g.reversedChannels.contains(o.rgChannel);
+            if (!(trigOfObj(g, o).rgFlags & 64)) break;
+            if (trigOfObj(g, o).rgFlags & 4) {
+                g.currentChannel = trigOfObj(g, o).rgChannel;
+                bool const rev = static_cast<unsigned>(trigOfObj(g, o).rgGround - 2) < 2u;
+                bool const has = g.reversedChannels.contains(trigOfObj(g, o).rgChannel);
                 if (rev && !has)
-                    g.reversedChannels.insert(o.rgChannel);
+                    g.reversedChannels.insert(trigOfObj(g, o).rgChannel);
                 else if (!rev && has)
-                    g.reversedChannels.erase(o.rgChannel);
+                    g.reversedChannels.erase(trigOfObj(g, o).rgChannel);
             }
-            if (!(o.rgFlags & 8)) {
-                bool const editVelocity = (o.rgFlags & 1) != 0;
-                bool const overrideVelocity = (o.rgFlags & 2) != 0;
-                bool const dontSlide = (o.rgFlags & 32) != 0;
-                playerRotateGameplay(g, g.p1, o.rgMove, o.rgGround, editVelocity, o.rgModX, o.rgModY, overrideVelocity, dontSlide);
+            if (!(trigOfObj(g, o).rgFlags & 8)) {
+                bool const editVelocity = (trigOfObj(g, o).rgFlags & 1) != 0;
+                bool const overrideVelocity = (trigOfObj(g, o).rgFlags & 2) != 0;
+                bool const dontSlide = (trigOfObj(g, o).rgFlags & 32) != 0;
+                playerRotateGameplay(g, g.p1, trigOfObj(g, o).rgMove, trigOfObj(g, o).rgGround, editVelocity, trigOfObj(g, o).rgModX, trigOfObj(g, o).rgModY, overrideVelocity, dontSlide);
                 if (g.isDualMode) {
-                    playerRotateGameplay(g, g.p2, o.rgMove, o.rgGround, editVelocity, o.rgModX, o.rgModY, overrideVelocity, dontSlide);
+                    playerRotateGameplay(g, g.p2, trigOfObj(g, o).rgMove, trigOfObj(g, o).rgGround, editVelocity, trigOfObj(g, o).rgModX, trigOfObj(g, o).rgModY, overrideVelocity, dontSlide);
                 }
             }
-            if (o.rgFlags & 16) {
+            if (trigOfObj(g, o).rgFlags & 16) {
                 g.cam.u30[0] = 1.f;
                 g.cam.u30[1] = 1.f;
             }
@@ -929,12 +930,12 @@ namespace ap::sim {
         }
         case 2066:
             if (!o.tf(Obj::TF_FollowCPP)) {
-                if (!o.tf(Obj::TF_TargetP2)) g.p1.gravityMod = o.gravityValue;
-                if (!o.tf(Obj::TF_TargetP1)) g.p2.gravityMod = o.gravityValue;
+                if (!o.tf(Obj::TF_TargetP2)) g.p1.gravityMod = trigOfObj(g, o).gravityValue;
+                if (!o.tf(Obj::TF_TargetP1)) g.p2.gravityMod = trigOfObj(g, o).gravityValue;
             } else if (playerUid == 1)
-                g.p1.gravityMod = o.gravityValue;
+                g.p1.gravityMod = trigOfObj(g, o).gravityValue;
             else if (playerUid == 2)
-                g.p2.gravityMod = o.gravityValue;
+                g.p2.gravityMod = trigOfObj(g, o).gravityValue;
             break;
         default:
             break;
@@ -947,15 +948,15 @@ namespace ap::sim {
         if (!g.trig.on) return;
         Obj const& o = objAt(g, idx);
         if (g_trace) {
-            std::printf("[trig] tick %d custom orb uid %d -> group %d %s\n", g.tick, o.uid, o.targetGroup, o.ringSpawnOnly ? "spawn" : (o.tf(Obj::TF_ActivateGroup) ? "on" : "off"));
+            std::printf("[trig] tick %d custom orb uid %d -> group %d %s\n", g.tick, o.uid, trigOfObj(g, o).targetGroup, o.ringSpawnOnly ? "spawn" : (o.tf(Obj::TF_ActivateGroup) ? "on" : "off"));
         }
         {
             if (!trigHasSlot(g, idx)) g.osMut(idx).activated = true;
         }
         if (!o.ringSpawnOnly)
-            toggleGroupTriggered(g, o.targetGroup, o.tf(Obj::TF_ActivateGroup), o.uid, o.controlID);
+            toggleGroupTriggered(g, trigOfObj(g, o).targetGroup, o.tf(Obj::TF_ActivateGroup), o.uid, trigOfObj(g, o).controlID);
         else
-            spawnGroupLayer(g, o.targetGroup, false, 0.0, o.uid, o.controlID);
+            spawnGroupLayer(g, trigOfObj(g, o).targetGroup, false, 0.0, o.uid, trigOfObj(g, o).controlID);
     }
 
     // player p touches trigger idx (touch triggers and state blocks), same as playerTouchedTrigger
@@ -991,23 +992,23 @@ namespace ap::sim {
     void trigCollected(Game& g, Player& p, int idx) {
         Obj const& o = objAt(g, idx);
         if (o.tf(Obj::TF_PickupItem)) {
-            int item = o.itemID;
+            int item = trigOfObj(g, o).itemID;
             if (item < 0) item = 0;
             if (item > 9999) item = 9999;
             int const count = countForItem(g, item);
             updateCountForItem(g, item, o.tf(Obj::TF_SubtractCount) ? count - 1 : count + 1);
         }
         if (o.tf(Obj::TF_CollectToggle)) {
-            toggleGroupTriggered(g, o.targetGroup, o.tf(Obj::TF_ActivateGroup), o.uid, o.controlID);
+            toggleGroupTriggered(g, trigOfObj(g, o).targetGroup, o.tf(Obj::TF_ActivateGroup), o.uid, trigOfObj(g, o).controlID);
         }
-        if (o.collectPoints != 0) g.trig.w().points += o.collectPoints;
+        if (trigOfObj(g, o).collectPoints != 0) g.trig.w().points += trigOfObj(g, o).collectPoints;
         (void)p;
     }
 
     // a coin was taken: spawns its target group
     void trigCoin(Game& g, int idx) {
         Obj const& o = objAt(g, idx);
-        if (o.targetGroup > 0) spawnGroupLayer(g, o.targetGroup, false, 0.0, o.uid, o.controlID, nullptr);
+        if (trigOfObj(g, o).targetGroup > 0) spawnGroupLayer(g, trigOfObj(g, o).targetGroup, false, 0.0, o.uid, trigOfObj(g, o).controlID, nullptr);
     }
 
 }

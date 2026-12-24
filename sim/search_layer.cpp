@@ -139,14 +139,14 @@ namespace ap::sim {
                 uint64_t hash = static_cast<uint64_t>(i);
                 if (game && game->trig.on && game->trig.h) {
                     TrigHeavy const& H = *game->trig.h;
-                    hash = H.hashValid ? H.hashValue : trigHeavyHash(H);
+                    hash = H.hashValid.load(std::memory_order_acquire) ? H.hashValue : trigHeavyHash(H);
                 }
                 part[static_cast<size_t>((hash * 0x9e3779b97f4a7c15ull) >> 40) % static_cast<size_t>(useThreads)].push_back(i);
             }
         } else
             for (size_t i = 0; i < nLive; ++i)
                 part[live[i]->owner < static_cast<uint8_t>(nThreads) ? live[i]->owner : 0].push_back(i);
-        for (int w = 0; w < nThreads; ++w) partCursor[static_cast<size_t>(w)].store(0, std::memory_order_relaxed);
+        for (int w = 0; w < nThreads; ++w) partCursor[static_cast<size_t>(w)].v.store(0, std::memory_order_relaxed);
         chunk = std::clamp<size_t>(nLive / (static_cast<size_t>(useThreads) * 24), 1, 16);
     }
 
@@ -329,8 +329,8 @@ namespace ap::sim {
             size_t total = 0;
             for (int s = 0; s < mergeShards; ++s) total += shardSort[static_cast<size_t>(s)].size();
             liveNext.reserve(total);
-            std::array<size_t, 64> cur{};
-            if (mergeShards <= static_cast<int>(cur.size())) {
+            if (mergeShards <= 4) {
+                std::array<size_t, 4> cur{};
                 for (size_t out = 0; out < total; ++out) {
                     int bestS = -1;
                     std::pair<uint64_t, Node*> bestVal{};
@@ -350,16 +350,34 @@ namespace ap::sim {
                     liveNext.push_back(bestVal.second);
                 }
             } else {
-                sortBuf.clear();
-                sortBuf.reserve(total);
+                struct HeapItem {
+                    uint64_t key;
+                    Node* node;
+                    int shard;
+                    size_t idx;
+                };
+                auto cmp = [](HeapItem const& a, HeapItem const& b) {
+                    return a.key != b.key ? a.key > b.key : nodeLess(*b.node, *a.node);
+                };
+                std::vector<HeapItem> heap;
+                heap.reserve(static_cast<size_t>(mergeShards));
                 for (int s = 0; s < mergeShards; ++s) {
                     auto const& v = shardSort[static_cast<size_t>(s)];
-                    sortBuf.insert(sortBuf.end(), v.begin(), v.end());
+                    if (!v.empty()) heap.push_back(HeapItem{v[0].first, v[0].second, s, 0});
                 }
-                std::sort(sortBuf.begin(), sortBuf.end(), [](auto const& a, auto const& b) {
-                    return a.first != b.first ? a.first < b.first : nodeLess(*a.second, *b.second);
-                });
-                for (auto const& e : sortBuf) liveNext.push_back(e.second);
+                std::make_heap(heap.begin(), heap.end(), cmp);
+                while (!heap.empty()) {
+                    std::pop_heap(heap.begin(), heap.end(), cmp);
+                    HeapItem top = heap.back();
+                    heap.pop_back();
+                    liveNext.push_back(top.node);
+                    auto const& v = shardSort[static_cast<size_t>(top.shard)];
+                    size_t const nextIdx = top.idx + 1;
+                    if (nextIdx < v.size()) {
+                        heap.push_back(HeapItem{v[nextIdx].first, v[nextIdx].second, top.shard, nextIdx});
+                        std::push_heap(heap.begin(), heap.end(), cmp);
+                    }
+                }
             }
             mergeSorted = false;
         } else if (!liveNext.empty()) {
@@ -633,7 +651,8 @@ namespace ap::sim {
                 size_t writePos = 0;
                 for (Node* node : liveNext) {
                     bool const hasTrig = node->g->trig.on && node->g->trig.h;
-                    if (hasTrig && (!node->g->trig.r().offHashValid || !node->g->trig.r().actHashValid))
+                    if (hasTrig && (!node->g->trig.r().offHashValid.load(std::memory_order_acquire) ||
+                                    !node->g->trig.r().actHashValid.load(std::memory_order_acquire)))
                         (void)trigHeavyHash(node->g->trig.r());
                     Key bare = node->key;
                     bare.extra = 0;
@@ -966,6 +985,7 @@ namespace ap::sim {
         for (Node* p : liveNext) p->kept = true;
         releaseUnkept(nextBuckets);
         for (Node* p : liveNext) p->kept = false;
+        for (auto& a : arenas) a.flushDeferred();
         {
             std::vector<std::pair<int32_t, uint8_t>> layer;
             layer.reserve(liveNext.size());

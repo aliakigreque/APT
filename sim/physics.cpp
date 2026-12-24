@@ -1365,8 +1365,9 @@ namespace ap::sim {
                 angle = clamped;
             }
             float const rad = angle * 0.017453292f;
+            float const ds = g.world->trigOf(*ring.o).dashSpeed;
             float const speed =
-                    !p.isPlatformer ? 1.f : (ring.o->dashSpeed > 0.f ? ring.o->dashSpeed : 1.f) * 5.7700018882751465f;
+                    !p.isPlatformer ? 1.f : (ds > 0.f ? ds : 1.f) * 5.7700018882751465f;
             float dx = gcos(rad) * speed;
             float dy = gsin(rad) * speed;
             if (p.isSideways) std::swap(dx, dy);

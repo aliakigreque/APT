@@ -52,7 +52,7 @@ namespace ap::sim {
                 dyn.objDyn[e.first] = e.second;
                 if (tl_applyGame) {
                     auto& dynGroups = dyn.dynGroups;
-                    for (short gr : objAt(*tl_applyGame, e.first).groups) {
+                    for (short gr : tl_applyGame->world->groupsOf(objAt(*tl_applyGame, e.first))) {
                         if (gr < 0) continue;
                         size_t const word = static_cast<size_t>(gr) >> 6;
                         if (dynGroups.size() <= word) dynGroups.resize(word + 1, 0);
@@ -81,9 +81,9 @@ namespace ap::sim {
             return i == itemsA.size();
         }
 
-        // hash of the motion part, cached in it
+        // hash of the motion part, cached in it (atomic acquire/release flags for cross-thread safety)
         uint64_t motionHashOf(TrigMotion const& motion) {
-            if (motion.hashValid) return motion.hashValue;
+            if (motion.hashValid.load(std::memory_order_acquire)) return motion.hashValue;
             uint64_t hash = 0x13198a2e03707344ull;
             hash = mix64(hash, motion.groupOff.size());
             for (auto const& e : motion.groupOff.items) {
@@ -99,8 +99,8 @@ namespace ap::sim {
                 if (!cell.valid) {
                     uint64_t cellHash = 0x9e3779b97f4a7c15ull;
                     if (cell.v) {
-                        cellHash = mix64(cellHash, cell.v->size());
-                        for (int v : *cell.v) {
+                        cellHash = mix64(cellHash, cell.v->v.size());
+                        for (int v : cell.v->v) {
                             cellHash = mix64(cellHash, static_cast<uint64_t>(static_cast<uint32_t>(v)));
                         }
                     }
@@ -109,11 +109,11 @@ namespace ap::sim {
                 }
                 hash = mix64(hash, cell.hash);
             }
-            if (!motion.movedHashValid) {
+            if (!motion.movedHashValid.load(std::memory_order_acquire)) {
                 uint64_t movedHash = mix64(0xbe5466cf34e90c6cull, motion.movedGroups.size());
                 for (uint64_t bits : motion.movedGroups) movedHash = mix64(movedHash, bits);
                 motion.movedHash = movedHash;
-                motion.movedHashValid = true;
+                motion.movedHashValid.store(true, std::memory_order_release);
             }
             hash = mix64(hash, motion.movedHash);
             if (!motion.advs.empty() || motion.advOrder) {
@@ -130,7 +130,7 @@ namespace ap::sim {
                 }
             }
             motion.hashValue = hash;
-            motion.hashValid = true;
+            motion.hashValid.store(true, std::memory_order_release);
             return hash;
         }
 
@@ -157,31 +157,42 @@ namespace ap::sim {
 
     // hash of the whole heavy state, cached with independent motion/off/body/act/areas sub-hashes
     uint64_t trigHeavyHash(TrigHeavy const& H) {
-        if (H.hashValid) return H.hashValue;
+        if (H.hashValid.load(std::memory_order_acquire)) return H.hashValue;
         ++tl_hashes;
         uint64_t hash = 0x243f6a8885a308d3ull;
         hash = mix64(hash, motionHashOf(H.M()));
-        if (!H.offHashValid) {
+        if (!H.offHashValid.load(std::memory_order_acquire)) {
             uint64_t oh = mix64(0x5a827999ull, static_cast<uint64_t>(static_cast<uint32_t>(H.offCount)));
             for (uint64_t bits : H.offBits) oh = mix64(oh, bits);
             H.offHash = oh;
-            H.offHashValid = true;
+            H.offHashValid.store(true, std::memory_order_release);
         }
         hash = mix64(hash, H.offHash);
         hash = mix64(hash, trigAreasHash(H));
         hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(H.areaCounter)) | (static_cast<uint64_t>(H.areasUnsorted) << 40));
         hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(H.spawnCursor)));
         hash = mix64(hash, H.anyMotion ? 1u : 0u);
-        if (!H.actHashValid) {
+        if (!H.actHashValid.load(std::memory_order_acquire)) {
             uint64_t actHash = mix64(0x452821e638d01377ull, H.actBits.size());
             for (uint64_t bits : H.actBits) actHash = mix64(actHash, bits);
             H.actHash = actHash;
-            H.actHashValid = true;
+            H.actHashValid.store(true, std::memory_order_release);
         }
         hash = mix64(hash, H.actHash);
-        if (!H.bodyHashValid) {
+        if (!H.bodyHashValid.load(std::memory_order_acquire)) {
             uint64_t bh = 0x6c62272e07bb0142ull;
-            bh = hashVec(bh, H.spawnQueue);
+            bh = mix64(bh, H.spawnQueue.size());
+            for (SpawnAction const& sp : H.spawnQueue) {
+                bh = hashPod(bh, sp.delay);
+                bh = hashPod(bh, sp.elapsed);
+                bh = mix64(bh, static_cast<uint64_t>(static_cast<uint32_t>(sp.group)) |
+                                       (static_cast<uint64_t>(static_cast<uint32_t>(sp.uid)) << 32));
+                bh = mix64(bh, static_cast<uint64_t>(static_cast<uint32_t>(sp.control)) |
+                                       (sp.ordered ? (1ull << 32) : 0ull) |
+                                       (sp.finished ? (1ull << 33) : 0ull) |
+                                       (sp.paused ? (1ull << 34) : 0ull));
+                bh = hashPod(bh, sp.keys);
+            }
             bh = hashVec(bh, H.counts);
             bh = hashVec(bh, H.collisions);
             bh = hashVec(bh, H.touches);
@@ -220,11 +231,11 @@ namespace ap::sim {
                 bh = mix64(bh, bits64(e.second));
             }
             H.bodyHash = bh;
-            H.bodyHashValid = true;
+            H.bodyHashValid.store(true, std::memory_order_release);
         }
         hash = mix64(hash, H.bodyHash);
         H.hashValue = hash;
-        H.hashValid = true;
+        H.hashValid.store(true, std::memory_order_release);
         return hash;
     }
 
@@ -233,11 +244,11 @@ namespace ap::sim {
         uint64_t motionHash(TrigHeavy const& heavy, bool withOff) {
             uint64_t hash = motionHashOf(heavy.M());
             if (withOff) {
-                if (!heavy.offHashValid) {
+                if (!heavy.offHashValid.load(std::memory_order_acquire)) {
                     uint64_t oh = mix64(0x5a827999ull, static_cast<uint64_t>(static_cast<uint32_t>(heavy.offCount)));
                     for (uint64_t bits : heavy.offBits) oh = mix64(oh, bits);
                     heavy.offHash = oh;
-                    heavy.offHashValid = true;
+                    heavy.offHashValid.store(true, std::memory_order_release);
                 }
                 hash = mix64(hash, heavy.offHash);
             }
@@ -387,15 +398,14 @@ namespace ap::sim {
         TrigState& trig = g.trig;
         int const me = trigThreadId();
         if (trig.h && trig.h->owner != me && trig.h.use_count() > 4) {
-            std::shared_ptr<TrigHeavy> local;
+            RefPtr<TrigHeavy> local;
             for (auto const& e : ctx.mapH)
                 if (e.first == trig.h.get()) {
                     local = e.second;
                     break;
                 }
             if (!local) {
-                local = std::make_shared<TrigHeavy>(*trig.h);
-                local->owner = me;
+                local = RefPtr<TrigHeavy>::clone(*trig.h);
                 ctx.mapH.emplace_back(trig.h.get(), local);
             }
             ctx.deferredH.push_back(std::move(trig.h));
@@ -403,14 +413,14 @@ namespace ap::sim {
             ++ctx.localized;
         }
         if (trig.d && trig.d->owner != me && trig.d.use_count() > 4) {
-            std::shared_ptr<TrigDyn> local;
+            RefPtr<TrigDyn> local;
             for (auto const& e : ctx.mapD)
                 if (e.first == trig.d.get()) {
                     local = e.second;
                     break;
                 }
             if (!local) {
-                local = std::make_shared<TrigDyn>(*trig.d);
+                local = RefPtr<TrigDyn>::clone(*trig.d);
                 ctx.mapD.emplace_back(trig.d.get(), local);
             }
             ctx.deferredD.push_back(std::move(trig.d));
@@ -431,8 +441,8 @@ namespace ap::sim {
         g.trig = TrigState{};
         g.trig.on = g.world && g.world->triggersSimulable();
         if (g.trig.on) {
-            g.trig.h = std::make_shared<TrigHeavy>();
-            g.trig.d = std::make_shared<TrigDyn>();
+            g.trig.h = RefPtr<TrigHeavy>::create();
+            g.trig.d = RefPtr<TrigDyn>::create();
             for (auto const& [item, value] : g.world->persistentItems) {
                 if (value != 0 && item >= 0 && item <= 9999) g.trig.h->items[item] = value;
             }
@@ -459,7 +469,7 @@ namespace ap::sim {
         bool const mOn = memoOn();
         uint64_t key = 0;
         uint64_t keysBefore = 0;
-        std::shared_ptr<TrigDyn> fullBefore;
+        RefPtr<TrigDyn> fullBefore;
         if (mOn) {
             key = mix64(mix64(trigHeavyHash(trig.r()), bits64(dtSec)), 0x5109ull);
             if (MemoEntry const* entry = memoLookup(trig, key)) {
@@ -520,7 +530,7 @@ namespace ap::sim {
         bool const mOn = memoOn();
         uint64_t key = 0;
         uint64_t keysBefore = 0;
-        std::shared_ptr<TrigDyn> fullBefore;
+        RefPtr<TrigDyn> fullBefore;
         if (mOn) {
             key = mix64(mix64(trigHeavyHash(trig.r()), bits64(dtSec)), 0x7173ull);
             if (gd2091) key = mix64(key, bits64(static_cast<double>(timeWarp)));
@@ -656,7 +666,9 @@ namespace ap::sim {
     }
 
     // new search: each thread resets its memo usefulness counters
-    void trigMemoNewEpoch() { g_memoEpoch.fetch_add(1, std::memory_order_relaxed); }
+    void trigMemoNewEpoch() {
+        g_memoEpoch.fetch_add(1, std::memory_order_relaxed);
+    }
 
     // debug: prints the player part, tracked objects and memo commit counters, returns this thread's tl_dbg
     long const* trigMemoDbg() {
@@ -842,11 +854,17 @@ namespace ap::sim {
         }
         h = mix64(h, T.collided.size());
         for (auto const& e : T.collided.items) {
-            h = mix64(h, static_cast<uint64_t>(static_cast<uint32_t>(e.first)) * 2u + e.second);
+            int const id = (g.world && e.first >= 0 && static_cast<size_t>(e.first) < g.world->objs.size())
+                                   ? g.world->objs[static_cast<size_t>(e.first)].uid
+                                   : e.first;
+            h = mix64(h, static_cast<uint64_t>(static_cast<uint32_t>(id)) * 2u + e.second);
         }
         h = mix64(h, bits64(T.queuedTimeWarp));
         for (auto const& e : T.stateBlk) {
-            h = mix64(h, (static_cast<uint64_t>(static_cast<uint32_t>(e.first)) << 32) | static_cast<uint32_t>(e.second));
+            int const id = (g.world && e.first >= 0 && static_cast<size_t>(e.first) < g.world->objs.size())
+                                   ? g.world->objs[static_cast<size_t>(e.first)].uid
+                                   : e.first;
+            h = mix64(h, (static_cast<uint64_t>(static_cast<uint32_t>(id)) << 32) | static_cast<uint32_t>(e.second));
         }
         if (!T.afRing.empty()) {
             h = mix64(mix64(mix64(h, T.afHashObj ^ T.afHashP), (static_cast<uint64_t>(T.afU5) << 32) | T.afU6), static_cast<uint64_t>(static_cast<uint32_t>(T.afN)));

@@ -45,8 +45,8 @@ namespace ap::sim {
                 c.toggleOffMinX.assign(static_cast<size_t>(std::max(0, w.maxGroup)) + 1, 1e30f);
                 for (Obj const& t : w.objs) {
                     if (t.id == ObjId::ToggleTrigger && t.cls == 1 && !t.touchTriggered && !t.spawnTriggered &&
-                        !t.tf(Obj::TF_ActivateGroup) && t.targetGroup > 0 && t.targetGroup <= w.maxGroup) {
-                        float& mn = c.toggleOffMinX[static_cast<size_t>(t.targetGroup)];
+                        !t.tf(Obj::TF_ActivateGroup) && w.trigOf(t).targetGroup > 0 && w.trigOf(t).targetGroup <= w.maxGroup) {
+                        float& mn = c.toggleOffMinX[static_cast<size_t>(w.trigOf(t).targetGroup)];
                         if (t.x < mn) mn = t.x;
                     }
                 }
@@ -56,10 +56,10 @@ namespace ap::sim {
             }
 
             bool turnsOnWallFarAheadWithTable(World const& w, Obj const& o, std::vector<float> const& toggleOffMinX) {
-                if (o.targetGroup <= 0 || o.targetGroup >= static_cast<int>(toggleOffMinX.size())) return false;
-                if (!(toggleOffMinX[static_cast<size_t>(o.targetGroup)] <= o.x)) return false;
+                if (w.trigOf(o).targetGroup <= 0 || w.trigOf(o).targetGroup >= static_cast<int>(toggleOffMinX.size())) return false;
+                if (!(toggleOffMinX[static_cast<size_t>(w.trigOf(o).targetGroup)] <= o.x)) return false;
                 int obstacles = 0;
-                for (int i : w.allOfGroup(o.targetGroup)) {
+                for (int i : w.allOfGroup(w.trigOf(o).targetGroup)) {
                     Obj const& t = w.objs[static_cast<size_t>(i)];
                     if (t.cls == 1 || t.type == Decoration) continue;
                     if (t.type != Solid && t.type != Hazard && t.type != Slope && t.type != AnimatedHazard) return false;
@@ -88,17 +88,17 @@ namespace ap::sim {
                 }
                 if (t.cls != 1 || !t.spawnTriggered) continue;
                 if (t.id == ObjId::ToggleTrigger && !t.tf(Obj::TF_ActivateGroup))
-                    offAheadOf(w, t.targetGroup, true, x0, depth + 1, seenStamp, stamp, n, lo, hi);
+                    offAheadOf(w, w.trigOf(t).targetGroup, true, x0, depth + 1, seenStamp, stamp, n, lo, hi);
                 else if (t.id == ObjId::SpawnTrigger)
-                    offAheadOf(w, t.targetGroup, false, x0, depth + 1, seenStamp, stamp, n, lo, hi);
+                    offAheadOf(w, w.trigOf(t).targetGroup, false, x0, depth + 1, seenStamp, stamp, n, lo, hi);
             }
         }
 
         // true if the toggle only turns on a hidden wall far ahead
         bool turnsOnWallFarAhead(World const& w, Obj const& o) {
-            if (o.targetGroup <= 0) return false;
+            if (w.trigOf(o).targetGroup <= 0) return false;
             int obstacles = 0;
-            for (int i : w.allOfGroup(o.targetGroup)) {
+            for (int i : w.allOfGroup(w.trigOf(o).targetGroup)) {
                 Obj const& t = w.objs[static_cast<size_t>(i)];
                 if (t.cls == 1 || t.type == Decoration) continue;
                 if (t.type != Solid && t.type != Hazard && t.type != Slope && t.type != AnimatedHazard) return false;
@@ -109,8 +109,8 @@ namespace ap::sim {
             auto& c = trapCache();
             std::lock_guard<std::mutex> lock(c.mutex);
             ensureToggleOffMinX(w, c);
-            return o.targetGroup < static_cast<int>(c.toggleOffMinX.size()) &&
-                   c.toggleOffMinX[static_cast<size_t>(o.targetGroup)] <= o.x;
+            return w.trigOf(o).targetGroup < static_cast<int>(c.toggleOffMinX.size()) &&
+                   c.toggleOffMinX[static_cast<size_t>(w.trigOf(o).targetGroup)] <= o.x;
         }
 
         // returns true if the touch trigger turns off at least 300 objects spread over 3000 units ahead (a trap)
@@ -130,9 +130,9 @@ namespace ap::sim {
             float lo = 1e30f;
             float hi = -1e30f;
             if (o.id == ObjId::ToggleTrigger)
-                offAheadOf(w, o.targetGroup, true, o.x, 0, tl_seenStamp, tl_stamp, n, lo, hi);
+                offAheadOf(w, w.trigOf(o).targetGroup, true, o.x, 0, tl_seenStamp, tl_stamp, n, lo, hi);
             else
-                offAheadOf(w, o.targetGroup, false, o.x, 0, tl_seenStamp, tl_stamp, n, lo, hi);
+                offAheadOf(w, w.trigOf(o).targetGroup, false, o.x, 0, tl_seenStamp, tl_stamp, n, lo, hi);
             return n >= 300 && hi - lo > 3000.f;
         }
 
@@ -158,7 +158,7 @@ namespace ap::sim {
                         int n = 0;
                         float lo = 1e30f;
                         float hi = -1e30f;
-                        offAheadOf(w, t.targetGroup, t.id == ObjId::ToggleTrigger, t.x, 0, seenStamp, stamp, n, lo, hi);
+                        offAheadOf(w, w.trigOf(t).targetGroup, t.id == ObjId::ToggleTrigger, t.x, 0, seenStamp, stamp, n, lo, hi);
                         trap = n >= 300 && hi - lo > 3000.f;
                     }
                     if (trap) c.rects.push_back(t.rect);
@@ -206,7 +206,7 @@ namespace ap::sim {
                     case 1347:
                     case 1814:
                     case 3016:
-                        if (w.relevantGroup(t.targetGroup)) return true;
+                        if (w.relevantGroup(w.trigOf(t).targetGroup)) return true;
                         break;
                     case 3006:
                     case 3007:
@@ -216,7 +216,7 @@ namespace ap::sim {
                     case 3011:
                     case 3012:
                     case 3013:
-                        if (t.targetGroup <= 0 || w.relevantGroup(t.targetGroup)) return true;
+                        if (w.trigOf(t).targetGroup <= 0 || w.relevantGroup(w.trigOf(t).targetGroup)) return true;
                         break;
                     case 1817:
                     case 3619:
@@ -229,18 +229,18 @@ namespace ap::sim {
                     case 1616:
                         return true;
                     case 3615:
-                        if (t.targetGroup <= 0 || ringEffectMattersWalk(w, t.targetGroup, depth + 1, seenGroups)) return true;
+                        if (w.trigOf(t).targetGroup <= 0 || ringEffectMattersWalk(w, w.trigOf(t).targetGroup, depth + 1, seenGroups)) return true;
                         break;
                     case 1811:
                     case 1049:
                     case 1268:
                     case 3643:
-                        if (ringEffectMattersWalk(w, t.targetGroup, depth + 1, seenGroups)) return true;
+                        if (ringEffectMattersWalk(w, w.trigOf(t).targetGroup, depth + 1, seenGroups)) return true;
                         break;
                     case 3620:
                     case 1912:
-                        if (ringEffectMattersWalk(w, t.targetGroup, depth + 1, seenGroups) ||
-                            ringEffectMattersWalk(w, t.centerGroup, depth + 1, seenGroups))
+                        if (ringEffectMattersWalk(w, w.trigOf(t).targetGroup, depth + 1, seenGroups) ||
+                            ringEffectMattersWalk(w, w.trigOf(t).centerGroup, depth + 1, seenGroups))
                             return true;
                         break;
                     case 2068:
@@ -284,7 +284,7 @@ namespace ap::sim {
                     Obj const& o = w.objs[static_cast<size_t>(r)];
                     bool const rescue = o.id == ObjId::MoveTrigger || o.id == ObjId::RotateTrigger ||
                                         o.id == ObjId::FollowTrigger || o.id == ObjId::FollowPlayerYTrigger ||
-                                        (o.id == ObjId::ToggleTrigger && causeDeactivates(o));
+                                        (o.id == ObjId::ToggleTrigger && causeDeactivates(w, o));
                     if (!rescue || o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) continue;
                     if (!(o.x > fx - 2400.f && o.x < fx + 600.f)) continue;
                     if (!o.spawnTriggered && walk.fired(r)) continue;
@@ -302,27 +302,27 @@ namespace ap::sim {
             auto fromCounters = [&](short group) {
                 for (int a : ix.byTarget[static_cast<size_t>(group)]) {
                     Obj const& c = w.objs[static_cast<size_t>(a)];
-                    if ((c.id != ObjId::InstantCountTrigger && c.id != ObjId::CountTrigger) || !causeActivates(c) ||
+                    if ((c.id != ObjId::InstantCountTrigger && c.id != ObjId::CountTrigger) || !causeActivates(w, c) ||
                         c.spawnTriggered || c.touchTriggered || !(c.x < fx))
                         continue;
                     if (trigGroupDisabled(bg, c)) continue;
                     if (std::any_of(out.begin(), out.end(), [&](ItemTarget const& t) {
-                            return t.idx == a || (t.item == std::clamp(c.itemID, 0, 9999) && t.count == c.count && t.group == group);
+                            return t.idx == a || (t.item == std::clamp(w.trigOf(c).itemID, 0, 9999) && t.count == w.trigOf(c).count && t.group == group);
                         }))
                         continue;
                     ItemTarget t;
                     t.idx = a;
-                    t.item = std::clamp(c.itemID, 0, 9999);
-                    t.count = c.count;
+                    t.item = std::clamp(w.trigOf(c).itemID, 0, 9999);
+                    t.count = w.trigOf(c).count;
                     t.group = group;
                     t.x = c.x;
                     for (int a2 : ix.byTarget[static_cast<size_t>(group)]) {
                         Obj const& c2 = w.objs[static_cast<size_t>(a2)];
                         if ((c2.id == ObjId::InstantCountTrigger || c2.id == ObjId::CountTrigger) &&
-                            causeActivates(c2) && !c2.spawnTriggered && !c2.touchTriggered && c2.x < fx)
+                            causeActivates(w, c2) && !c2.spawnTriggered && !c2.touchTriggered && c2.x < fx)
                             t.x = std::max(t.x, c2.x);
                     }
-                    t.mode = c.id == ObjId::CountTrigger ? 3 : (c.compare == 1 ? 1 : c.compare == 2 ? 2 : 0);
+                    t.mode = c.id == ObjId::CountTrigger ? 3 : (w.trigOf(c).compare == 1 ? 1 : w.trigOf(c).compare == 2 ? 2 : 0);
                     t.x0 = c.x;
                     if (c.id == ObjId::CountTrigger) t.x = std::max(t.x, fx - 90.f);
                     if (t.dist(trigItemValue(bg, t.item)) == 0) continue;
@@ -338,7 +338,7 @@ namespace ap::sim {
                     if (o.rect.maxX() < px - 240.f || o.rect.x > px + 240.f || o.rect.maxY() < py - 150.f ||
                         o.rect.y > py + 150.f)
                         continue;
-                    for (short group : o.groups)
+                    for (short group : w.groupsOf(o))
                         if (group > 0 && group < maxG && !trigGroupOn(bg, group) &&
                             std::find(offGroups.begin(), offGroups.end(), group) == offGroups.end())
                             offGroups.push_back(group);
@@ -351,11 +351,11 @@ namespace ap::sim {
                 for (int r : ix.byTarget[static_cast<size_t>(killer)]) {
                     Obj const& o = w.objs[static_cast<size_t>(r)];
                     bool const rescue =
-                            ((o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) && causeDeactivates(o)) ||
-                            (o.id == ObjId::ToggleTrigger && causeDeactivates(o));
+                            ((o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) && causeDeactivates(w, o)) ||
+                            (o.id == ObjId::ToggleTrigger && causeDeactivates(w, o));
                     if (!rescue) continue;
                     if (!o.spawnTriggered && !(o.x > fx - 2400.f && o.x < fx + 600.f)) continue;
-                    for (short group : o.groups) {
+                    for (short group : w.groupsOf(o)) {
                         if (group <= 0 || group >= maxG || (!o.spawnTriggered && trigGroupOn(bg, group))) continue;
                         fromCounters(group);
                     }
@@ -420,7 +420,7 @@ namespace ap::sim {
                     if (o.spawnTriggered || o.id == ObjId::ToggleTrigger || o.id == ObjId::CountTrigger ||
                         o.id == ObjId::InstantCountTrigger || o.id == ObjId::ItemCompareTrigger ||
                         o.id == ObjId::InstantCollisionTrigger || o.id == ObjId::CollisionTrigger) {
-                        for (short g : o.groups) {
+                        for (short g : w.groupsOf(o)) {
                             if (g <= 0 || g >= maxG || seenGroup[static_cast<size_t>(g)]) continue;
                             seenGroup[static_cast<size_t>(g)] = 1;
                             for (int src : ix.byTarget[static_cast<size_t>(g)]) {
@@ -442,14 +442,14 @@ namespace ap::sim {
                     // Also follow item producers for counters/compares
                     if (o.id == ObjId::CountTrigger || o.id == ObjId::InstantCountTrigger ||
                         o.id == ObjId::ItemCompareTrigger) {
-                        int const item1 = std::clamp(o.itemID, 0, 9999);
-                        int const item2 = o.id == ObjId::ItemCompareTrigger ? std::clamp(o.itemID2, 0, 9999) : 0;
+                        int const item1 = std::clamp(w.trigOf(o).itemID, 0, 9999);
+                        int const item2 = o.id == ObjId::ItemCompareTrigger ? std::clamp(w.trigOf(o).itemID2, 0, 9999) : 0;
                         if (item1 > 0 || item2 > 0) {
                             for (size_t k = 0; k < w.objs.size(); ++k) {
                                 Obj const& p = w.objs[k];
                                 if (p.x >= o.x || p.x < fx - 15000.f) continue;
                                 if ((p.id == ObjId::PickupTrigger || p.type == Collectible || p.type == UserCoin) &&
-                                    ((item1 > 0 && p.itemID == item1) || (item2 > 0 && p.itemID == item2))) {
+                                    ((item1 > 0 && w.trigOf(p).itemID == item1) || (item2 > 0 && w.trigOf(p).itemID == item2))) {
                                     if (p.type == Collectible || p.type == UserCoin) {
                                         if (auto const* st = bg.osFind(static_cast<int>(k)); st && st->activated && p.x < outMinX) {
                                             outMinX = p.x;
@@ -480,7 +480,7 @@ namespace ap::sim {
                     if (o.rect.maxX() < fx - 150.f || o.rect.x > fx + 300.f || o.rect.maxY() < py - 600.f ||
                         o.rect.y > py + 600.f)
                         continue;
-                    for (short gr : o.groups)
+                    for (short gr : w.groupsOf(o))
                         if (gr > 0 && gr < maxG && trigGroupOn(bg, gr) &&
                             std::find(groups.begin(), groups.end(), gr) == groups.end())
                             groups.push_back(gr);
@@ -491,40 +491,40 @@ namespace ap::sim {
                 if (killer <= 0 || killer >= maxG) continue;
                 for (int a : ix.byTarget[static_cast<size_t>(killer)]) {
                     Obj const& c = w.objs[static_cast<size_t>(a)];
-                    if ((c.id != ObjId::InstantCountTrigger && c.id != ObjId::CountTrigger) || !causeActivates(c) ||
+                    if ((c.id != ObjId::InstantCountTrigger && c.id != ObjId::CountTrigger) || !causeActivates(w, c) ||
                         c.spawnTriggered || c.touchTriggered || !(c.x < fx + 600.f) || c.x < fx - 6000.f)
                         continue;
                     ItemTarget t;
                     t.idx = a;
-                    t.item = std::clamp(c.itemID, 0, 9999);
+                    t.item = std::clamp(w.trigOf(c).itemID, 0, 9999);
                     t.group = killer;
                     t.avoid = true;
                     if (c.id == ObjId::InstantCountTrigger) {
-                        if (c.compare == 2) {
+                        if (w.trigOf(c).compare == 2) {
                             t.mode = 1;
-                            t.count = c.count - 1;
-                        } else if (c.compare == 1) {
+                            t.count = w.trigOf(c).count - 1;
+                        } else if (w.trigOf(c).compare == 1) {
                             t.mode = 2;
-                            t.count = c.count + 1;
+                            t.count = w.trigOf(c).count + 1;
                         } else
                             continue;
-                    } else if (c.count >= 0) {
+                    } else if (w.trigOf(c).count >= 0) {
                         t.mode = 2;
-                        t.count = c.count;
+                        t.count = w.trigOf(c).count;
                     } else {
                         t.mode = 1;
-                        t.count = c.count;
+                        t.count = w.trigOf(c).count;
                     }
                     if (t.dist(trigItemValue(bg, t.item)) == 0) continue;
                     if (std::any_of(out.begin(), out.end(), [&](ItemTarget const& o) { return o.idx == a; })) continue;
                     t.x = c.x;
                     float x0 = c.x;
                     for (auto const& o : w.objs) {
-                        if (o.itemID != t.item || o.x > c.x || o.x < c.x - 15000.f) continue;
+                        if (w.trigOf(o).itemID != t.item || o.x > c.x || o.x < c.x - 15000.f) continue;
                         if ((o.type == Collectible || o.type == UserCoin) && o.tf(Obj::TF_PickupItem))
                             x0 = std::min(x0, o.x);
                         else if (o.id == ObjId::PickupTrigger && o.spawnTriggered)
-                            for (short gr : o.groups) {
+                            for (short gr : w.groupsOf(o)) {
                                 if (gr <= 0 || gr >= maxG) continue;
                                 for (int s : ix.byTarget[static_cast<size_t>(gr)]) {
                                     Obj const& act = w.objs[static_cast<size_t>(s)];
@@ -559,9 +559,9 @@ namespace ap::sim {
                     for (int a : ix.byTarget[static_cast<size_t>(group)]) {
                         Obj const& o = w.objs[static_cast<size_t>(a)];
                         bool const turnsOn =
-                                o.id == ObjId::SpawnTrigger || (o.id == ObjId::ToggleTrigger && causeActivates(o));
+                                o.id == ObjId::SpawnTrigger || (o.id == ObjId::ToggleTrigger && causeActivates(w, o));
                         if (!turnsOn) continue;
-                        for (short g2 : o.groups)
+                        for (short g2 : w.groupsOf(o))
                             if (g2 > 0 && g2 < maxG && !inChain[static_cast<size_t>(g2)]) {
                                 inChain[static_cast<size_t>(g2)] = 1;
                                 next.push_back(g2);
@@ -574,13 +574,13 @@ namespace ap::sim {
                 if (!trigGroupOn(bg, group)) continue;
                 for (int r : ix.byTarget[static_cast<size_t>(group)]) {
                     Obj const& rescue = w.objs[static_cast<size_t>(r)];
-                    if (rescue.id != ObjId::ToggleTrigger || !causeDeactivates(rescue) || !rescue.spawnTriggered)
+                    if (rescue.id != ObjId::ToggleTrigger || !causeDeactivates(w, rescue) || !rescue.spawnTriggered)
                         continue;
-                    for (short rg : rescue.groups) {
+                    for (short rg : w.groupsOf(rescue)) {
                         if (rg <= 0 || rg >= maxG) continue;
                         for (int ci : ix.byTarget[static_cast<size_t>(rg)]) {
                             Obj const& c = w.objs[static_cast<size_t>(ci)];
-                            if (c.id != ObjId::ItemCompareTrigger || c.targetGroup != rg || c.spawnTriggered ||
+                            if (c.id != ObjId::ItemCompareTrigger || w.trigOf(c).targetGroup != rg || c.spawnTriggered ||
                                 c.touchTriggered || !(c.x < fx))
                                 continue;
                             if (trigCompareGap(bg, c) == 0) continue;
@@ -589,15 +589,15 @@ namespace ap::sim {
                             ItemTarget t;
                             t.idx = ci;
                             t.cmp = ci;
-                            t.item = std::clamp(c.itemID2 > 0 ? c.itemID2 : c.itemID, 0, 9999);
+                            t.item = std::clamp(w.trigOf(c).itemID2 > 0 ? w.trigOf(c).itemID2 : w.trigOf(c).itemID, 0, 9999);
                             t.group = rg;
                             t.x = c.x;
                             t.x0 = c.x - 600.f;
                             for (auto const& p : w.objs) {
-                                if (p.id != ObjId::PickupTrigger || (p.itemID != c.itemID && p.itemID != c.itemID2))
+                                if (p.id != ObjId::PickupTrigger || (w.trigOf(p).itemID != w.trigOf(c).itemID && w.trigOf(p).itemID != w.trigOf(c).itemID2))
                                     continue;
                                 if (!p.spawnTriggered && p.x < c.x && p.x > c.x - 3000.f) t.x0 = std::min(t.x0, p.x);
-                                for (short pg : p.groups) {
+                                for (short pg : w.groupsOf(p)) {
                                     if (pg <= 0 || pg >= maxG) continue;
                                     for (int ai : ix.byTarget[static_cast<size_t>(pg)]) {
                                         Obj const& a = w.objs[static_cast<size_t>(ai)];

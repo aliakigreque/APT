@@ -129,16 +129,16 @@ namespace ap::sim {
 
             std::unordered_map<int, float> maxMoveOfGroup;
             for (auto const& o : world.objs)
-                if (o.id == ObjId::MoveTrigger && o.cls == 1 && o.targetGroup > 0) {
-                    float const dist = std::fabs(o.mvX) + std::fabs(o.mvY);
-                    float& maxMove = maxMoveOfGroup[o.targetGroup];
+                if (o.id == ObjId::MoveTrigger && o.cls == 1 && world.trigOf(o).targetGroup > 0) {
+                    float const dist = std::fabs(world.trigOf(o).mvX) + std::fabs(world.trigOf(o).mvY);
+                    float& maxMove = maxMoveOfGroup[world.trigOf(o).targetGroup];
                     maxMove = std::max(maxMove, dist);
                 }
             for (auto const& cluster : world.portalClusters) {
                 if (!cluster.speed || !cluster.dyn) continue;
                 float moved = 0.f;
                 for (int member : cluster.members)
-                    for (short group : world.objs[static_cast<size_t>(member)].groups)
+                    for (short group : world.groupsOf(world.objs[static_cast<size_t>(member)]))
                         if (auto it = maxMoveOfGroup.find(group); it != maxMoveOfGroup.end())
                             moved = std::max(moved, it->second);
                 if (moved > 300.f) dynSpeedX.push_back(cluster.passX);
@@ -215,7 +215,7 @@ namespace ap::sim {
             if (opt.bandCost > 0) buildBands(*start.world, cues.bands);
             for (size_t k = 0; k < start.world->objs.size(); ++k) {
                 Obj const& o = start.world->objs[k];
-                if ((o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) && o.targetGroup > 0)
+                if ((o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) && start.world->trigOf(o).targetGroup > 0)
                     choiceObjs.emplace_back(o.x, static_cast<int>(k));
                 if (o.isRing()) ringX.push_back(o.x);
                 if (o.cls == 1 && o.id == ObjId::EventTrigger) hasEventTrigger = true;
@@ -259,18 +259,18 @@ namespace ap::sim {
             for (auto const& o : start.world->objs)
                 if (o.cls == 1 && (o.id == ObjId::CountTrigger || o.id == ObjId::InstantCountTrigger) &&
                     !o.spawnTriggered && !o.touchTriggered)
-                    countTargets.push_back(CountTarget{std::clamp(o.itemID, 0, 9999), o.count, o.x, o.id == ObjId::InstantCountTrigger});
+                    countTargets.push_back(CountTarget{std::clamp(start.world->trigOf(o).itemID, 0, 9999), start.world->trigOf(o).count, o.x, o.id == ObjId::InstantCountTrigger});
         if (start.world && start.trig.on) {
             World const& w = *start.world;
             hasClickCountGoal = false;
             for (auto const& e : w.objs) {
                 if (e.cls != 1 || (e.id != ObjId::EventTrigger && e.id != 1595) || e.spawnTriggered ||
-                    e.touchTriggered || e.targetGroup <= 0)
+                    e.touchTriggered || w.trigOf(e).targetGroup <= 0)
                     continue;
-                for (int i : w.allOfGroup(e.targetGroup)) {
+                for (int i : w.allOfGroup(w.trigOf(e).targetGroup)) {
                     Obj const& pick = w.objs[static_cast<size_t>(i)];
                     if (pick.cls != 1 || pick.id != ObjId::PickupTrigger) continue;
-                    int const item = std::clamp(pick.itemID, 0, 9999);
+                    int const item = std::clamp(w.trigOf(pick).itemID, 0, 9999);
                     for (auto const& target : countTargets)
                         if (target.item == item && target.x >= e.x - 600.f) {
                             hasClickCountGoal = true;
@@ -304,13 +304,13 @@ namespace ap::sim {
             for (auto const& o : start.world->objs) {
                 if (o.cls != 1 || (o.id != ObjId::CountTrigger && o.id != ObjId::InstantCountTrigger))
                 continue;
-                int const item = std::clamp(o.itemID, 0, 9999);
+                int const item = std::clamp(start.world->trigOf(o).itemID, 0, 9999);
                 if (o.spawnTriggered || o.touchTriggered) {
                     unknownItems.insert(item);
                     continue;
                 }
-                int threshold = o.count;
-                if (o.id == ObjId::InstantCountTrigger) threshold = o.compare == 1 ? o.count + 1 : o.count;
+                int threshold = start.world->trigOf(o).count;
+                if (o.id == ObjId::InstantCountTrigger) threshold = start.world->trigOf(o).compare == 1 ? start.world->trigOf(o).count + 1 : start.world->trigOf(o).count;
                 if (threshold <= 0) continue;
                 auto& pace = byItem[item];
                 pace.item = item;
@@ -318,8 +318,8 @@ namespace ap::sim {
             }
             for (auto const& o : start.world->objs)
                 if (o.cls == 1 && o.id == ObjId::ItemCompareTrigger) {
-                    unknownItems.insert(std::clamp(o.itemID, 0, 9999));
-                    unknownItems.insert(std::clamp(o.itemID2, 0, 9999));
+                    unknownItems.insert(std::clamp(start.world->trigOf(o).itemID, 0, 9999));
+                    unknownItems.insert(std::clamp(start.world->trigOf(o).itemID2, 0, 9999));
                 }
             for (auto& e : byItem) {
                 if (unknownItems.count(e.first) || paceItems.size() >= 8) continue;
@@ -334,8 +334,8 @@ namespace ap::sim {
         if (!start.world || start.world->platformer) return;
         World const& w = *start.world;
         for (auto const& o : w.objs) {
-            if (o.id != ObjId::TeleportArea || o.targetGroup <= 0 || o.spawnTriggered || o.disabled) continue;
-            auto const& dest = w.allOfGroup(o.targetGroup);
+            if (o.id != ObjId::TeleportArea || w.trigOf(o).targetGroup <= 0 || o.spawnTriggered || o.disabled) continue;
+            auto const& dest = w.allOfGroup(w.trigOf(o).targetGroup);
             if (dest.empty()) continue;
             Obj const& d = w.objs[static_cast<size_t>(dest.front())];
             float const back = o.x - d.x;
@@ -359,7 +359,7 @@ namespace ap::sim {
         int const maxG = static_cast<int>(causeIx.byTarget.size());
         std::map<int, std::vector<float>> playerSources;
         auto spawnedByPlayer = [&](Obj const& p) {
-            for (short g : p.groups) {
+            for (short g : w.groupsOf(p)) {
                 if (g <= 0 || g >= maxG) continue;
                 for (int a : causeIx.byTarget[static_cast<size_t>(g)]) {
                     Obj const& act = w.objs[static_cast<size_t>(a)];
@@ -369,11 +369,11 @@ namespace ap::sim {
             return std::numeric_limits<float>::quiet_NaN();
         };
         for (auto const& o : w.objs) {
-            if ((o.type == Collectible || o.type == UserCoin) && o.tf(Obj::TF_PickupItem) && o.itemID > 0)
-                playerSources[o.itemID].push_back(o.x);
-            else if (o.id == ObjId::PickupTrigger && o.spawnTriggered && o.itemID > 0) {
+            if ((o.type == Collectible || o.type == UserCoin) && o.tf(Obj::TF_PickupItem) && w.trigOf(o).itemID > 0)
+                playerSources[w.trigOf(o).itemID].push_back(o.x);
+            else if (o.id == ObjId::PickupTrigger && o.spawnTriggered && w.trigOf(o).itemID > 0) {
                 float const x = spawnedByPlayer(o);
-                if (!std::isnan(x)) playerSources[o.itemID].push_back(x);
+                if (!std::isnan(x)) playerSources[w.trigOf(o).itemID].push_back(x);
             }
         }
         auto firstEffectX = [&](int group, float fromX) {
@@ -390,7 +390,7 @@ namespace ap::sim {
                         if (m.cls == 1) {
                             if (m.id == ObjId::SpawnTrigger || m.id == ObjId::ToggleTrigger ||
                                 m.id == ObjId::MoveTrigger)
-                                next.push_back(m.targetGroup);
+                                next.push_back(w.trigOf(m).targetGroup);
                             continue;
                         }
                         if ((m.type == Solid || m.type == Hazard) && m.x > fromX) best = std::min(best, m.x);
@@ -421,9 +421,9 @@ namespace ap::sim {
                     for (int i : w.allOfGroup(g)) {
                         Obj const& m = w.objs[static_cast<size_t>(i)];
                         if (m.cls != 1) continue;
-                        if (m.id == ObjId::OptionsTrigger && m.optValues >= 0 && (m.optFlags & 2) && (m.optValues & 2))
+                        if (m.id == ObjId::OptionsTrigger && w.trigOf(m).optValues >= 0 && (w.trigOf(m).optFlags & 2) && (w.trigOf(m).optValues & 2))
                             return true;
-                        if (causeSpawns(m)) next.push_back(m.targetGroup);
+                        if (causeSpawns(w, m)) next.push_back(w.trigOf(m).targetGroup);
                     }
                 }
                 todo = std::move(next);
@@ -431,8 +431,8 @@ namespace ap::sim {
             return false;
         };
         for (auto const& o : w.objs)
-            if ((o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) && o.targetGroup > 0 && causeSpawns(o) &&
-                turnsControlsOff(o.targetGroup))
+            if ((o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) && w.trigOf(o).targetGroup > 0 && causeSpawns(w, o) &&
+                turnsControlsOff(w.trigOf(o).targetGroup))
                 addZone(o.x - kChoiceZoneBefore, o.x + 300.f, true);
         for (auto const& c : w.objs) {
             if (playerSources.empty()) break;
@@ -440,15 +440,15 @@ namespace ap::sim {
             bool const counter = c.id == ObjId::CountTrigger || c.id == ObjId::InstantCountTrigger;
             if (!counter && c.id != ObjId::ItemCompareTrigger) continue;
             float x0 = std::numeric_limits<float>::infinity();
-            for (int item : {c.itemID, c.id == ObjId::ItemCompareTrigger ? c.itemID2 : 0}) {
+            for (int item : {w.trigOf(c).itemID, c.id == ObjId::ItemCompareTrigger ? w.trigOf(c).itemID2 : 0}) {
                 auto it = playerSources.find(item);
                 if (it == playerSources.end()) continue;
                 for (float x : it->second)
                     if (x < c.x + 600.f && x > c.x - 6000.f) x0 = std::min(x0, x);
             }
             if (!std::isfinite(x0)) continue;
-            float x1 = firstEffectX(c.targetGroup, c.x);
-            if (c.id == ObjId::ItemCompareTrigger) x1 = std::min(x1, firstEffectX(c.centerGroup, c.x));
+            float x1 = firstEffectX(w.trigOf(c).targetGroup, c.x);
+            if (c.id == ObjId::ItemCompareTrigger) x1 = std::min(x1, firstEffectX(w.trigOf(c).centerGroup, c.x));
             if (!std::isfinite(x1) || x1 - x0 > 15000.f || x1 - x0 < 1000.f) continue;
             addZone(x0 - 300.f, x1 + 300.f, false);
         }
@@ -540,6 +540,7 @@ namespace ap::sim {
         }
 #endif
         nThreads = opt.threads > 0 ? opt.threads : std::max(1, autoThreads);
+        g_spillEnabled.store(nThreads > 1, std::memory_order_relaxed);
         useThreads = nThreads;
         tune = WorkerTune{};
         for (int choice : opt.threadChoices)
@@ -564,7 +565,10 @@ namespace ap::sim {
         curBuckets = std::vector<std::vector<Node>>(static_cast<size_t>(nThreads));
         nextBuckets = std::vector<std::vector<Node>>(static_cast<size_t>(nThreads));
         arenas = std::vector<Arena>(static_cast<size_t>(nThreads));
-        for (auto& a : arenas) a.incoming.resize(static_cast<size_t>(nThreads));
+        for (auto& a : arenas) {
+            a.incoming.resize(static_cast<size_t>(nThreads));
+            a.deferred.resize(static_cast<size_t>(nThreads));
+        }
         localSeen = std::vector<KeyTable<int>>(static_cast<size_t>(nThreads));
         shardLists.assign(static_cast<size_t>(nThreads), std::vector<std::vector<Node*>>(static_cast<size_t>(nThreads)));
         shardSeen = std::vector<KeyTable<Node*>>(static_cast<size_t>(nThreads));
@@ -588,7 +592,7 @@ namespace ap::sim {
         nodesPrev = 0;
         localCtx = std::vector<TrigLocalCtx>(static_cast<size_t>(nThreads));
         part = std::vector<std::vector<size_t>>(static_cast<size_t>(nThreads));
-        partCursor = std::vector<std::atomic<size_t>>(static_cast<size_t>(nThreads));
+        partCursor = std::vector<PaddedCursor>(static_cast<size_t>(nThreads));
         debtTickMark = -1;
     }
 

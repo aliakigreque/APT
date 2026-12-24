@@ -21,7 +21,7 @@ namespace ap::sim {
     namespace trigger_impl {
         // groupPos with the group offsets cached per motion version, canon: shared offsets even for player groups
         void groupPosCachedImpl(Game const& g, Obj const& o, double& x, double& y, bool canon) {
-            if (!tl_posCacheOn || o.groups.size() > 8 || o.groupSig < 0 || (canon && tl_undoOn)) {
+            if (!tl_posCacheOn || o.grpLen > 8 || o.groupSig < 0 || (canon && tl_undoOn)) {
                 if (canon) {
                     bool const prevCanon = tl_canonRead;
                     tl_canonRead = true;
@@ -33,7 +33,7 @@ namespace ap::sim {
             }
             if (!canon)
                 if (PSet const* pset = psetOf(g))
-                    for (short gr : o.groups)
+                    for (short gr : g.world->groupsOf(o))
                         if (bitOf(pset->groupBits, gr)) {
                             groupPos(g, o, x, y);
                             return;
@@ -53,7 +53,7 @@ namespace ap::sim {
                 slot.ver = motion.ver;
                 slot.n = 0;
                 size_t const wordCount = motion.movedGroups.size();
-                for (short gr : o.groups) {
+                for (short gr : g.world->groupsOf(o)) {
                     size_t const word = static_cast<size_t>(static_cast<unsigned short>(gr)) >> 6;
                     if (gr < 0 || word >= wordCount || !((motion.movedGroups[word] >> (gr & 63)) & 1u)) continue;
                     if (auto* off = motion.groupOff.find(gr)) {
@@ -77,7 +77,7 @@ namespace ap::sim {
             PSet const* const pset = psetOf(g);
             TrigPv const* const pv = pset ? g.trig.pv.get() : nullptr;
             if (pset)
-                for (short gr : o.groups)
+                for (short gr : g.world->groupsOf(o))
                     if (bitOf(pset->groupBits, gr)) {
                         if (!pv || pv->kfSnap.size() != kfGroups.size()) {
                             groupPos(g, o, x, y);
@@ -89,7 +89,7 @@ namespace ap::sim {
             auto const& snap = g.trig.r().M().kfSnap;
             x = o.posX;
             y = o.posY;
-            for (short gr : o.groups) {
+            for (short gr : g.world->groupsOf(o)) {
                 auto const it = std::lower_bound(kfGroups.begin(), kfGroups.end(), gr);
                 if (it == kfGroups.end() || *it != gr) {
                     TrigMotion const& motion = g.trig.r().M();
@@ -190,7 +190,7 @@ namespace ap::sim {
         struct FM {
             int tick = -1;
             WKey w;
-            std::vector<std::pair<std::shared_ptr<TrigHeavy>, std::shared_ptr<TrigHeavy>>> e;
+            std::vector<std::pair<RefPtr<TrigHeavy>, RefPtr<TrigHeavy>>> e;
         };
         static thread_local FM fms[2];
         FM& fm = fms[phase];
@@ -204,7 +204,7 @@ namespace ap::sim {
                 g.trig.h = pair.second;
                 return;
             }
-        std::shared_ptr<TrigHeavy> const before = g.trig.h;
+        RefPtr<TrigHeavy> const before = g.trig.h;
         g.trig.wm().Mw().kfSnap = cur;
         if (fm.e.size() < 64) fm.e.emplace_back(before, g.trig.h);
     }
@@ -242,7 +242,7 @@ namespace ap::sim {
             if (auto* entry = dynOf(g, idx)) std::printf(" dyn (%.3f, %.3f)", entry->x, entry->y);
             TrigHeavy const& heavy = g.trig.r();
             size_t const wordCount = heavy.M().movedGroups.size();
-            for (short gr : o.groups) {
+            for (short gr : w.groupsOf(o)) {
                 size_t const word = static_cast<size_t>(static_cast<unsigned short>(gr)) >> 6;
                 bool const moved = gr >= 0 && word < wordCount && ((heavy.M().movedGroups[word] >> (gr & 63)) & 1u);
                 auto const* off = offFind(g, gr);
@@ -635,7 +635,7 @@ namespace ap::sim {
     bool trigGroupDisabled(Game const& g, Obj const& o) {
         TrigHeavy const& heavy = g.trig.r();
         if (!o.toggleable || (o.groupBloom & heavy.offBloom) == 0) return false;
-        for (short gr : o.groups)
+        for (short gr : g.world->groupsOf(o))
             if (gr >= 0 && offBit(heavy, gr)) return true;
         return false;
     }
@@ -645,7 +645,7 @@ namespace ap::sim {
         if (o.linkedMove) return true;
         auto const& bits = g.trig.r().M().movedGroups;
         if (bits.empty()) return false;
-        for (short gr : o.groups) {
+        for (short gr : g.world->groupsOf(o)) {
             if (gr < 0) continue;
             size_t const word = static_cast<size_t>(gr) >> 6;
             if (word < bits.size() && ((bits[word] >> (gr & 63)) & 1u)) return true;
@@ -656,7 +656,7 @@ namespace ap::sim {
     // grid cell changed by moves, nullptr if it's still the static one
     std::vector<int> const* trigCell(Game const& g, int cx, int cy) {
         auto* cell = g.trig.r().M().cellOv.find(World::cellKey(cx, cy));
-        return cell ? cell->v.get() : nullptr;
+        return (cell && cell->v) ? &cell->v->v : nullptr;
     }
 
     // true if a moved gameplay object touches the box
@@ -686,7 +686,7 @@ namespace ap::sim {
         for (; it != overrides.end() && it->first <= World::cellKey(cx1, 4095); ++it) {
             int const cy = it->first % 4096;
             if (cy < cy0 || cy > cy1 || !it->second.v) continue;
-            for (int idx : *it->second.v)
+            for (int idx : it->second.v->v)
                 if (hit(idx)) return true;
         }
         return false;

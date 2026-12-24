@@ -176,116 +176,26 @@ namespace ap::sim {
         bool contains(float px, float py) const { return px >= x && px <= maxX() && py >= y && py <= maxY(); }
     };
 
-    struct Obj {
-        int uid = 0;
-        int id = 0;
-        int type = 0;
-        int cls = 0;
+    struct GroupSpan {
+        short const* p = nullptr;
+        uint16_t n = 0;
 
-        float x = 0;
-        float y = 0;
-        double posX = 0;
-        double posY = 0;
-        float rot = 0;
-        float rotX = 0;
-        float rotY = 0;
-        float scaleX = 1;
-        float scaleY = 1;
+        short const* begin() const noexcept { return p; }
+        short const* end() const noexcept { return p + n; }
+        bool empty() const noexcept { return n == 0; }
+        size_t size() const noexcept { return n; }
+        short operator[](size_t i) const noexcept { return p[i]; }
+        short const* data() const noexcept { return p; }
+    };
 
-        Rect rect;
-        float width = 0;
-        float height = 0;
-        float boxOffX = 0;
-        float boxOffY = 0;
-        float radius = 0;
-
-        bool hasObb = false;
-        bool rectGen = false;
-        bool obbGen = false;
-        bool rectGenDone = false;
-        bool geomDone = false;
-        float obbHx = 0;
-        float obbHy = 0;
-        float obbVx = 0;
-        float obbVy = 0;
-        float genW = 0;
-        float genH = 0;
-        float genHW = 0;
-        float genHH = 0;
-        bool useOuterOb = false;
-        float obb[8]{};
-
-        int slopeDir = 0;
-        bool slopeUphill = false;
-        bool slopeHazard = false;
-        bool gripSlope = false;
-
-        bool disabled = false;
-        bool extendedCollision = false;
-        bool trigger = false;
-        bool passable = false;
-        bool noTouch = false;
-        bool decoration = false;
-        bool hide = false;
-        bool invisibleBlock = false;
-        bool groupDisabled = false;
-        bool flipX = false;
-        bool flipY = false;
-        bool rotationAligned = true;
-        bool activated = false;
-        bool hasNoEffects = false;
-        bool animOnTrigger = false;
-        bool uiObject = false;
-        int uiType = 0;
-        bool claimTouch = false;
-        bool ringSpawnOnly = false;
-        int channel = 0;
-        int ord = 0;
-        bool iceBlock = false;
-        bool dontBoostY = false;
-        bool dontBoostX = false;
-        bool extraSticky = false;
-        bool nonStickX = false;
-        bool nonStickY = false;
-        bool scaleStick = false;
-        bool highDetail = false;
-
+    struct ObjTrig {
         int targetGroup = 0;
         float duration = 0;
-        bool touchTriggered = false;
-        bool spawnTriggered = false;
-        bool multiTriggered = false;
-        bool multiActivate = false;
-        bool reverse = false;
-        bool singlePTouch = false;
-        std::vector<short> groups;
-        int groupSig = -1;
-        float startX = 0;
-        float startY = 0;
-        float startRotX = 0;
-        float startRotY = 0;
-        float startScaleX = 1;
-        float startScaleY = 1;
-        bool hasStartRS = false;
-        int secOuter = -1;
-        int secMiddle = -1;
-        int secInner = -1;
 
         int tpOrange = 0;
         float tpYOffset = 0;
-        bool tpYellow = false;
         int tpGravity = 0;
-        bool tpSaveOffset = false;
-        bool tpIgnoreX = false;
-        bool tpIgnoreY = false;
-        bool tpStaticForce = false;
         float tpStaticForceV = 0;
-        bool tpStaticForceAdd = false;
-        bool tpRedirectDash = false;
-        bool tpRedirectForce = false;
-        bool tpSnapGround = false;
-        bool tpEase = false;
-        bool tpInstantCam = false;
         float tpRedirectMod = 1.f;
         float tpRedirectMin = 0.f;
         float tpRedirectMax = 0.f;
@@ -293,14 +203,10 @@ namespace ap::sim {
         float dashSpeed = 0;
         float endBoost = 0;
         float maxDuration = 0;
-        bool allowCollide = false;
-        bool stopSlide = false;
 
         float force = 0;
         float forceMin = 0;
         float forceMax = 0;
-        bool forceRelative = false;
-        bool forceRange = false;
         int forceKey = 0;
 
         int centerGroup = 0;
@@ -322,9 +228,7 @@ namespace ap::sim {
         int rotMaxX = 0;
         int rotMaxY = 0;
         int dynEasing = 0;
-        bool aimExt = false;
         int linkedGroup = 0;
-        bool moveOpt = false;
         int kfGroup = 0;
         float followXMod = 0;
         float followYMod = 0;
@@ -355,11 +259,135 @@ namespace ap::sim {
         int rgChannel = 0;
         int camFlags = 0;
         int remapIdx = 0;
-        std::vector<int> remapPairs;
         float rgModX = 0;
         float rgModY = 0;
+    };
+
+    struct Obj {
+        int uid = 0;
+        int id = 0;
+        int type = 0;
+        int cls = 0;
+
+        float x = 0;
+        float y = 0;
+        double posX = 0;
+        double posY = 0;
+        float rot = 0;
+        float rotX = 0;
+        float rotY = 0;
+        float scaleX = 1;
+        float scaleY = 1;
+
+        Rect rect;
+        float width = 0;
+        float height = 0;
+        float boxOffX = 0;
+        float boxOffY = 0;
+        float radius = 0;
+
+        float obbHx = 0;
+        float obbHy = 0;
+        float obbVx = 0;
+        float obbVy = 0;
+        float genW = 0;
+        float genH = 0;
+        float genHW = 0;
+        float genHH = 0;
+        float obb[8]{};
+
+        int slopeDir = 0;
+        int uiType = 0;
+        int channel = 0;
+        int ord = 0;
+
+        uint8_t hasObb : 1 = 0;
+        uint8_t rectGen : 1 = 0;
+        uint8_t obbGen : 1 = 0;
+        uint8_t rectGenDone : 1 = 0;
+        uint8_t geomDone : 1 = 0;
+        uint8_t useOuterOb : 1 = 0;
+        uint8_t slopeUphill : 1 = 0;
+        uint8_t slopeHazard : 1 = 0;
+
+        uint8_t gripSlope : 1 = 0;
+        uint8_t disabled : 1 = 0;
+        uint8_t extendedCollision : 1 = 0;
+        uint8_t trigger : 1 = 0;
+        uint8_t passable : 1 = 0;
+        uint8_t noTouch : 1 = 0;
+        uint8_t decoration : 1 = 0;
+        uint8_t hide : 1 = 0;
+
+        uint8_t invisibleBlock : 1 = 0;
+        uint8_t groupDisabled : 1 = 0;
+        uint8_t flipX : 1 = 0;
+        uint8_t flipY : 1 = 0;
+        uint8_t rotationAligned : 1 = 1;
+        uint8_t activated : 1 = 0;
+        uint8_t hasNoEffects : 1 = 0;
+        uint8_t animOnTrigger : 1 = 0;
+
+        uint8_t uiObject : 1 = 0;
+        uint8_t claimTouch : 1 = 0;
+        uint8_t ringSpawnOnly : 1 = 0;
+        uint8_t iceBlock : 1 = 0;
+        uint8_t dontBoostY : 1 = 0;
+        uint8_t dontBoostX : 1 = 0;
+        uint8_t extraSticky : 1 = 0;
+        uint8_t nonStickX : 1 = 0;
+
+        uint8_t nonStickY : 1 = 0;
+        uint8_t scaleStick : 1 = 0;
+        uint8_t highDetail : 1 = 0;
+        uint8_t touchTriggered : 1 = 0;
+        uint8_t spawnTriggered : 1 = 0;
+        uint8_t multiTriggered : 1 = 0;
+        uint8_t multiActivate : 1 = 0;
+        uint8_t reverse : 1 = 0;
+
+        uint8_t singlePTouch : 1 = 0;
+        uint8_t hasStartRS : 1 = 0;
+        uint8_t tpYellow : 1 = 0;
+        uint8_t tpSaveOffset : 1 = 0;
+        uint8_t tpIgnoreX : 1 = 0;
+        uint8_t tpIgnoreY : 1 = 0;
+        uint8_t tpStaticForce : 1 = 0;
+        uint8_t tpStaticForceAdd : 1 = 0;
+
+        uint8_t tpRedirectDash : 1 = 0;
+        uint8_t tpRedirectForce : 1 = 0;
+        uint8_t tpSnapGround : 1 = 0;
+        uint8_t tpEase : 1 = 0;
+        uint8_t tpInstantCam : 1 = 0;
+        uint8_t allowCollide : 1 = 0;
+        uint8_t stopSlide : 1 = 0;
+        uint8_t forceRelative : 1 = 0;
+
+        uint8_t forceRange : 1 = 0;
+        uint8_t aimExt : 1 = 0;
+        uint8_t moveOpt : 1 = 0;
+        uint8_t movable : 1 = 0;
+        uint8_t toggleable : 1 = 0;
+        uint8_t kfOpt : 1 = 0;
+        uint8_t lockX : 1 = 0;
+        uint8_t linkedMove : 1 = 0;
+
+        uint32_t grpOff = 0;
+        uint16_t grpLen = 0;
         short material = 0;
         short areaRi = -1;
+        int groupSig = -1;
+        float startX = 0;
+        float startY = 0;
+        float startRotX = 0;
+        float startRotY = 0;
+        float startScaleX = 1;
+        float startScaleY = 1;
+        int secOuter = -1;
+        int secMiddle = -1;
+        int secInner = -1;
+        int trigIdx = -1;
         int ext = -1;
         float posOffX = 0;
         float posOffY = 0;
@@ -402,11 +430,7 @@ namespace ap::sim {
         // true if the bit is set in tflags
         bool tf(uint32_t bit) const { return (tflags & bit) != 0; }
 
-        bool movable = false;
-        bool toggleable = false;
-        bool kfOpt = false;
         uint64_t groupBloom = 0;
-        bool lockX = false;
 
         // m_canRotateFree, false for solids, breakables and slopes
         bool canRotateFree() const { return !(type == 0 || type == 21 || type == 25); }
@@ -416,8 +440,6 @@ namespace ap::sim {
 
         float texW = 0;
         float texH = 0;
-
-        bool linkedMove = false;
 
         // true for every kind of orb
         bool isRing() const {
@@ -701,11 +723,53 @@ namespace ap::sim {
         bool allowStaticRotate = false;
 
         std::vector<Obj> objs;
+        std::vector<ObjTrig> trigParams;
+        std::vector<short> objGroups;
+        static ObjTrig const& emptyTrig() noexcept {
+            static ObjTrig const kEmpty{};
+            return kEmpty;
+        }
+        ObjTrig const& trigOf(Obj const& o) const noexcept {
+            return (o.trigIdx >= 0 && static_cast<size_t>(o.trigIdx) < trigParams.size())
+                           ? trigParams[static_cast<size_t>(o.trigIdx)]
+                           : emptyTrig();
+        }
+        ObjTrig& trigMut(Obj& o) {
+            if (o.trigIdx < 0) {
+                o.trigIdx = static_cast<int>(trigParams.size());
+                trigParams.emplace_back();
+            }
+            return trigParams[static_cast<size_t>(o.trigIdx)];
+        }
+        std::unordered_map<size_t, std::vector<int>> exportRemaps;
         std::vector<HotObj> hotObjs;
         std::vector<HotObb> hotObbs;
         size_t skippedDeco = 0;
         std::vector<ExtProps> ext;
         std::vector<uint8_t> checkedItems;
+
+        GroupSpan groupsOf(Obj const& o) const noexcept {
+            return (o.grpLen && static_cast<size_t>(o.grpOff) + o.grpLen <= objGroups.size())
+                           ? GroupSpan{objGroups.data() + o.grpOff, o.grpLen}
+                           : GroupSpan{};
+        }
+
+        void addGroup(Obj& o, short gr) {
+            if (o.grpLen == 0) {
+                o.grpOff = static_cast<uint32_t>(objGroups.size());
+                objGroups.push_back(gr);
+                o.grpLen = 1;
+            } else if (static_cast<size_t>(o.grpOff) + o.grpLen == objGroups.size()) {
+                objGroups.push_back(gr);
+                ++o.grpLen;
+            } else {
+                uint32_t const newOff = static_cast<uint32_t>(objGroups.size());
+                objGroups.insert(objGroups.end(), objGroups.begin() + o.grpOff, objGroups.begin() + o.grpOff + o.grpLen);
+                objGroups.push_back(gr);
+                o.grpOff = newOff;
+                ++o.grpLen;
+            }
+        }
 
         // raw properties of o, or nullptr
         ExtProps const* extOf(Obj const& o) const {

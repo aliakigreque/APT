@@ -114,6 +114,7 @@ namespace ap::sim {
     }
 
     auto SearchRun::restartFromMany(std::vector<Root> const& roots, int atTick) -> void {
+        for (auto& a : arenas) a.flushDeferred();
         for (auto& bucket : curBuckets) bucket.clear();
         for (auto& bucket : nextBuckets) bucket.clear();
         live.clear();

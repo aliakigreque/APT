@@ -420,12 +420,12 @@ namespace {
         printTriggerStatus(w);
         std::map<int, int> countById;
         for (auto const& o : w.objs)
-            if (o.cls == 1 && (o.id >= 1900 || unsupportedReason(o))) ++countById[o.id];
+            if (o.cls == 1 && (o.id >= 1900 || unsupportedReason(w, o))) ++countById[o.id];
         std::printf("triggers (id >= 1900 or not supported) :");
         for (auto const& [id, n] : countById)
             std::printf(" %d×%d%s", id, n, [&] {
                 for (auto const& o : w.objs)
-                    if (o.id == id && o.cls == 1) return unsupportedReason(o) ? "!" : "";
+                    if (o.id == id && o.cls == 1) return unsupportedReason(w, o) ? "!" : "";
                 return "";
             }());
         std::printf("\n");
@@ -955,7 +955,7 @@ namespace {
                     GObj o = g.objByUid(u);
                     if (!o) continue;
                     bool anyRelevant = false;
-                    for (short gr : o.o->groups) {
+                    for (short gr : g.world->groupsOf(*o.o)) {
                         if (g.world->relevantGroup(gr)) {
                             anyRelevant = true;
                             break;
@@ -1851,7 +1851,7 @@ namespace {
             w.startY = 105;
             Obj ring = makeEffect(1, 1704, DashRing, 450, 105, 30, 30);
             ring.rot = -45.f;
-            ring.dashSpeed = 1.f;
+            w.trigMut(ring).dashSpeed = 1.f;
             w.objs.push_back(ring);
             w.build();
             Game g;
@@ -3108,7 +3108,7 @@ namespace {
             auto addEv = [&](int uid, int targetGroup, int playerFilter) {
                 Obj o = makeEffect(uid, ObjId::EventTrigger, Modifier, 1.0f, 500.f, 30.f, 30.f);
                 o.trigger = true;
-                o.targetGroup = targetGroup;
+                w.trigMut(o).targetGroup = targetGroup;
                 ExtProps ex;
                 ex.lists.push_back({430, {static_cast<double>(GameEvent::JumpPush)}});
                 ex.kv.push_back({525, static_cast<double>(playerFilter)});
@@ -3120,9 +3120,9 @@ namespace {
                 Obj o = makeEffect(uid, ObjId::PickupTrigger, Modifier, 1.0f, 600.f, 30.f, 30.f);
                 o.trigger = true;
                 o.spawnTriggered = true;
-                o.itemID = itemId;
-                o.count = 1;
-                o.groups.push_back(group);
+                w.trigMut(o).itemID = itemId;
+                w.trigMut(o).count = 1;
+                w.addGroup(o, group);
                 w.objs.push_back(o);
             };
             addEv(1, 10, 0);
@@ -3170,7 +3170,7 @@ namespace {
             {
                 Obj o = makeEffect(1, ObjId::EventTrigger, Modifier, 1.0f, 500.f, 30.f, 30.f);
                 o.trigger = true;
-                o.targetGroup = 20;
+                wWild.trigMut(o).targetGroup = 20;
                 ExtProps ex;
                 ex.lists.push_back({430, {static_cast<double>(GameEvent::JumpPush)}});
                 ex.kv.push_back({525, 0.0});
@@ -3180,9 +3180,9 @@ namespace {
                 Obj p = makeEffect(2, ObjId::PickupTrigger, Modifier, 1.0f, 600.f, 30.f, 30.f);
                 p.trigger = true;
                 p.spawnTriggered = true;
-                p.itemID = 200;
-                p.count = 1;
-                p.groups.push_back(20);
+                wWild.trigMut(p).itemID = 200;
+                wWild.trigMut(p).count = 1;
+                wWild.addGroup(p, 20);
                 wWild.objs.push_back(p);
             }
             wWild.build();
@@ -3211,12 +3211,12 @@ namespace {
                 Obj tp = makeEffect(1, ObjId::TeleportTrigger, Modifier, 50.f, 200.f, 30.f, 30.f);
                 tp.trigger = true;
                 tp.tpRedirectDash = true;
-                tp.targetGroup = 5;
+                w.trigMut(tp).targetGroup = 5;
                 w.objs.push_back(tp);
                 // Target portal id 2064 (base 180°), rot = 90° -> tpAngle = 180 - 90 = 90° (upward)
                 Obj dest = makeEffect(2, 2064, TeleportPortal, 300.f, 300.f, 30.f, 30.f);
                 dest.rot = 90.f;
-                dest.groups.push_back(5);
+                w.addGroup(dest, 5);
                 w.objs.push_back(dest);
                 w.build();
                 analyzeTriggers(w);
@@ -3250,10 +3250,10 @@ namespace {
             w.hasTriggerData = true;
             Obj tNo = makeEffect(1, ObjId::RotateGameplayTrigger, Modifier, 50.f, 200.f, 30.f, 30.f);
             tNo.trigger = true;
-            tNo.rgFlags = 64 | 8;
+            w.trigMut(tNo).rgFlags = 64 | 8;
             Obj tYes = makeEffect(2, ObjId::RotateGameplayTrigger, Modifier, 100.f, 200.f, 30.f, 30.f);
             tYes.trigger = true;
-            tYes.rgFlags = 64 | 8 | 16;
+            w.trigMut(tYes).rgFlags = 64 | 8 | 16;
             w.objs.push_back(tNo);
             w.objs.push_back(tYes);
             w.build();
@@ -3280,10 +3280,10 @@ namespace {
             w.startY = 105.f;
             w.hasTriggerData = true;
             Obj cp = makeEffect(100, ObjId::Checkpoint, Modifier, 200.f, 105.f, 30.f, 30.f);
-            cp.groups.push_back(7);
+            w.addGroup(cp, 7);
             Obj rst = makeEffect(101, 3618, Modifier, 250.f, 105.f, 30.f, 30.f);
             rst.trigger = true;
-            rst.targetGroup = 7;
+            w.trigMut(rst).targetGroup = 7;
             w.objs.push_back(cp);
             w.objs.push_back(rst);
             w.build();
@@ -3313,48 +3313,48 @@ namespace {
             w.hasTriggerData = true;
             // Old key formula: 1*1000 + 1000 == 2*1000 + 0 == 2000; also test target=1001,center=1000 vs target=1002,center=0
             Obj bT1 = makeBlock(1, 500.f, 300.f);
-            bT1.groups.push_back(1001);
+            w.addGroup(bT1, 1001);
             Obj bT2 = makeBlock(2, 500.f, 400.f);
-            bT2.groups.push_back(1002);
+            w.addGroup(bT2, 1002);
             Obj bC1 = makeBlock(3, 500.f, 500.f);
-            bC1.groups.push_back(1000);
+            w.addGroup(bC1, 1000);
             Obj bC2 = makeBlock(4, 500.f, 600.f);
-            bC2.groups.push_back(2000);
+            w.addGroup(bC2, 2000);
             Obj f1 = makeEffect(10, ObjId::FollowTrigger, Modifier, 10.f, 700.f, 30.f, 30.f);
             f1.trigger = true;
-            f1.targetGroup = 1001;
-            f1.centerGroup = 1000;
-            f1.duration = 2.0f;
-            f1.followXMod = 1.f;
-            f1.followYMod = 1.f;
+            w.trigMut(f1).targetGroup = 1001;
+            w.trigMut(f1).centerGroup = 1000;
+            w.trigMut(f1).duration = 2.0f;
+            w.trigMut(f1).followXMod = 1.f;
+            w.trigMut(f1).followYMod = 1.f;
             Obj f2 = makeEffect(11, ObjId::FollowTrigger, Modifier, 10.f, 750.f, 30.f, 30.f);
             f2.trigger = true;
-            f2.targetGroup = 1002;
-            f2.centerGroup = 2000;
-            f2.duration = 2.0f;
-            f2.followXMod = 1.f;
-            f2.followYMod = 1.f;
+            w.trigMut(f2).targetGroup = 1002;
+            w.trigMut(f2).centerGroup = 2000;
+            w.trigMut(f2).duration = 2.0f;
+            w.trigMut(f2).followXMod = 1.f;
+            w.trigMut(f2).followYMod = 1.f;
             Obj f3 = makeEffect(12, ObjId::FollowTrigger, Modifier, 10.f, 800.f, 30.f, 30.f);
             f3.trigger = true;
-            f3.targetGroup = 1003;
-            f3.centerGroup = 1000;
-            f3.duration = 2.0f;
-            f3.followXMod = 1.f;
-            f3.followYMod = 1.f;
+            w.trigMut(f3).targetGroup = 1003;
+            w.trigMut(f3).centerGroup = 1000;
+            w.trigMut(f3).duration = 2.0f;
+            w.trigMut(f3).followXMod = 1.f;
+            w.trigMut(f3).followYMod = 1.f;
             Obj bT3 = makeBlock(5, 500.f, 450.f);
-            bT3.groups.push_back(1003);
+            w.addGroup(bT3, 1003);
             Obj m1 = makeEffect(20, ObjId::MoveTrigger, Modifier, 15.f, 700.f, 30.f, 30.f);
             m1.trigger = true;
-            m1.targetGroup = 1000;
-            m1.mvX = 0.f;
-            m1.mvY = 50.f;
-            m1.duration = 0.0f;
+            w.trigMut(m1).targetGroup = 1000;
+            w.trigMut(m1).mvX = 0.f;
+            w.trigMut(m1).mvY = 50.f;
+            w.trigMut(m1).duration = 0.0f;
             Obj m2 = makeEffect(21, ObjId::MoveTrigger, Modifier, 15.f, 750.f, 30.f, 30.f);
             m2.trigger = true;
-            m2.targetGroup = 2000;
-            m2.mvX = 0.f;
-            m2.mvY = -50.f;
-            m2.duration = 0.0f;
+            w.trigMut(m2).targetGroup = 2000;
+            w.trigMut(m2).mvX = 0.f;
+            w.trigMut(m2).mvY = -50.f;
+            w.trigMut(m2).duration = 0.0f;
             w.objs.push_back(bT1);
             w.objs.push_back(bT2);
             w.objs.push_back(bC1);
@@ -3520,10 +3520,10 @@ namespace {
                 Obj trig = makeEffect(uid++, ObjId::ToggleTrigger, Modifier, touchX, touchY, 18.f, 18.f);
                 trig.trigger = true;
                 trig.touchTriggered = true;
-                trig.targetGroup = grp;
+                w.trigMut(trig).targetGroup = grp;
                 w.objs.push_back(trig);
                 Obj wall = makeBlock(uid++, wallX, 350.f, Hazard, 10.f, 700.f);
-                wall.groups.push_back(grp);
+                w.addGroup(wall, grp);
                 w.objs.push_back(wall);
             };
             w.hasTriggerData = true;

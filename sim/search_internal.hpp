@@ -438,7 +438,7 @@ namespace ap::sim::search_impl {
                         float const cellY = static_cast<float>(it->first - World::cellKey(c, 0)) * 100.f;
                         if (cellY + 300.f < y - ry || cellY - 200.f > y + ry) continue;
                     }
-                    if (anyRange(dynBits(g, *it->second.v), b0, b1)) {
+                    if (anyRange(dynBits(g, it->second.v->v), b0, b1)) {
                         return 1;
                     }
                 }
@@ -462,7 +462,7 @@ namespace ap::sim::search_impl {
                 auto it = overrides.lower(World::cellKey(c0, 0));
                 for (; it != overrides.items.end() && it->first < World::cellKey(c1 + 1, 0); ++it)
                     if (it->second.v)
-                        for (int idx : *it->second.v)
+                        for (int idx : it->second.v->v)
                             if (idx >= 0 && static_cast<size_t>(idx) < w.objs.size() &&
                                 isGeometry(w.objs[static_cast<size_t>(idx)]))
                                 return false;
@@ -771,13 +771,13 @@ namespace ap::sim::search_impl {
             case ObjId::InstantCountTrigger:
             case ObjId::TimeEventTrigger:
             case ObjId::CollisionTrigger:
-                addTarget(o.targetGroup, static_cast<int>(i));
+                addTarget(w.trigOf(o).targetGroup, static_cast<int>(i));
                 break;
             case ObjId::ItemCompareTrigger:
             case ObjId::InstantCollisionTrigger:
             case ObjId::RandomTrigger:
-                addTarget(o.targetGroup, static_cast<int>(i));
-                addTarget(o.centerGroup, static_cast<int>(i));
+                addTarget(w.trigOf(o).targetGroup, static_cast<int>(i));
+                addTarget(w.trigOf(o).centerGroup, static_cast<int>(i));
                 break;
             case 3607: // Sequence
                 if (ExtProps const* ex = w.extOf(o))
@@ -811,7 +811,7 @@ namespace ap::sim::search_impl {
                         continue;
                     }
                     if (o.spawnTriggered)
-                        for (short group : o.groups) {
+                        for (short group : w.groupsOf(o)) {
                             auto it = activators.find(group);
                             if (it != activators.end()) next.insert(next.end(), it->second.begin(), it->second.end());
                         }
@@ -1118,7 +1118,8 @@ namespace ap::sim::search_impl {
     };
 
     // Contiguous block-allocated slab pool per worker; preserves Game sub-buffer capacities on reuse.
-    struct Arena {
+    // Releases pinned trigger/cold snapshot refs on return so dead slots never bloat RAM.
+    struct alignas(64) Arena {
         static constexpr size_t kFirstBlock = 64;
         static constexpr size_t kMaxBlock = 256;
         struct Block {
@@ -1131,6 +1132,16 @@ namespace ap::sim::search_impl {
         size_t nextBlockCap = kFirstBlock;
         std::vector<Game*> freeList;
         std::vector<std::vector<Game*>> incoming;
+        std::vector<std::vector<Game*>> deferred;
+
+        static void clearRefs(Game* g) noexcept {
+            g->objCold.reset();
+            g->trig.h.reset();
+            g->trig.d.reset();
+            g->trig.areaOffP.reset();
+            g->trig.areaYBits.reset();
+            g->trig.pv.reset();
+        }
 
         // gives a free slot, or bump-allocates from the current contiguous slab block
         Game* alloc() {
@@ -1152,7 +1163,10 @@ namespace ap::sim::search_impl {
 
         // gives a game state back to the arena
         void release(Game* g) {
-            if (g) freeList.push_back(g);
+            if (g) {
+                clearRefs(g);
+                freeList.push_back(g);
+            }
         }
 
         // slot given back by another worker, collected later
@@ -1160,13 +1174,41 @@ namespace ap::sim::search_impl {
             if (g) incoming[static_cast<size_t>(worker)].push_back(g);
         }
 
+        // defers returning a parent/swapped slot until backOff() finishes reading live[i]->g
+        void releaseDeferred(int worker, Game* g) {
+            if (g) deferred[static_cast<size_t>(worker)].push_back(g);
+        }
+
         // moves the slots given back by other workers into the free list
         void collect() {
             for (auto& v : incoming) {
                 if (v.empty()) continue;
+                for (Game* g : v) clearRefs(g);
                 freeList.insert(freeList.end(), v.begin(), v.end());
                 v.clear();
             }
+        }
+
+        // releases deferred slots (safe once live[] from the finished layer is no longer read)
+        void flushDeferred() {
+            for (auto& v : deferred) {
+                if (v.empty()) continue;
+                for (Game* g : v) clearRefs(g);
+                freeList.insert(freeList.end(), v.begin(), v.end());
+                v.clear();
+            }
+        }
+    };
+
+    struct alignas(64) PaddedCursor {
+        std::atomic<size_t> v{0};
+        PaddedCursor() = default;
+        PaddedCursor(PaddedCursor const&) = delete;
+        PaddedCursor& operator=(PaddedCursor const&) = delete;
+        PaddedCursor(PaddedCursor&& o) noexcept : v(o.v.load(std::memory_order_relaxed)) {}
+        PaddedCursor& operator=(PaddedCursor&& o) noexcept {
+            v.store(o.v.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            return *this;
         }
     };
 
@@ -1228,7 +1270,7 @@ namespace ap::sim::search_impl {
 
     // returns true if touching this trigger changes something for the path (not a decoration only toggle or move)
     inline bool touchMatters(World const& w, Obj const& o) {
-        int const group = o.targetGroup;
+        int const group = w.trigOf(o).targetGroup;
         switch (o.id) {
         case 1049:
             return group > 0 && group < static_cast<int>(w.groupObjs.size()) && !w.groupObjs[static_cast<size_t>(group)].empty();
@@ -1268,16 +1310,18 @@ namespace ap::sim::search_impl {
             int maxTarget = std::max(9999, world.maxGroup);
             for (Obj const& o : world.objs) {
                 if (o.cls == 1 || o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) {
-                    if (o.targetGroup > maxTarget) maxTarget = o.targetGroup;
-                    if (o.centerGroup > maxTarget) maxTarget = o.centerGroup;
+                    ObjTrig const& ot = world.trigOf(o);
+                    if (ot.targetGroup > maxTarget) maxTarget = ot.targetGroup;
+                    if (ot.centerGroup > maxTarget) maxTarget = ot.centerGroup;
                 }
             }
             byTarget.assign(static_cast<size_t>(maxTarget) + 2, {});
             for (size_t i = 0; i < world.objs.size(); ++i) {
                 Obj const& o = world.objs[i];
-                if ((o.cls == 1 || o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) && o.targetGroup > 0 &&
-                    static_cast<size_t>(o.targetGroup) < byTarget.size())
-                    byTarget[static_cast<size_t>(o.targetGroup)].push_back(static_cast<int>(i));
+                int const tg = world.trigOf(o).targetGroup;
+                if ((o.cls == 1 || o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) && tg > 0 &&
+                    static_cast<size_t>(tg) < byTarget.size())
+                    byTarget[static_cast<size_t>(tg)].push_back(static_cast<int>(i));
             }
         }
     };
@@ -1293,7 +1337,7 @@ namespace ap::sim::search_impl {
     };
 
     // returns true if the object can turn on its target group
-    inline bool causeActivates(Obj const& a) {
+    inline bool causeActivates(World const& w, Obj const& a) {
         switch (a.id) {
         case 1049:
         case 1611:
@@ -1303,14 +1347,14 @@ namespace ap::sim::search_impl {
         case 3643:
             return !a.ringSpawnOnly && a.tf(Obj::TF_ActivateGroup);
         case 1595:
-            return a.touchToggleMode != 2;
+            return w.trigOf(a).touchToggleMode != 2;
         default:
             return false;
         }
     }
 
     // returns true if the object can turn off its target group
-    inline bool causeDeactivates(Obj const& a) {
+    inline bool causeDeactivates(World const& w, Obj const& a) {
         switch (a.id) {
         case 1049:
         case 1611:
@@ -1320,15 +1364,15 @@ namespace ap::sim::search_impl {
         case 3643:
             return !a.ringSpawnOnly && !a.tf(Obj::TF_ActivateGroup);
         case 1595:
-            return a.touchToggleMode != 1;
+            return w.trigOf(a).touchToggleMode != 1;
         default:
             return false;
         }
     }
 
     // returns true if the object can start the triggers of its target group
-    inline bool causeSpawns(Obj const& a) {
-        return a.id == ObjId::SpawnTrigger || ((a.id == ObjId::ToggleOrb || a.id == ObjId::ToggleBlock) && a.ringSpawnOnly) || causeActivates(a);
+    inline bool causeSpawns(World const& w, Obj const& a) {
+        return a.id == ObjId::SpawnTrigger || ((a.id == ObjId::ToggleOrb || a.id == ObjId::ToggleBlock) && a.ringSpawnOnly) || causeActivates(w, a);
     }
 
     struct CauseWalk {
@@ -1356,7 +1400,7 @@ namespace ap::sim::search_impl {
         void avoidOrbsEnabling(int group) {
             for (int a : ix.byTarget[static_cast<size_t>(group)]) {
                 Obj const& o = w.objs[static_cast<size_t>(a)];
-                if ((o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) && o.x < fx && causeActivates(o) &&
+                if ((o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) && o.x < fx && causeActivates(w, o) &&
                     std::find(out.avoid.begin(), out.avoid.end(), a) == out.avoid.end())
                     out.avoid.push_back(a);
             }
@@ -1366,24 +1410,24 @@ namespace ap::sim::search_impl {
         void block(int trigger, int depth) {
             if (depth > 5 || !visit(trigger)) return;
             Obj const& o = w.objs[static_cast<size_t>(trigger)];
-            for (short group : o.groups) {
+            for (short group : w.groupsOf(o)) {
                 if (group <= 0) continue;
                 avoidOrbsEnabling(group);
                 if (!trigGroupOn(bg, group)) continue;
                 std::vector<int> take;
                 for (int a : ix.byTarget[static_cast<size_t>(group)]) {
                     Obj const& t = w.objs[static_cast<size_t>(a)];
-                    if ((t.id == ObjId::ToggleOrb || t.id == ObjId::ToggleBlock) && t.x < fx && causeDeactivates(t))
+                    if ((t.id == ObjId::ToggleOrb || t.id == ObjId::ToggleBlock) && t.x < fx && causeDeactivates(w, t))
                         take.push_back(a);
                 }
                 if (!take.empty()) out.take.push_back(CauseTake{group, std::move(take)});
             }
             if (o.spawnTriggered)
-                for (short group : o.groups) {
+                for (short group : w.groupsOf(o)) {
                     if (group <= 0) continue;
                     for (int s : ix.byTarget[static_cast<size_t>(group)]) {
                         Obj const& t = w.objs[static_cast<size_t>(s)];
-                        if (!causeSpawns(t)) continue;
+                        if (!causeSpawns(w, t)) continue;
                         if (t.id == ObjId::ToggleOrb || t.id == ObjId::ToggleBlock) {
                             if (std::find(out.avoid.begin(), out.avoid.end(), s) == out.avoid.end() && t.x < fx)
                                 out.avoid.push_back(s);
@@ -1398,22 +1442,22 @@ namespace ap::sim::search_impl {
             if (depth > 5 || !visit(trigger)) return;
             Obj const& o = w.objs[static_cast<size_t>(trigger)];
             if (o.spawnTriggered) {
-                for (short group : o.groups) {
+                for (short group : w.groupsOf(o)) {
                     if (group <= 0) continue;
                     for (int s : ix.byTarget[static_cast<size_t>(group)]) {
                         Obj const& a = w.objs[static_cast<size_t>(s)];
-                        if (!causeSpawns(a) || a.id == ObjId::ToggleOrb || a.id == ObjId::ToggleBlock) continue;
+                        if (!causeSpawns(w, a) || a.id == ObjId::ToggleOrb || a.id == ObjId::ToggleBlock) continue;
                         if (!fired(s)) whyNot(s, depth + 1);
                     }
                 }
                 return;
             }
             if (o.touchTriggered || !passed(o) || fired(trigger)) return;
-            for (short group : o.groups) {
+            for (short group : w.groupsOf(o)) {
                 if (group <= 0 || trigGroupOn(bg, group)) continue;
                 for (int a : ix.byTarget[static_cast<size_t>(group)]) {
                     Obj const& d = w.objs[static_cast<size_t>(a)];
-                    if (d.id == ObjId::ToggleOrb || d.id == ObjId::ToggleBlock || !causeDeactivates(d)) continue;
+                    if (d.id == ObjId::ToggleOrb || d.id == ObjId::ToggleBlock || !causeDeactivates(w, d)) continue;
                     block(a, depth + 1);
                 }
             }
@@ -1477,7 +1521,8 @@ namespace ap::sim::search_impl {
     inline uint64_t computeTrigSig(Game const& g) {
         if (!g.trig.on || !g.trig.h) return uint64_t{0};
         TrigHeavy const& H = g.trig.r();
-        if (!H.hashValid || !H.offHashValid) (void)trigHeavyHash(H);
+        if (!H.hashValid.load(std::memory_order_acquire) || !H.offHashValid.load(std::memory_order_acquire))
+            (void)trigHeavyHash(H);
         struct SigEntry {
             uint64_t hval = 0;
             uint64_t sig = 0;
@@ -1695,14 +1740,26 @@ namespace ap::sim::search_impl {
     constexpr long kSpinUs = 350;
 
     // Spin-then-park lock-free atomic open-gate generation pool:
-    // - zero mutex/futex on active hot path
-    // - per-worker condvars + parked bitmask avoid spurious wakeups on oversubscribed/smaller runs
+    // - cache-line-isolated shared atomics eliminate false sharing
+    // - pause-count adaptive spin (no steady_clock in hot spin loop; short spin on SMT oversubscription)
+    // - per-worker condvars + parked bitmask avoid spurious wakeups
     // - open-gate CAS lets late workers skip already-drained work-stealing layers cleanly
     class Pool {
     public:
         // starts the worker threads
         explicit Pool(int threads, std::function<void()> init = {})
             : m_T(std::max(1, threads)), m_init(std::move(init)), m_cvs(static_cast<size_t>(std::max(1, threads))) {
+            unsigned const hw = std::thread::hardware_concurrency();
+            int const targetUs = (hw >= 2 && static_cast<unsigned>(m_T) > hw / 2) ? 100 : 350;
+            constexpr uint32_t kProbe = 4096u;
+            auto const t0 = std::chrono::steady_clock::now();
+            for (uint32_t i = 0; i < kProbe; ++i) cpuRelax();
+            auto const ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count();
+            double const perIterNs = ns > 0 ? (static_cast<double>(ns) / static_cast<double>(kProbe)) : 20.0;
+            double const want = (static_cast<double>(targetUs) * 1000.0) / std::max(1.0, perIterNs);
+            m_spinIters = static_cast<uint32_t>(std::clamp(want, 512.0, 200000.0));
             for (int worker = 1; worker < m_T; ++worker) m_workers.emplace_back([this, worker] { loop(worker); });
         }
 
@@ -1750,16 +1807,15 @@ namespace ap::sim::search_impl {
                 }
             }
             job(0);
-            uint64_t const closed = m_gate.fetch_and(~kOpenBit, std::memory_order_seq_cst);
+            uint64_t const closed = m_gate.fetch_and(~kOpenBit, std::memory_order_acq_rel);
             if ((closed & kActiveMask) != 0u) {
-                auto const waitStart = std::chrono::steady_clock::now();
-                for (uint32_t spin = 0; (m_gate.load(std::memory_order_acquire) & kActiveMask) != 0u; ++spin) {
+                uint32_t const limit = m_spinIters;
+                for (uint32_t spin = 0; spin < limit; ++spin) {
+                    if ((m_gate.load(std::memory_order_acquire) & kActiveMask) == 0u) break;
                     cpuRelax();
-                    if ((spin & 127u) == 127u &&
-                        std::chrono::steady_clock::now() - waitStart > std::chrono::microseconds(kSpinUs))
-                        break;
                 }
                 if ((m_gate.load(std::memory_order_acquire) & kActiveMask) != 0u) {
+                    auto const waitStart = std::chrono::steady_clock::now();
                     ++slowWaits;
                     m_mainWaiting.store(true, std::memory_order_seq_cst);
                     if ((m_gate.load(std::memory_order_seq_cst) & kActiveMask) != 0u) {
@@ -1767,8 +1823,8 @@ namespace ap::sim::search_impl {
                         m_done.wait(lock, [this] { return (m_gate.load(std::memory_order_acquire) & kActiveMask) == 0u; });
                     }
                     m_mainWaiting.store(false, std::memory_order_relaxed);
+                    waitSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - waitStart).count();
                 }
-                waitSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - waitStart).count();
             }
             m_fn = nullptr;
             m_ctx = nullptr;
@@ -1791,11 +1847,11 @@ namespace ap::sim::search_impl {
             uint64_t seen = 0;
             bool spinNext = false;
             uint64_t const myBit = worker < 64 ? (1ull << worker) : 0ull;
+            uint32_t const limit = m_spinIters;
             while (true) {
                 bool got = false;
                 if (spinNext) {
-                    auto const spinStart = std::chrono::steady_clock::now();
-                    for (uint32_t spin = 0;; ++spin) {
+                    for (uint32_t spin = 0; spin < limit; ++spin) {
                         if (m_quit.load(std::memory_order_acquire)) return;
                         uint64_t const s = m_gate.load(std::memory_order_acquire);
                         if ((s >> kGenShift) != seen) {
@@ -1803,9 +1859,6 @@ namespace ap::sim::search_impl {
                             break;
                         }
                         cpuRelax();
-                        if ((spin & 127u) == 127u &&
-                            std::chrono::steady_clock::now() - spinStart > std::chrono::microseconds(kSpinUs))
-                            break;
                     }
                 }
                 if (!got) {
@@ -1852,18 +1905,19 @@ namespace ap::sim::search_impl {
             }
         }
         int m_T;
+        uint32_t m_spinIters = 2048u;
         std::function<void()> m_init;
         std::vector<std::thread> m_workers;
         std::mutex m_mx;
         std::vector<std::condition_variable> m_cvs;
         std::condition_variable m_done;
-        void (*m_fn)(void*, int) = nullptr;
+        alignas(64) void (*m_fn)(void*, int) = nullptr;
         void* m_ctx = nullptr;
         uint64_t m_gen = 0;
-        std::atomic<uint64_t> m_gate{0};
-        std::atomic<uint64_t> m_parkedMask{0};
-        std::atomic<bool> m_mainWaiting{false};
-        std::atomic<bool> m_quit{false};
+        alignas(64) std::atomic<uint64_t> m_gate{0};
+        alignas(64) std::atomic<uint64_t> m_parkedMask{0};
+        alignas(64) std::atomic<bool> m_mainWaiting{false};
+        alignas(64) std::atomic<bool> m_quit{false};
     };
 
     struct SoftState {
@@ -2265,7 +2319,7 @@ namespace ap::sim::search_impl {
         long nodesPrev;
         std::vector<TrigLocalCtx> localCtx;
         std::vector<std::vector<size_t>> part;
-        std::vector<std::atomic<size_t>> partCursor;
+        std::vector<PaddedCursor> partCursor;
         std::atomic<long> simulated{0};
         long debtTickMark;
         std::vector<std::vector<std::pair<int32_t, uint8_t>>> history;

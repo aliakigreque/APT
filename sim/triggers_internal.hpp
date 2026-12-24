@@ -171,6 +171,7 @@ namespace ap::sim::trigger_impl {
     struct RemapOverride {
         int idx = -1;
         Obj const* obj = nullptr;
+        ObjTrig const* trig = nullptr;
         RemapKeys const* parentKeys = nullptr;
     };
 
@@ -181,6 +182,20 @@ namespace ap::sim::trigger_impl {
         if (idx == tl_remap.idx) [[unlikely]]
             return *tl_remap.obj;
         return g.world->objs[static_cast<size_t>(idx)];
+    }
+
+    // trigger parameters of object idx, or its remapped copy while it's being triggered
+    inline ObjTrig const& trigAt(Game const& g, int idx) {
+        if (idx == tl_remap.idx && tl_remap.trig) [[unlikely]]
+            return *tl_remap.trig;
+        return g.world->trigOf(g.world->objs[static_cast<size_t>(idx)]);
+    }
+
+    // trigger parameters of o, honoring the active remap override when o is tl_remap.obj
+    inline ObjTrig const& trigOfObj(Game const& g, Obj const& o) {
+        if (&o == tl_remap.obj && tl_remap.trig) [[unlikely]]
+            return *tl_remap.trig;
+        return g.world->trigOf(o);
     }
 
     // time stamp of the current step, m_commandIndex of the game
@@ -223,7 +238,7 @@ namespace ap::sim::trigger_impl {
         y = o.posY;
         TrigHeavy const& heavy = g.trig.r();
         size_t const wordCount = heavy.M().movedGroups.size();
-        for (short gr : o.groups) {
+        for (short gr : g.world->groupsOf(o)) {
             size_t const word = static_cast<size_t>(static_cast<unsigned short>(gr)) >> 6;
             if (gr < 0 || word >= wordCount || !((heavy.M().movedGroups[word] >> (gr & 63)) & 1u)) continue;
             if (auto* off = offFind(g, gr)) {
@@ -238,9 +253,9 @@ namespace ap::sim::trigger_impl {
         x = o.posX;
         y = o.posY;
         int last = -1;
-        for (short gr : o.groups)
+        for (short gr : g.world->groupsOf(o))
             if (auto* off = offFind(g, gr)) last = std::max(last, off->stamp);
-        for (short gr : o.groups)
+        for (short gr : g.world->groupsOf(o))
             if (auto* off = offFind(g, gr)) {
                 bool const movedLast = off->stamp == last;
                 if (!o.lockX) x += movedLast ? off->px : off->x;
@@ -252,7 +267,7 @@ namespace ap::sim::trigger_impl {
     inline void groupStartPos(Game const& g, Obj const& o, double& x, double& y) {
         x = o.posX;
         y = o.posY;
-        for (short gr : o.groups)
+        for (short gr : g.world->groupsOf(o))
             if (auto* off = offFind(g, gr)) {
                 bool const moved = off->stamp == tickStamp(g);
                 if (!o.lockX) x += moved ? off->px : off->x;
@@ -374,7 +389,7 @@ namespace ap::sim::trigger_impl {
         GroupOff old;
     };
 
-    struct Journal {
+    struct Journal : RefHdr {
         std::vector<JOp> ops;
         std::vector<JTerm> terms;
         std::vector<FollowYCmd> fy;
@@ -382,6 +397,21 @@ namespace ap::sim::trigger_impl {
         std::vector<UndoE> undo;
         std::vector<DMove> dm;
         std::vector<DRotA> dr;
+        void assignClone(Journal const& o) { *this = o; }
+        void resetForCreate() {
+            ops.clear();
+            terms.clear();
+            fy.clear();
+            advKeys.clear();
+            undo.clear();
+            dm.clear();
+            dr.clear();
+        }
+        void onRecycle() noexcept {}
+        bool oversized() const noexcept {
+            return ops.capacity() > 1024 || terms.capacity() > 1024 || fy.capacity() > 256 ||
+                   advKeys.capacity() > 512 || undo.capacity() > 1024 || dm.capacity() > 512 || dr.capacity() > 512;
+        }
     };
 
     inline thread_local std::vector<std::pair<double, double>> tl_dmVal;
@@ -557,7 +587,7 @@ namespace ap::sim::trigger_impl {
 
     // computes the angle of a rotate target
     template <class Pos, class Rot>
-    float rotateTargetAngleWith(Obj const& trig, int center, int target, int aim, int mnx, int mny, int mxx, int mxy,
+    float rotateTargetAngleWith(Obj const& trigObj, ObjTrig const& trig, int center, int target, int aim, int mnx, int mny, int mxx, int mxy,
                                 Pos&& pos, Rot&& rot) {
         Point const centerPos = pos(center);
         Point aimPos = pos(aim);
@@ -576,7 +606,7 @@ namespace ap::sim::trigger_impl {
         }
         float wanted = 0.f;
         if (center != aim) {
-            if (!trig.tf(Obj::TF_UseMoveTarget))
+            if (!trigObj.tf(Obj::TF_UseMoveTarget))
                 wanted = rot(aim);
             else {
                 if (mnx != kRefNone) {
@@ -604,7 +634,7 @@ namespace ap::sim::trigger_impl {
         return wrapAngle((wanted - current) + trig.rotOffset, 180.f);
     }
 
-    float rotateTargetAngle(Game& g, Obj const& trig, int center, int target, int aim, int mnx, int mny, int mxx,
+    float rotateTargetAngle(Game& g, Obj const& trigObj, ObjTrig const& trig, int center, int target, int aim, int mnx, int mny, int mxx,
                             int mxy);
 
     void triggerDynamicRotateCommand(Game& g, int idx, Obj const& o);
@@ -966,21 +996,38 @@ namespace ap::sim::trigger_impl {
     }
 
     struct MemoEntry {
-        uint64_t key;
-        std::shared_ptr<TrigHeavy> h;
-        std::shared_ptr<TrigDyn> d;
+        uint64_t key = 0;
+        RefPtr<TrigHeavy> h;
+        RefPtr<TrigDyn> d;
         std::vector<FollowYCmd> fy;
         unsigned itemDelta = 0;
         std::vector<uint64_t> spawned;
-        std::shared_ptr<Journal const> jr;
+        RefPtr<Journal> jr;
         std::vector<std::pair<uint64_t, bool>> spTests;
         bool fyMode = false;
         std::vector<std::pair<int, ObjDyn>> dynW;
         uint64_t baseKey = 0;
-        std::shared_ptr<TrigDyn> dynB;
+        RefPtr<TrigDyn> dynB;
         void const* excl = nullptr;
         std::vector<AreaRead> areaReads;
         unsigned spawnRepeats = 0;
+        void resetSlot() {
+            key = 0;
+            h.reset();
+            d.reset();
+            fy.clear();
+            itemDelta = 0;
+            spawned.clear();
+            jr.reset();
+            spTests.clear();
+            fyMode = false;
+            dynW.clear();
+            baseKey = 0;
+            dynB.reset();
+            excl = nullptr;
+            areaReads.clear();
+            spawnRepeats = 0;
+        }
     };
 
     inline thread_local std::vector<uint64_t> tl_spBefore;
@@ -1004,12 +1051,14 @@ namespace ap::sim::trigger_impl {
     }
 
     inline thread_local std::vector<MemoEntry> tl_memo;
+    inline thread_local size_t tl_memoLen = 0;
 
     inline thread_local std::vector<uint64_t> tl_memoKeys;
 
-    inline thread_local std::shared_ptr<Journal const> tl_commitJr;
+    inline thread_local RefPtr<Journal> tl_commitJr;
 
     inline thread_local std::vector<MemoEntry> tl_memo2;
+    inline thread_local size_t tl_memo2Len = 0;
 
     inline thread_local std::vector<uint64_t> tl_memo2Keys;
 
@@ -1028,7 +1077,7 @@ namespace ap::sim::trigger_impl {
     inline thread_local long tl_dbg[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
     struct MemoIndex {
-        static constexpr int kBits = 13;
+        static constexpr int kBits = 11;
         static constexpr size_t kSize = 1u << kBits;
         int head[kSize];
         int tail[kSize];
@@ -1126,14 +1175,47 @@ namespace ap::sim::trigger_impl {
 
     inline thread_local MemoIndex tl_memo2Idx;
 
-    // clears the memo of this thread on a new tick or world
+    inline thread_local unsigned tl_memoEpoch = 0;
+    inline thread_local unsigned tl_memoTrimEpoch = 0;
+
+    inline std::atomic<unsigned> g_memoEpoch{1};
+
+    // clears the memo of this thread on a new tick, world, or search epoch (reusing slot vector capacities)
     inline void memoTick(Game const& g) {
+        unsigned const epoch = g_memoEpoch.load(std::memory_order_relaxed);
+        if (tl_memoTrimEpoch != epoch) {
+            tl_memoTrimEpoch = epoch;
+            for (size_t i = 0; i < tl_memoLen; ++i) tl_memo[i].resetSlot();
+            for (size_t i = 0; i < tl_memo2Len; ++i) tl_memo2[i].resetSlot();
+            tl_memo.clear();
+            tl_memo2.clear();
+            tl_memoLen = 0;
+            tl_memo2Len = 0;
+            tl_memoKeys.clear();
+            tl_memo2Keys.clear();
+            tl_memoIdx.clear();
+            tl_memo2Idx.clear();
+            tl_memoLevels = 0;
+            tl_memoTick = g.tick;
+            tl_memoWorld = g.world;
+            RefTraits<TrigHeavy>::trimEpoch(32);
+            RefTraits<TrigDyn>::trimEpoch(32);
+            RefTraits<TrigMotion>::trimEpoch(32);
+            RefTraits<TrigPv>::trimEpoch(16);
+            RefTraits<AreaLists>::trimEpoch(16);
+            RefTraits<ChunkMap<int, ObjDyn, 32, 16>::Chunk>::trimEpoch(32);
+            RefTraits<Journal>::trimEpoch(32);
+            RefTraits<TrigMotion::CellVec>::trimEpoch(64);
+            return;
+        }
         if (tl_memoTick != g.tick || tl_memoWorld != g.world) {
             tl_memoTick = g.tick;
             tl_memoWorld = g.world;
-            tl_memo.clear();
+            for (size_t i = 0; i < tl_memoLen; ++i) tl_memo[i].resetSlot();
+            for (size_t i = 0; i < tl_memo2Len; ++i) tl_memo2[i].resetSlot();
+            tl_memoLen = 0;
+            tl_memo2Len = 0;
             tl_memoKeys.clear();
-            tl_memo2.clear();
             tl_memo2Keys.clear();
             tl_memoIdx.clear();
             tl_memo2Idx.clear();
@@ -1251,9 +1333,7 @@ namespace ap::sim::trigger_impl {
 
     inline thread_local int tl_mBypass = 0;
 
-    inline thread_local unsigned tl_memoEpoch = 0;
-
-    inline std::atomic<unsigned> g_memoEpoch{1};
+    // (tl_memoEpoch / g_memoEpoch declared above memoTick)
 
     // true if the memo should be used for this computation
     inline bool memoOn() {
@@ -1307,23 +1387,28 @@ namespace ap::sim::trigger_impl {
         return entry;
     }
 
-    inline thread_local std::shared_ptr<TrigDyn> tl_dBefore;
+    inline thread_local RefPtr<TrigDyn> tl_dBefore;
 
     inline thread_local long tl_commitFail[4] = {0, 0, 0, 0};
 
     // stores the result of the computation just done, keyed by its observed dyn dependency
     inline void memoCommit(uint64_t key, TrigState const& trig, uint64_t keysBefore,
-                            std::shared_ptr<TrigDyn> const& fullBefore, std::vector<FollowYCmd> const* fy = nullptr,
+                            RefPtr<TrigDyn> const& fullBefore, std::vector<FollowYCmd> const* fy = nullptr,
                             bool motionOnly = false) {
         tl_spRec = false;
         tl_spSelfOn = false;
         if (trig.spawnAbuse) return;
-        size_t const cap = 8192u;
-        if (tl_memo.size() + tl_memo2.size() >= cap) {
+        size_t const cap = 2048u;
+        if (tl_memoLen + tl_memo2Len >= cap) {
             ++tl_commitFail[0];
             return;
         }
-        MemoEntry entry;
+        if (tl_dynDep >= 2 && !fullBefore) return;
+        auto& vec = (tl_dynDep >= 2) ? tl_memo2 : tl_memo;
+        size_t& len = (tl_dynDep >= 2) ? tl_memo2Len : tl_memoLen;
+        if (len == vec.size()) vec.emplace_back();
+        MemoEntry& entry = vec[len];
+        entry.resetSlot();
         if (tl_fyExcl) {
             if (tl_fyHit) {
                 ++tl_commitFail[1];
@@ -1338,6 +1423,15 @@ namespace ap::sim::trigger_impl {
                 ++tl_commitFail[2];
                 return;
             }
+        }
+        if (trig.spawnedThisTick.size() != tl_spBefore.size()) {
+            for (uint64_t gr : trig.spawnedThisTick.items) {
+                if (!std::binary_search(tl_spBefore.begin(), tl_spBefore.end(), gr)) entry.spawned.push_back(gr);
+            }
+        }
+        if (motionOnly && !entry.spawned.empty()) {
+            entry.resetSlot();
+            return;
         }
         entry.h = trig.h;
         entry.jr = tl_commitJr;
@@ -1365,26 +1459,19 @@ namespace ap::sim::trigger_impl {
             if (!entry.fyMode) entry.d = trig.d;
         }
         if (fy) entry.fy = *fy;
-        if (trig.spawnedThisTick.size() != tl_spBefore.size()) {
-            for (uint64_t gr : trig.spawnedThisTick.items) {
-                if (!std::binary_search(tl_spBefore.begin(), tl_spBefore.end(), gr)) entry.spawned.push_back(gr);
-            }
-        }
-        if (motionOnly && !entry.spawned.empty()) return;
         if (tl_dynDep == 1)
             tl_memoLevels |= 1;
         else if (tl_dynDep >= 2)
             tl_memoLevels |= 2;
         if (tl_dynDep >= 2) {
-            if (!entry.dynB) return;
             tl_memo2Idx.add(entry.key, static_cast<int>(tl_memo2Keys.size()));
             tl_memo2Keys.push_back(entry.key);
-            tl_memo2.push_back(std::move(entry));
+            ++len;
             return;
         }
         tl_memoIdx.add(entry.key, static_cast<int>(tl_memoKeys.size()));
         tl_memoKeys.push_back(entry.key);
-        tl_memo.push_back(std::move(entry));
+        ++len;
     }
 
     uint64_t motionHashOf(TrigMotion const& motion);
@@ -1400,10 +1487,10 @@ namespace ap::sim::trigger_impl {
     uint64_t motionHash(TrigHeavy const& heavy, bool withOff);
 
     struct MoSwap {
-        std::shared_ptr<TrigHeavy> from;
+        RefPtr<TrigHeavy> from;
         TrigMotion const* mo;
         bool any;
-        std::shared_ptr<TrigHeavy> to;
+        RefPtr<TrigHeavy> to;
     };
 
     inline thread_local std::vector<MoSwap> tl_moSwap;
@@ -1434,7 +1521,7 @@ namespace ap::sim::trigger_impl {
                 }
             }
             if (!done) {
-                std::shared_ptr<TrigHeavy> from = trig.h.use_count() > 1 ? trig.h : nullptr;
+                RefPtr<TrigHeavy> from = trig.h.use_count() > 1 ? trig.h : RefPtr<TrigHeavy>{};
                 TrigHeavy& heavy = trig.wm();
                 heavy.mo = entry->h->mo;
                 heavy.anyMotion = any;

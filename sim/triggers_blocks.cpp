@@ -217,7 +217,7 @@ namespace ap::sim {
             cache.dOff.resize(dynCount);
             for (size_t k = 0; k < dynCount; ++k) {
                 int const blockIdx = w.dynamicBlocks[k];
-                if (!w.collisionItem(objAt(g, blockIdx).itemID)) {
+                if (!w.collisionItem(trigAt(g, blockIdx).itemID)) {
                     cache.dOff[k] = 1;
                     continue;
                 }
@@ -241,7 +241,7 @@ namespace ap::sim {
                     if (r.w > cache.dMaxW) cache.dMaxW = r.w;
                 }
                 if (cache.dSweep) {
-                    auto itemOf = [&](uint32_t j) { return objAt(g, w.dynamicBlocks[j]).itemID; };
+                    auto itemOf = [&](uint32_t j) { return trigAt(g, w.dynamicBlocks[j]).itemID; };
                     auto const& rects = cache.dRect;
                     auto less = [&](uint32_t a, uint32_t b) {
                         int const itemA = itemOf(a);
@@ -356,11 +356,11 @@ namespace ap::sim {
             }
         };
         auto fullBlock = [&](size_t k, int mode, size_t pos) {
-            if (dOff[k] || !w.collisionItem(objAt(g, w.dynamicBlocks[k]).itemID)) return;
+            if (dOff[k] || !w.collisionItem(trigAt(g, w.dynamicBlocks[k]).itemID)) return;
             int const blockIdx = w.dynamicBlocks[k];
-            int const blockItem = objAt(g, blockIdx).itemID;
+            int const blockItem = trigAt(g, blockIdx).itemID;
             auto pairOk = [&](int other) {
-                int const otherItem = objAt(g, other).itemID;
+                int const otherItem = trigAt(g, other).itemID;
                 return w.collisionItem(otherItem) && otherItem < 10002 && blockItem < 10002 && w.collisionPairListened(blockItem, otherItem) && !alreadyCollided(g, blockItem, otherItem);
             };
             Rect const blockRect = dRect[k];
@@ -418,15 +418,15 @@ namespace ap::sim {
                 cache.a.clear();
                 cache.b.clear();
                 for (size_t k = 0; k < dynCount; ++k) {
-                    if (dOff[k] || !w.collisionItem(objAt(g, w.dynamicBlocks[k]).itemID)) continue;
+                    if (dOff[k] || !w.collisionItem(trigAt(g, w.dynamicBlocks[k]).itemID)) continue;
                     int const blockIdx = w.dynamicBlocks[k];
                     Obj const& blockObj = objAt(g, blockIdx);
-                    int const blockItem = blockObj.itemID;
+                    int const blockItem = trigOfObj(g, blockObj).itemID;
                     Rect const blockRect = dRect[k];
                     BlkPass::Blk entry{static_cast<uint32_t>(k), static_cast<uint32_t>(cache.a.size()), 0, 0, 0};
                     enumOthers(k, blockRect, [&](int other, int ord) {
                         Obj const& otherObj = objAt(g, other);
-                        int const otherItem = otherObj.itemID;
+                        int const otherItem = trigOfObj(g, otherObj).itemID;
                         if (!(w.collisionItem(otherItem) && otherItem < 10002 && blockItem < 10002 && w.collisionPairListened(blockItem, otherItem)))
                             return;
                         GObj otherG = g.obj(other);
@@ -461,7 +461,7 @@ namespace ap::sim {
                     } else {
                         for (size_t j = 0; j < dynCount; ++j) {
                             if (j == k || dOff[j] || !overlap(dRect[j], blockRect)) continue;
-                            int const otherItem = objAt(g, w.dynamicBlocks[j]).itemID;
+                            int const otherItem = trigAt(g, w.dynamicBlocks[j]).itemID;
                             if (!(w.collisionItem(otherItem) && otherItem < 10002 && blockItem < 10002 && w.collisionPairListened(blockItem, otherItem)))
                                 continue;
                             cache.b.push_back(BlkPass::EB{static_cast<uint32_t>(j), otherItem, 0, 0, 0});
@@ -474,7 +474,7 @@ namespace ap::sim {
                         OBB const& otherObb = cache.obb[pair.j];
                         pair.pass = (blockObb.overlaps1Way(otherObb) && otherObb.overlaps1Way(blockObb)) ? 1 : 0;
                         pair.uidEq = otherObj.uid == blockObj.uid ? 1 : 0;
-                        pair.ok = (blockItem < 10002 && otherObj.itemID < 10002 && w.collisionPairListened(blockItem, otherObj.itemID)) ? 1 : 0;
+                        pair.ok = (blockItem < 10002 && trigOfObj(g, otherObj).itemID < 10002 && w.collisionPairListened(blockItem, trigOfObj(g, otherObj).itemID)) ? 1 : 0;
                     }
                     entry.bE = static_cast<uint32_t>(cache.b.size());
                     if (entry.aE > entry.aB || entry.bE > entry.bB) cache.blocks.push_back(entry);
@@ -521,7 +521,7 @@ namespace ap::sim {
             for (auto const& blk : cache.blocks) {
                 size_t const k = blk.k;
                 int const blockIdx = w.dynamicBlocks[k];
-                int const blockItem = objAt(g, blockIdx).itemID;
+                int const blockItem = trigAt(g, blockIdx).itemID;
                 bool stop = false;
                 for (uint32_t q = blk.aB; q < blk.aE; ++q) {
                     auto const& pair = cache.a[q];
@@ -557,7 +557,7 @@ namespace ap::sim {
                         auto const& pair = cache.b[q];
                         if (skipped(pair.item)) continue;
                         if (pair.ok && !pair.uidEq && pair.pass && !g.obj(w.dynamicBlocks[pair.j]).disabled() &&
-                            live(blockItem, objAt(g, w.dynamicBlocks[pair.j]).itemID)) {
+                            live(blockItem, trigAt(g, w.dynamicBlocks[pair.j]).itemID)) {
                             dCand.clear();
                             for (uint32_t r = blk.bB; r < blk.bE; ++r) {
                                 if (!skipped(cache.b[r].item)) dCand.push_back(cache.b[r].j);
@@ -573,7 +573,7 @@ namespace ap::sim {
                         ++candPos;
                         if (!pair.ok || pair.uidEq || !pair.pass) continue;
                         if (g.obj(w.dynamicBlocks[pair.j]).disabled()) continue;
-                        objectsCollided(g, blockItem, objAt(g, w.dynamicBlocks[pair.j]).itemID);
+                        objectsCollided(g, blockItem, trigAt(g, w.dynamicBlocks[pair.j]).itemID);
                     }
                 } else {
                     for (uint32_t q = blk.bB; q < blk.bE; ++q) {
@@ -618,8 +618,8 @@ namespace ap::sim {
                                           p.spriteHeightScale * 30.f * p.scaleY, -p.rotation * 0.017453292f);
             Rect const playerRect = playerObb.boundingRect();
             candidates(playerRect, w.blockMovPlayer[pIndex], [&](int other) {
-                if (!w.collisionPairListened(item, objAt(g, other).itemID) ||
-                    alreadyCollided(g, item, objAt(g, other).itemID))
+                if (!w.collisionPairListened(item, trigAt(g, other).itemID) ||
+                    alreadyCollided(g, item, trigAt(g, other).itemID))
                     return;
                 GObj otherG = g.obj(other);
                 if (otherG.disabled()) return;
@@ -628,7 +628,7 @@ namespace ap::sim {
                     return;
                 OBB const otherObb = objectObb(otherG);
                 if (!playerObb.overlaps1Way(otherObb) || !otherObb.overlaps1Way(playerObb)) return;
-                objectsCollided(g, item, objAt(g, other).itemID);
+                objectsCollided(g, item, trigAt(g, other).itemID);
             });
         }
         if (g.isDualMode && !g.p1.isDead && !g.p2.isDead && w.collisionPairListened(10000, 10001) &&
@@ -682,7 +682,7 @@ namespace ap::sim {
         bool const memoActive = memoOn();
         uint64_t key = 0;
         uint64_t keysBefore = 0;
-        std::shared_ptr<TrigDyn> fullBefore;
+        RefPtr<TrigDyn> fullBefore;
         if (memoActive) {
             key = mix64(mix64(mix64(trigHeavyHash(T.r()), bits64(side ? py : px)), static_cast<uint64_t>(static_cast<uint32_t>(startChannel)) | (side ? 1ull << 40 : 0) | (startReversed ? 1ull << 41 : 0)),
                         0x7707ull);
@@ -794,7 +794,7 @@ namespace ap::sim {
         }
         for (int idx : outs) {
             Obj const& o = g.world->objs[static_cast<size_t>(idx)];
-            if (o.centerGroup > 0) spawnGroupLayer(g, o.centerGroup, false, 0.0, o.uid, o.controlID, nullptr);
+            if (trigOfObj(g, o).centerGroup > 0) spawnGroupLayer(g, trigOfObj(g, o).centerGroup, false, 0.0, o.uid, trigOfObj(g, o).controlID, nullptr);
         }
     }
 

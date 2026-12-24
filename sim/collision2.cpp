@@ -165,7 +165,7 @@ namespace ap::sim {
         }
 
         struct ListGroups {
-            std::vector<short> groups;
+            FlexVec<short, 16> groups;
         };
         struct LGSlot {
             uint64_t key = 0;
@@ -203,12 +203,12 @@ namespace ap::sim {
                         HotObj const& ho = world.hotObjs[static_cast<size_t>(idx)];
                         if ((ho.flags & (HF_MayHaveDyn | HF_AreaTarget)) != 0) continue;
                         Obj const& o = world.objs[static_cast<size_t>(idx)];
-                        for (short group : o.groups) {
+                        for (short group : world.groupsOf(o)) {
                             if (group >= 0) s.val.groups.push_back(group);
                         }
                     }
                     std::sort(s.val.groups.begin(), s.val.groups.end());
-                    s.val.groups.erase(std::unique(s.val.groups.begin(), s.val.groups.end()), s.val.groups.end());
+                    s.val.groups.n = static_cast<int>(std::unique(s.val.groups.begin(), s.val.groups.end()) - s.val.groups.begin());
                     ++tl_lgCount;
                     return s.val;
                 }
@@ -221,12 +221,12 @@ namespace ap::sim {
                 HotObj const& ho = world.hotObjs[static_cast<size_t>(idx)];
                 if ((ho.flags & (HF_MayHaveDyn | HF_AreaTarget)) != 0) continue;
                 Obj const& o = world.objs[static_cast<size_t>(idx)];
-                for (short group : o.groups) {
+                for (short group : world.groupsOf(o)) {
                     if (group >= 0) scratch.groups.push_back(group);
                 }
             }
             std::sort(scratch.groups.begin(), scratch.groups.end());
-            scratch.groups.erase(std::unique(scratch.groups.begin(), scratch.groups.end()), scratch.groups.end());
+            scratch.groups.n = static_cast<int>(std::unique(scratch.groups.begin(), scratch.groups.end()) - scratch.groups.begin());
             return scratch;
         }
 
@@ -339,7 +339,8 @@ namespace ap::sim {
             angle = ((flipY ? 180.f : 0.f) + (90.f - object.nodeRotX())) * 0.017453292f;
         else
             angle = static_cast<float>(static_cast<double>(std::atan2(dy, dx)) + (flipY ? 0.0 : 3.141592653589793));
-        float magnitude = o.force;
+        ObjTrig const& ot = object.g->world->trigOf(o);
+        float magnitude = ot.force;
         if (o.forceRange) {
             float factor = 0.f;
             if (!o.forceRelative) {
@@ -351,7 +352,7 @@ namespace ap::sim {
                 if (dist < radius) factor = 1.f - dist / radius;
             }
             factor = std::clamp(factor, 0.f, 1.f);
-            magnitude = o.forceMin + (o.forceMax - o.forceMin) * factor;
+            magnitude = ot.forceMin + (ot.forceMax - ot.forceMin) * factor;
         }
         return Point{gcos(angle) * magnitude, gsin(angle) * magnitude};
     }
@@ -1232,7 +1233,7 @@ namespace ap::sim {
                 } else if (id == 0x815 || id == 0xe3d) {
                     player.stateForce = 2;
                     bool skip = false;
-                    int const key = object.o->forceKey;
+                    int const key = g.world->trigOf(*object.o).forceKey;
                     if (key > 0) {
                         for (int i = 0; i < player.nForceKeys; ++i) {
                             if (player.forceKeys[i] == key) {
@@ -1775,7 +1776,7 @@ namespace ap::sim {
                 g.tickGap = std::min(g.tickGap, rectGap(innerBox, box));
                 if (player.isDart) g.hazGap = std::min(g.hazGap, rectGap(playerBox, box));
             }
-            if (stick && !o.o->groups.empty()) {
+            if (stick && o.o->grpLen > 0) {
                 Point const last = o.lastPosition();
                 Point const real = o.getRealPosition();
                 if (last.x != real.x || last.y != real.y) {

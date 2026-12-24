@@ -1268,7 +1268,7 @@ namespace ap::sim {
                 struct AnimMemo {
                     int stamp = -1;
                     WKey w;
-                    std::vector<std::pair<std::pair<uint64_t, uint64_t>, std::shared_ptr<TrigHeavy>>> e;
+                    std::vector<std::pair<std::pair<uint64_t, uint64_t>, RefPtr<TrigHeavy>>> e;
                     KeySlotTable<8> idx;
                 };
                 static thread_local AnimMemo am;
@@ -1312,7 +1312,7 @@ namespace ap::sim {
                     struct AreasAnimMemo {
                         int stamp = -1;
                         WKey w;
-                        std::vector<std::tuple<uint64_t, uint64_t, std::shared_ptr<AreaLists>>> e;
+                        std::vector<std::tuple<uint64_t, uint64_t, RefPtr<AreaLists>>> e;
                         KeySlotTable<8> idx;
                     };
                     static thread_local AreasAnimMemo aam;
@@ -1607,7 +1607,7 @@ namespace ap::sim {
                     for (size_t i = 0; i < wordCount; ++i) {
                         for (uint64_t bits = sharedBits[i]; bits; bits &= bits - 1) {
                             int const idx = static_cast<int>(i * 64 + static_cast<size_t>(__builtin_ctzll(bits)));
-                            for (short group : w->objs[static_cast<size_t>(idx)].groups) {
+                            for (short group : w->groupsOf(w->objs[static_cast<size_t>(idx)])) {
                                 if (group >= 0) info->sGroups.push_back(group);
                             }
                         }
@@ -1621,7 +1621,7 @@ namespace ap::sim {
                             if (center < 0) continue;
                             int const centerIdx = w->mainObjectOf(center);
                             if (centerIdx >= 0) {
-                                for (short group : w->objs[static_cast<size_t>(centerIdx)].groups) {
+                                for (short group : w->groupsOf(w->objs[static_cast<size_t>(centerIdx)])) {
                                     if (group >= 0) info->sGroups.push_back(group);
                                 }
                             }
@@ -1680,7 +1680,7 @@ namespace ap::sim {
                     std::sort(info->oObjs.begin(), info->oObjs.end());
                     info->oObjs.erase(std::unique(info->oObjs.begin(), info->oObjs.end()), info->oObjs.end());
                     for (int idx : info->oObjs)
-                        for (short group : w->objs[static_cast<size_t>(idx)].groups)
+                        for (short group : w->groupsOf(w->objs[static_cast<size_t>(idx)]))
                             if (group >= 0) info->oGroups.push_back(group);
                     std::sort(info->oGroups.begin(), info->oGroups.end());
                     info->oGroups.erase(std::unique(info->oGroups.begin(), info->oGroups.end()), info->oGroups.end());

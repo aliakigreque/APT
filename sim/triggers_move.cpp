@@ -51,7 +51,7 @@ namespace ap::sim {
                 bool computed;
                 uint64_t mkey;
                 uint64_t keysBefore;
-                std::shared_ptr<TrigDyn> fullBefore;
+                RefPtr<TrigDyn> fullBefore;
                 // how far the player moved this step, for the moves locked to the player (zero after a death or a big jump)
                 Flow measurePlayerMove();
                 // which commands lock to the player or the camera, and which follow or advanced follow the player
@@ -523,7 +523,7 @@ namespace ap::sim {
             }
             DRotA a{};
             a.trig = e.trig;
-            a.easing = trigObj.dynEasing < 1 ? 1 : trigObj.dynEasing;
+            a.easing = trigOfObj(g, trigObj).dynEasing < 1 ? 1 : trigOfObj(g, trigObj).dynEasing;
             for (int k = 0; k < 7; ++k) {
                 a.ref[k] = refs[k];
                 a.own[k] = refs[k] != kRefNone && isPO(g, refs[k]);
@@ -829,7 +829,8 @@ namespace ap::sim {
                         continue;
                     }
                     Obj const& trigObj = objAt(g, e.trig);
-                    float const dur = trigObj.duration;
+                    ObjTrig const& trigP = trigAt(g, e.trig);
+                    float const dur = trigP.duration;
                     float const left = dur - e.elapsed;
                     DynR r{e.target, e.center, 0.f, false, false};
                     if ((left <= 0.f && dur != -1.f && !e.first) || e.stop || e.pause) {
@@ -849,8 +850,8 @@ namespace ap::sim {
                         e.first = 0;
                     r.dr = deferAngle(e, trigObj);
                     if (r.dr < 0) {
-                        float const angle = rotateTargetAngle(g, trigObj, e.c, e.t, e.a, e.mnx, e.mny, e.mxx, e.mxy);
-                        int const easing = trigObj.dynEasing < 1 ? 1 : trigObj.dynEasing;
+                        float const angle = rotateTargetAngle(g, trigObj, trigP, e.c, e.t, e.a, e.mnx, e.mny, e.mxx, e.mxy);
+                        int const easing = trigP.dynEasing < 1 ? 1 : trigP.dynEasing;
                         r.rot = angle / static_cast<float>(easing);
                     }
                     dynRs.push_back(r);
@@ -860,7 +861,7 @@ namespace ap::sim {
             T->wm();
             for (auto const& e : T->r().M().drots) {
                 if (e.kind != 1) continue;
-                int const targetGroup = objAt(g, e.trig).targetGroup;
+                int const targetGroup = trigAt(g, e.trig).targetGroup;
                 for (auto& p : pending)
                     if (p.group == targetGroup) p.refused = true;
             }
@@ -988,7 +989,8 @@ namespace ap::sim {
                             continue;
                         }
                         Obj const& trigObj = objAt(g, e.trig);
-                        float const dur = trigObj.duration;
+                        ObjTrig const& trigP = trigAt(g, e.trig);
+                        float const dur = trigP.duration;
                         float elapsed = e.elapsed;
                         float const prev = e.prevD;
                         float const left = dur - elapsed;
@@ -1013,7 +1015,7 @@ namespace ap::sim {
                             e.first = 0;
                         float const t = dur <= 0.f ? 1.f : elapsed / dur;
                         float const ePrev = e.eased;
-                        float eased = easedValue(t, trigObj.easing, trigObj.easingRate);
+                        float eased = easedValue(t, trigP.easing, trigP.easingRate);
                         if (eased == 1.f && dt < left)
                             eased = eased + ((1.f < e.eased || e.eased == 1.f) ? -0.0001f : 0.0001f);
                         e.eased = eased;
@@ -1021,7 +1023,7 @@ namespace ap::sim {
                         float f = rem == 0.f ? 0.f : (eased * dur - prev) / rem;
                         if (dur <= 0.f) f = 1.f;
                         bool const dir = trigObj.tf(Obj::TF_DirSnap);
-                        float const k = dir ? (dur <= 0.f ? 1.f : rem / dur) * trigObj.dirDistance : 0.f;
+                        float const k = dir ? (dur <= 0.f ? 1.f : rem / dur) * trigP.dirDistance : 0.f;
                         (void)ePrev;
                         Pending* pn = nullptr;
                         for (auto& p : pending) {
@@ -1600,7 +1602,7 @@ namespace ap::sim {
                         if (g.rotOvN && g.rotOvFind(ref)) r -= 90.f;
                         return r;
                     };
-                    float const angle = rotateTargetAngleWith(objAt(g, a.trig), a.ref[0], a.ref[1], a.ref[2], a.ref[3],
+                    float const angle = rotateTargetAngleWith(objAt(g, a.trig), trigAt(g, a.trig), a.ref[0], a.ref[1], a.ref[2], a.ref[3],
                                                             a.ref[4], a.ref[5], a.ref[6], pos, rot);
                     tl_drVal[static_cast<size_t>(o.t0)] = angle / static_cast<float>(a.easing);
                     break;
@@ -1762,11 +1764,11 @@ namespace ap::sim {
             }
             Game fullSnap;
             bool const savedFullH = hasKf || T.h.use_count() > 1;
-            std::shared_ptr<TrigHeavy> snapH;
-            std::shared_ptr<TrigMotion> snapMo;
+            RefPtr<TrigHeavy> snapH;
+            RefPtr<TrigMotion> snapMo;
             bool snapAnyMotion = false;
-            std::shared_ptr<TrigDyn> snapD;
-            std::shared_ptr<TrigPv> snapPv;
+            RefPtr<TrigDyn> snapD;
+            RefPtr<TrigPv> snapPv;
             std::vector<uint64_t> snapSpawned;
             unsigned snapSpawnRepeats = 0;
             bool snapSpawnAbuse = false;
@@ -1791,9 +1793,9 @@ namespace ap::sim {
                 snapPlayerDy = T.playerDy;
                 snapItemChanges = g.itemChanges;
             }
-            auto jr = std::make_shared<Journal>();
+            auto jr = RefPtr<Journal>::create();
             uint64_t const keysBefore = dynKeysHash(T.rd());
-            std::shared_ptr<TrigDyn> const fullBefore = T.d;
+            RefPtr<TrigDyn> const fullBefore = T.d;
             tl_dynDep = 0;
             tl_itemDelta = 0;
             tl_sideEffect = false;

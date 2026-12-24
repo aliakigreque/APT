@@ -283,12 +283,13 @@ namespace ap::sim {
         p.wasTeleported = true;
         ++p.tpCount;
         int const id = object.o->id;
-        GObj target = object.o->tpOrange ? g.objByUid(object.o->tpOrange) : GObj{};
-        float yOffset = object.o->tpYOffset;
+        ObjTrig const& ot = g.world->trigOf(*object.o);
+        GObj target = ot.tpOrange ? g.objByUid(ot.tpOrange) : GObj{};
+        float yOffset = ot.tpYOffset;
         if (target) yOffset = target.o->startY - object.o->startY;
         bool teleported = false;
-        if (!target && object.o->targetGroup > 0) {
-            auto const& group = g.world->allOfGroup(object.o->targetGroup);
+        if (!target && ot.targetGroup > 0) {
+            auto const& group = g.world->allOfGroup(ot.targetGroup);
             if (group.size() == 1)
                 target = g.obj(group[0]);
             else if (group.size() > 1 && g.world->tpRngKnown) {
@@ -342,7 +343,7 @@ namespace ap::sim {
                 teleported = true;
             }
         }
-        int const gravity = object.o->tpGravity;
+        int const gravity = ot.tpGravity;
         if (0 < gravity) {
             bool flip = false;
             bool apply = true;
@@ -393,9 +394,9 @@ namespace ap::sim {
                 vx = rotatedX;
                 vy = rotatedY;
             }
-            float const redirectMod = object.o->tpRedirectMod;
-            float const redirectMin = object.o->tpRedirectMin;
-            float const redirectMax = object.o->tpRedirectMax;
+            float const redirectMod = ot.tpRedirectMod;
+            float const redirectMin = ot.tpRedirectMin;
+            float const redirectMax = ot.tpRedirectMax;
             vx *= redirectMod;
             vy *= redirectMod;
             float const length = std::sqrt(vx * vx + vy * vy);
@@ -417,7 +418,7 @@ namespace ap::sim {
             p.isAccelerating = true;
             p.yVelocity = static_cast<double>(vy);
         } else if (object.o->tpStaticForce) {
-            float const staticForce = object.o->tpStaticForceV;
+            float const staticForce = ot.tpStaticForceV;
             bool const add = object.o->tpStaticForceAdd;
             if (staticForce == 0.f && !add) {
                 p.isAccelerating = false;
@@ -513,9 +514,11 @@ namespace ap::sim {
 
     // camera settings of a portal / camera mode trigger (free mode, grid snap, easing, padding)
     void applyCameraMode(Game& g, GObj object) {
-        if (!object || object.o->cls != 1 || !(object.o->camFlags & 4)) return;
-        g.isFreeMode = (object.o->camFlags & 1) != 0;
-        g.disableCameraGridSnap = (object.o->camFlags & 2) != 0;
+        if (!object || object.o->cls != 1) return;
+        int const camFlags = g.world ? g.world->trigOf(*object.o).camFlags : 0;
+        if (!(camFlags & 4)) return;
+        g.isFreeMode = (camFlags & 1) != 0;
+        g.disableCameraGridSnap = (camFlags & 2) != 0;
         if (object.o->id != ObjId::CameraModeTrigger && g.world)
             if (ExtProps const* props = g.world->extOf(*object.o); props && props->num(112) != 0.0) {
                 float easing = static_cast<float>(props->num(113));
@@ -1131,8 +1134,9 @@ namespace ap::sim {
                         memcmp(&refDyn[k].second, &sharedDyn[k].second, sizeof(ObjDyn))) {
                         ++diffCount;
                         Obj const& o = g.world->objs[static_cast<size_t>(refDyn[k].first)];
+                        auto const oGrps = g.world->groupsOf(o);
                         std::fprintf(stderr, "obj uid %d id %d (grp %d) : ref (%.6f, %.6f last %.4f,%.4f st %d) shared (%.6f, %.6f last %.4f,%.4f st %d)\n",
-                                    o.uid, o.id, o.groups.empty() ? -1 : o.groups[0], refDyn[k].second.x,
+                                    o.uid, o.id, oGrps.empty() ? -1 : oGrps[0], refDyn[k].second.x,
                                     refDyn[k].second.y, refDyn[k].second.lastX, refDyn[k].second.lastY,
                                     refDyn[k].second.stamp, sharedDyn[k].second.x, sharedDyn[k].second.y,
                                     sharedDyn[k].second.lastX, sharedDyn[k].second.lastY, sharedDyn[k].second.stamp);

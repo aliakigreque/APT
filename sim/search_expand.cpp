@@ -25,11 +25,19 @@ namespace ap::sim {
         for (int src = 0; src < nThreads; ++src) {
             int const srcWorker = (worker + src) % nThreads;
             auto const& srcList = part[static_cast<size_t>(srcWorker)];
-            auto& cursor = partCursor[static_cast<size_t>(srcWorker)];
+            auto& cursor = partCursor[static_cast<size_t>(srcWorker)].v;
+            size_t const srcN = srcList.size();
             for (;;) {
-                size_t const chunkBegin = cursor.fetch_add(chunk, std::memory_order_relaxed);
-                if (chunkBegin >= srcList.size()) break;
-                size_t const chunkEnd = std::min(srcList.size(), chunkBegin + chunk);
+                size_t const peek = cursor.load(std::memory_order_relaxed);
+                if (peek >= srcN) break;
+                size_t const rem = srcN - peek;
+                size_t const step = (nWorkers <= 1) ? chunk
+                                  : (rem > static_cast<size_t>(nWorkers) * 64) ? std::min<size_t>(chunk, 16)
+                                  : (rem > static_cast<size_t>(nWorkers) * 16) ? std::min<size_t>(chunk, 4)
+                                                                               : size_t{1};
+                size_t const chunkBegin = cursor.fetch_add(step, std::memory_order_relaxed);
+                if (chunkBegin >= srcN) break;
+                size_t const chunkEnd = std::min(srcN, chunkBegin + step);
                 nDone += static_cast<long>(chunkEnd - chunkBegin);
                 for (size_t k = chunkBegin; k < chunkEnd; ++k) {
                     expandNode(wk, srcList[k]);
@@ -423,7 +431,7 @@ namespace ap::sim {
             if (!state || !state->activated) continue;
             Obj const& o = c.game->world->objs[static_cast<size_t>(choiceObjs[k].second)];
             int const mode = o.ringSpawnOnly ? 2 : (o.tf(Obj::TF_ActivateGroup) ? 1 : 0);
-            c.cSpan.choiceSig += KeyHash::splitmix(static_cast<uint64_t>(o.targetGroup) * 4u + static_cast<uint64_t>(mode));
+            c.cSpan.choiceSig += KeyHash::splitmix(static_cast<uint64_t>(c.game->world->trigOf(o).targetGroup) * 4u + static_cast<uint64_t>(mode));
             c.cSpan.choiceTick = c.game->tick;
         }
         if (!c.game->isPlatformer && !c.inEndZone && c.game->trig.on)
@@ -552,12 +560,13 @@ namespace ap::sim {
                 for (size_t k = 0; k < goal.acts.size() && !ok; ++k) {
                     Obj const& counter = pn.parentGame->world->objs[static_cast<size_t>(goal.acts[k])];
                     if (trigGroupDisabled(*c.game, counter)) continue;
-                    int const value = trigItemValue(*c.game, std::clamp(counter.itemID, 0, 9999));
+                    ObjTrig const& ct = pn.parentGame->world->trigOf(counter);
+                    int const value = trigItemValue(*c.game, std::clamp(ct.itemID, 0, 9999));
                     bool satisfied;
                     if (counter.id == ObjId::CountTrigger)
-                        satisfied = counter.count >= 0 ? value >= counter.count : value <= counter.count;
+                        satisfied = ct.count >= 0 ? value >= ct.count : value <= ct.count;
                     else
-                        satisfied = counter.compare == 0   ? value == counter.count : counter.compare == 1 ? value > counter.count : value < counter.count;
+                        satisfied = ct.compare == 0   ? value == ct.count : ct.compare == 1 ? value > ct.count : value < ct.count;
                     if (satisfied) ok = true;
                 }
                 if (!ok) {
@@ -618,7 +627,9 @@ namespace ap::sim {
                 std::fprintf(stderr, "[hold] tick %d : the held lineage dies (uid %d) x=%.1f y=%.1f\n", tick,
                             c.game->killerUid, c.game->p1.x, c.game->p1.y);
             killersOf[static_cast<size_t>(wk.worker)].push_back(c.game->killerUid);
-            if (c.cOwner == wk.worker)
+            if (c.game == pn.parentGame)
+                arenas[c.cOwner].releaseDeferred(wk.worker, c.game);
+            else if (c.cOwner == wk.worker)
                 wk.arena.release(c.game);
             else
                 arenas[c.cOwner].releaseFrom(wk.worker, c.game);
@@ -926,10 +937,7 @@ namespace ap::sim {
                     same.trigSig = computeTrigSig(*same.g);
                     same.trigSigOk = true;
                 }
-                if (c.child->owner == wk.worker)
-                    wk.arena.release(c.child->g);
-                else
-                    arenas[c.child->owner].releaseFrom(wk.worker, c.child->g);
+                arenas[c.child->owner].releaseDeferred(wk.worker, c.child->g);
                 wk.out.pop_back();
                 merged = true;
                 break;

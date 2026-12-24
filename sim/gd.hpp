@@ -213,7 +213,12 @@ namespace ap::sim {
                                           static_cast<uint64_t>(s.activatedByPlayer1 ? 2u : 0u) |
                                           static_cast<uint64_t>(s.activatedByPlayer2 ? 4u : 0u) |
                                           static_cast<uint64_t>(s.destroyed ? 8u : 0u);
-                    h ^= (static_cast<uint64_t>(static_cast<uint32_t>(e.first)) | (bits << 32)) * 0x9e3779b97f4a7c15ull;
+                    uint64_t const key = (world && e.first >= 0 && static_cast<size_t>(e.first) < world->hotObjs.size())
+                                                 ? static_cast<uint64_t>(static_cast<uint32_t>(world->hotObjs[static_cast<size_t>(e.first)].uid))
+                                                 : (world && e.first >= 0 && static_cast<size_t>(e.first) < world->objs.size())
+                                                           ? static_cast<uint64_t>(static_cast<uint32_t>(world->objs[static_cast<size_t>(e.first)].uid))
+                                                           : static_cast<uint64_t>(static_cast<uint32_t>(e.first));
+                    h ^= (key | (bits << 32)) * 0x9e3779b97f4a7c15ull;
                 }
                 objStateHashVal = h;
                 objStateHashValid = true;

@@ -207,17 +207,19 @@ namespace ap::sim {
             {
                 std::vector<char> carriedGroups(static_cast<size_t>(w.maxGroup) + 2, 0);
                 bool any = false;
-                for (auto const& o : w.objs)
+                for (auto const& o : w.objs) {
+                    int const tg = w.trigOf(o).targetGroup;
                     if (o.cls == 1 && o.id == ObjId::MoveTrigger && (o.tf(Obj::TF_LockPX) || o.tf(Obj::TF_LockCX)) &&
-                        o.targetGroup > 0 && o.targetGroup <= w.maxGroup) {
-                        carriedGroups[static_cast<size_t>(o.targetGroup)] = 1;
+                        tg > 0 && tg <= w.maxGroup) {
+                        carriedGroups[static_cast<size_t>(tg)] = 1;
                         any = true;
                     }
+                }
                 if (any)
                     for (auto const& o : w.objs) {
                         if (!collidable(o)) continue;
                         bool carried = false;
-                        for (short group : o.groups) {
+                        for (short group : w.groupsOf(o)) {
                             if (group > 0 && group <= w.maxGroup && carriedGroups[static_cast<size_t>(group)]) {
                                 carried = true;
                                 break;
