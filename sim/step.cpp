@@ -596,6 +596,7 @@ namespace ap::sim {
             g.p1.isDead = true;
             g.p2.isDead = true;
         }
+        if (g.trig.on && !g.trig.r().deaths.empty()) trigOnDeath(g);
     }
 
     // press / release a button, sent to p2 too in dual unless a dual touch trigger takes it

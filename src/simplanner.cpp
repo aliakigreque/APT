@@ -99,16 +99,20 @@ namespace ap {
     }
 
     // turns one byte per tick (bit 0 player 1, bit 1 player 2) into press and release toggles
-    static void appendToggles(Macro& macro, std::vector<uint8_t> const& inputs) {
+    static void appendToggleList(std::vector<Toggle>& dst, std::vector<uint8_t> const& inputs) {
         uint8_t previous = 0;
         for (size_t i = 0; i < inputs.size(); ++i) {
             uint8_t const buttons = inputs[i] & 3;
             if ((buttons ^ previous) & 1)
-                macro.toggles.push_back(Toggle{static_cast<int>(i), (buttons & 1) != 0, false});
+                dst.push_back(Toggle{static_cast<int>(i), (buttons & 1) != 0, false});
             if ((buttons ^ previous) & 2)
-                macro.toggles.push_back(Toggle{static_cast<int>(i), (buttons & 2) != 0, true});
+                dst.push_back(Toggle{static_cast<int>(i), (buttons & 2) != 0, true});
             previous = buttons;
         }
+    }
+
+    static void appendToggles(Macro& macro, std::vector<uint8_t> const& inputs) {
+        appendToggleList(macro.toggles, inputs);
     }
 
     // returns the single planner
@@ -665,7 +669,7 @@ namespace ap {
                             menuResult.why);
             }
         }
-        m_offlineResult = sim::searchPath(g, options, &m_cancel, progress);
+        m_offlineResult = sim::solveWithDeathGimmick(g, options, &m_cancel, progress);
         if (!m_offlineResult.success && !m_cancel.load()) diagnose();
         m_threadDone = true;
     }
@@ -1349,13 +1353,22 @@ namespace ap {
             }
             m_macroTicks = static_cast<int>(result.inputs.size());
             appendToggles(m_macro, result.inputs);
+            if (result.hasSetup) {
+                m_macro.hasSetupAttempt = true;
+                m_macro.setupTicks = static_cast<int>(result.setupInputs.size());
+                appendToggleList(m_macro.setupToggles, result.setupInputs);
+            }
             if (result.success) {
                 m_phase = Phase::OfflineDone;
                 Log::printf(
                         "search finished: {} ({:.2f} s, {} ticks simulated, {} presses, max layer {}, {} widenings, {} "
-                        "threads in use)",
+                        "threads in use, {} attempt(s))",
                         result.why, result.stats.seconds, result.stats.ticksSimulated, result.presses,
-                        result.stats.maxLayer, result.stats.widenings, result.stats.threadsUsed);
+                        result.stats.maxLayer, result.stats.widenings, result.stats.threadsUsed, result.attempts);
+                if (result.hasSetup) {
+                    Log::printf("death-gimmick setup: {} ticks before reset into main attempt.",
+                                result.setupInputs.size());
+                }
                 if (result.menuDone) {
                     setStatus(
                             fmt::format("Auto Pathing Tool: settings menu - this plan sets the settings and ends in "

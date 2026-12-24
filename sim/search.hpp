@@ -95,6 +95,8 @@ namespace ap::sim {
         bool floorReserve = false;
         double tps = 240.0;
         bool centerClicks = false;
+        bool twoPhaseDeath = true;
+        CarryOverState carryOver;
         std::function<void(std::vector<uint8_t> const& prefix)> onPrefix;
         std::function<void()> threadInit;
     };
@@ -132,6 +134,32 @@ namespace ap::sim {
         bool fromStart = false;
         bool menuDone = false;
         std::vector<std::pair<int, int>> persistAfter;
+        bool hasSetup = false;
+        int attempts = 1;
+        std::vector<uint8_t> setupInputs;
+        CarryOverState carryOver;
+    };
+
+    struct DeathGimmickInfo {
+        bool hasOnDeath = false;
+        bool hasPersistent = false;
+        bool hasDeathPersistentChain = false;
+        bool hasGate = false;
+        std::vector<int> onDeathUids;
+        std::vector<int> persistItemIds;
+        std::vector<int> persistTimerIds;
+        std::vector<int> deathWrittenItems;
+        std::vector<int> deathWrittenTimers;
+        std::vector<int> gatedItems;
+        std::vector<int> gatedTimers;
+    };
+
+    struct DeathSetupCandidate {
+        std::vector<uint8_t> inputs;
+        CarryOverState carryOver;
+        int deathTick = 0;
+        int killerUid = 0;
+        bool writesGated = false;
     };
 
     bool menuViolation(Game const& g);
@@ -140,5 +168,14 @@ namespace ap::sim {
     std::vector<std::pair<int, int>> persistAfterOf(Game const& g);
 
     SearchResult searchPath(Game const& start, SearchOptions const& opt, std::atomic<bool> const* cancel = nullptr, std::function<void(int, int)> const& progress = {});
+    DeathGimmickInfo detectDeathGimmick(World const& w);
+    std::vector<DeathSetupCandidate> findDeathSetupStates(
+            Game const& start, DeathGimmickInfo const& info, SearchOptions const& opt,
+            int maxCandidates = 4, std::atomic<bool> const* cancel = nullptr,
+            std::function<void(int, int)> const& progress = {});
+    SearchResult solveWithDeathGimmick(
+            Game const& start, SearchOptions const& opt,
+            std::atomic<bool> const* cancel = nullptr,
+            std::function<void(int, int)> const& progress = {});
 
 }

@@ -341,8 +341,15 @@ namespace ap {
         saveFlags(pl);
         dismissPause(pl);
         seedRng(kSeed);
+        m_setupPhase = false;
         pl->resetLevel();
-        setScript(&m_playMacro.toggles);
+        if (m_playMacro.hasSetupAttempt) {
+            m_setupPhase = true;
+            setScript(&m_playMacro.setupToggles);
+            Log::printf("macro playback: playing setup attempt ({} ticks) before main attempt.", m_playMacro.setupTicks);
+        } else {
+            setScript(&m_playMacro.toggles);
+        }
     }
 
     // swaps the played macro, the script position follows the current tick
@@ -373,6 +380,7 @@ namespace ap {
     void Engine::stopPlayback() {
         if (!m_playing) return;
         m_playing = false;
+        m_setupPhase = false;
         if (!m_active) {
             m_script = nullptr;
             restoreFlags(m_layer);
@@ -521,6 +529,12 @@ namespace ap {
         m_stepCounter = 0;
         m_curStep = 0;
         pl->m_queuedButtons.clear();
+        if (m_playing && m_setupPhase) {
+            m_setupPhase = false;
+            setScript(&m_playMacro.toggles);
+            Log::print("macro playback: setup attempt ended; starting main attempt.");
+            return;
+        }
         resyncScript();
     }
 

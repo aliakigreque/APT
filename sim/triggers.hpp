@@ -209,6 +209,17 @@ namespace ap::sim {
         TouchAction();
     };
 
+    struct DeathAction {
+        int group;
+        int uid;
+        int control;
+        bool activate;
+        bool stopped;
+        bool paused;
+        RemapKeys keys;
+        DeathAction();
+    };
+
     struct Tween {
         float from;
         float to;
@@ -592,6 +603,7 @@ namespace ap::sim {
         std::vector<CountAction> counts;
         std::vector<CollisionAction> collisions;
         std::vector<TouchAction> touches;
+        std::vector<DeathAction> deaths;
         FlatMap<int, int> items;
         int spawnCursor = 0;
         FlatMap<int, int> spawnCursors;
@@ -642,6 +654,7 @@ namespace ap::sim {
               counts(o.counts),
               collisions(o.collisions),
               touches(o.touches),
+              deaths(o.deaths),
               items(o.items),
               spawnCursor(o.spawnCursor),
               spawnCursors(o.spawnCursors),
@@ -680,6 +693,7 @@ namespace ap::sim {
                 counts = o.counts;
                 collisions = o.collisions;
                 touches = o.touches;
+                deaths = o.deaths;
                 items = o.items;
                 spawnCursor = o.spawnCursor;
                 spawnCursors = o.spawnCursors;
@@ -721,6 +735,7 @@ namespace ap::sim {
             counts.clear();
             collisions.clear();
             touches.clear();
+            deaths.clear();
             items.clear();
             spawnCursor = 0;
             spawnCursors.clear();
@@ -756,7 +771,8 @@ namespace ap::sim {
         }
         bool oversized() const noexcept {
             return spawnQueue.capacity() > 4096 || counts.capacity() > 4096 || timers.capacity() > 4096 ||
-                   timeEvents.capacity() > 4096 || offBits.capacity() > 1024 || actBits.capacity() > 1024;
+                   timeEvents.capacity() > 4096 || offBits.capacity() > 1024 || actBits.capacity() > 1024 ||
+                   deaths.capacity() > 1024;
         }
     };
 
@@ -1059,6 +1075,11 @@ namespace ap::sim {
     void trigPlayerTouched(Game& g, Player& p, int idx);
     void trigCustomRing(Game& g, Player& p, int idx);
     void trigGameEvent(Game& g, int event, int extra = 0, int playerId = 0);
+    void trigOnDeath(Game& g);
+    void trigSettleDeath(Game& g, double maxDelaySec = 1.0);
+    CarryOverState captureCarryOver(Game const& g, bool settleSpawns = true);
+    void applyCarryOverToGame(Game& g, CarryOverState const& co);
+    void resetGameWithCarryOver(Game& g, CarryOverState const& co);
     extern thread_local Game* g_evGame;
 
     struct EventGameScope {

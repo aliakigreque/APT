@@ -31,6 +31,9 @@ namespace ap {
     class Macro {
     public:
         std::vector<Toggle> toggles;
+        std::vector<Toggle> setupToggles;
+        int setupTicks = 0;
+        bool hasSetupAttempt = false;
         double tps = 240.0;
         uint32_t seed = 0;
         bool hasSeed = false;
@@ -38,11 +41,14 @@ namespace ap {
         // removes every toggle
         void clear() {
             toggles.clear();
+            setupToggles.clear();
+            setupTicks = 0;
+            hasSetupAttempt = false;
             seed = 0;
             hasSeed = false;
         }
         // true if the macro has no toggle
-        bool empty() const { return toggles.empty(); }
+        bool empty() const { return toggles.empty() && !hasSetupAttempt; }
         size_t inputCount() const;
 
         void append(Input input);

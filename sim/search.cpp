@@ -686,8 +686,464 @@ namespace ap::sim {
     }
 
     SearchResult searchPath(Game const& start, SearchOptions const& opt, std::atomic<bool> const* cancel, std::function<void(int, int)> const& progress) {
+        if (opt.carryOver.valid) {
+            Game carryStart = start;
+            resetGameWithCarryOver(carryStart, opt.carryOver);
+            SearchOptions cleanOpt = opt;
+            cleanOpt.carryOver = CarryOverState{};
+            SearchRun run(carryStart, cleanOpt, cancel, progress);
+            return run.run();
+        }
         SearchRun run(start, opt, cancel, progress);
         return run.run();
+    }
+
+    namespace {
+        void sortUnique(std::vector<int>& v) {
+            std::sort(v.begin(), v.end());
+            v.erase(std::unique(v.begin(), v.end()), v.end());
+        }
+
+        bool containsInt(std::vector<int> const& v, int x) {
+            return std::binary_search(v.begin(), v.end(), x);
+        }
+
+        void addClamped(std::vector<int>& v, int id) {
+            if (id < 0 || id > 9999) return;
+            v.push_back(id);
+        }
+
+        bool isTargetOnDeathUid(DeathGimmickInfo const& info, int uid) {
+            return std::find(info.onDeathUids.begin(), info.onDeathUids.end(), uid) != info.onDeathUids.end();
+        }
+
+        int valueInItems(std::vector<std::pair<int, int>> const& items, int id) {
+            for (auto const& e : items)
+                if (e.first == id) return e.second;
+            return 0;
+        }
+
+        PersistTimerState const* findInTimers(std::vector<PersistTimerState> const& timers, int id) {
+            for (auto const& t : timers)
+                if (t.id == id) return &t;
+            return nullptr;
+        }
+
+        bool writesAnyGated(DeathGimmickInfo const& info, CarryOverState const& initial, CarryOverState const& next) {
+            for (int id : info.gatedItems) {
+                if (valueInItems(initial.items, id) != valueInItems(next.items, id)) return true;
+            }
+            for (int id : info.gatedTimers) {
+                auto const* a = findInTimers(initial.timers, id);
+                auto const* b = findInTimers(next.timers, id);
+                if (static_cast<bool>(a) != static_cast<bool>(b) || (a && b && !(*a == *b))) return true;
+            }
+            return false;
+        }
+
+        uint64_t setupStateKey(Game const& g, int btn, float quantY, float quantV) {
+            uint64_t h = 0x9e3779b97f4a7c15ull;
+            auto mix = [&](uint64_t v) {
+                v += 0x9e3779b97f4a7c15ull;
+                v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ull;
+                v = (v ^ (v >> 27)) * 0x94d049bb133111ebull;
+                h ^= v ^ (v >> 31);
+                h *= 0x100000001b3ull;
+            };
+            float const qy = quantY > 0.f ? quantY : 4.f;
+            float const qv = quantV > 0.f ? quantV : 1.f;
+            mix(static_cast<uint64_t>(std::llround(g.p1.y / qy)));
+            mix(static_cast<uint64_t>(std::llround(g.p1.yVelocity / qv)));
+            uint64_t flags = static_cast<uint64_t>(btn & 3);
+            if (g.p1.isUpsideDown) flags |= 1u << 2;
+            if (g.p1.isOnGround) flags |= 1u << 3;
+            if (g.p1.isShip) flags |= 1u << 4;
+            if (g.p1.isBall) flags |= 1u << 5;
+            if (g.p1.isBird) flags |= 1u << 6;
+            if (g.p1.isDart) flags |= 1u << 7;
+            if (g.p1.isRobot) flags |= 1u << 8;
+            if (g.p1.isSpider) flags |= 1u << 9;
+            if (g.p1.isSwing) flags |= 1u << 10;
+            if (g.p1.isGoingLeft) flags |= 1u << 11;
+            if (g.p1.isDashing) flags |= 1u << 12;
+            if (g.isDualMode) flags |= 1u << 13;
+            mix(flags);
+            if (g.isDualMode) {
+                mix(static_cast<uint64_t>(std::llround(g.p2.y / qy)));
+                mix(static_cast<uint64_t>(std::llround(g.p2.yVelocity / qv)));
+            }
+            if (g.trig.on && g.trig.h) {
+                mix(trigHeavyHash(g.trig.r()));
+                if (g.trig.d) mix(trigDynHash(*g.trig.d));
+            }
+            return h;
+        }
+    }
+
+    // inspects OnDeath (1812), ItemPersist (3641), and downstream group/item references to detect death-gimmick chains
+    DeathGimmickInfo detectDeathGimmick(World const& w) {
+        DeathGimmickInfo info;
+        std::vector<int> groupQueue;
+        std::vector<uint8_t> visitedGroup(static_cast<size_t>(std::max(1, w.maxGroup + 1)), 0);
+        auto enqueueGroup = [&](int gr) {
+            if (gr <= 0 || gr >= static_cast<int>(visitedGroup.size())) return;
+            if (visitedGroup[static_cast<size_t>(gr)]) return;
+            visitedGroup[static_cast<size_t>(gr)] = 1;
+            groupQueue.push_back(gr);
+        };
+
+        for (auto const& e : w.persistentItems) addClamped(info.persistItemIds, e.first);
+        for (auto const& e : w.persistentTimers) addClamped(info.persistTimerIds, e.first);
+        for (auto const& ts : w.carryTimers) addClamped(info.persistTimerIds, ts.id);
+
+        for (auto const& o : w.objs) {
+            if (o.cls != 1) continue;
+            if (o.id == 1812) {
+                info.onDeathUids.push_back(o.uid);
+                if (o.tf(Obj::TF_ActivateGroup)) enqueueGroup(w.trigOf(o).targetGroup);
+            } else if (o.id == ObjId::PersistentItemTrigger && o.ext >= 0) {
+                if (w.prop(o, 491, 0.0) != 0.0) {
+                    int const id = w.trigOf(o).itemID;
+                    if (w.prop(o, 494, 0.0) != 0.0)
+                        addClamped(info.persistTimerIds, id);
+                    else
+                        addClamped(info.persistItemIds, id);
+                }
+            }
+        }
+        sortUnique(info.onDeathUids);
+        sortUnique(info.persistItemIds);
+        sortUnique(info.persistTimerIds);
+
+        std::vector<int> writtenItems;
+        std::vector<int> writtenTimers;
+        for (size_t qi = 0; qi < groupQueue.size(); ++qi) {
+            int const gr = groupQueue[qi];
+            for (int idx : w.allOfGroup(gr)) {
+                Obj const& o = w.objs[static_cast<size_t>(idx)];
+                if (o.cls != 1) continue;
+                ObjTrig const& ot = w.trigOf(o);
+                if (o.id == 1817) {
+                    addClamped(writtenItems, ot.itemID);
+                } else if (o.id == 3619 && o.ext >= 0) {
+                    int const targetMode = static_cast<int>(w.prop(o, 478, 1.0));
+                    if (targetMode <= 1)
+                        addClamped(writtenItems, ot.targetGroup);
+                    else if (targetMode == 2)
+                        addClamped(writtenTimers, ot.targetGroup);
+                } else if (o.id == ObjId::TimeTrigger && o.ext >= 0) {
+                    addClamped(writtenTimers, ot.itemID);
+                    enqueueGroup(ot.targetGroup);
+                } else if (o.id == 1268 || o.id == 3604 || o.id == 3609 || o.id == ObjId::TimeEventTrigger ||
+                           o.id == 3640) {
+                    enqueueGroup(ot.targetGroup);
+                } else if ((o.id == 1049 || o.id == 1611 || o.id == 1811 || o.id == 1815) &&
+                           o.tf(Obj::TF_ActivateGroup)) {
+                    enqueueGroup(ot.targetGroup);
+                } else if (o.id == 3620) {
+                    enqueueGroup(ot.targetGroup);
+                    enqueueGroup(ot.centerGroup);
+                } else if (o.id == 3607 && o.ext >= 0) {
+                    if (auto const* ext = w.extOf(o)) {
+                        if (std::vector<double> const* list = ext->list(435)) {
+                            for (size_t k = 0; k + 1 < list->size(); k += 2)
+                                enqueueGroup(static_cast<int>((*list)[k]));
+                        }
+                    }
+                }
+            }
+        }
+        sortUnique(writtenItems);
+        sortUnique(writtenTimers);
+
+        for (int id : writtenItems)
+            if (containsInt(info.persistItemIds, id)) info.deathWrittenItems.push_back(id);
+        for (int id : writtenTimers)
+            if (containsInt(info.persistTimerIds, id)) info.deathWrittenTimers.push_back(id);
+
+        if (!info.deathWrittenItems.empty() || !info.deathWrittenTimers.empty()) {
+            for (auto const& o : w.objs) {
+                if (o.cls != 1) continue;
+                ObjTrig const& ot = w.trigOf(o);
+                if (o.id == 1611 || o.id == 1811) {
+                    if (containsInt(info.deathWrittenItems, ot.itemID)) info.gatedItems.push_back(ot.itemID);
+                } else if (o.id == 3620 && o.ext >= 0) {
+                    int const m1 = static_cast<int>(w.prop(o, 476, 1.0));
+                    int const m2 = static_cast<int>(w.prop(o, 477, 0.0));
+                    if (m1 <= 1 && containsInt(info.deathWrittenItems, ot.itemID)) info.gatedItems.push_back(ot.itemID);
+                    if (m1 == 2 && containsInt(info.deathWrittenTimers, ot.itemID)) info.gatedTimers.push_back(ot.itemID);
+                    if (m2 == 1 && containsInt(info.deathWrittenItems, ot.itemID2)) info.gatedItems.push_back(ot.itemID2);
+                    if (m2 == 2 && containsInt(info.deathWrittenTimers, ot.itemID2)) info.gatedTimers.push_back(ot.itemID2);
+                }
+            }
+            sortUnique(info.gatedItems);
+            sortUnique(info.gatedTimers);
+        }
+
+        info.hasOnDeath = !info.onDeathUids.empty();
+        info.hasPersistent = !info.persistItemIds.empty() || !info.persistTimerIds.empty();
+        info.hasDeathPersistentChain = !info.deathWrittenItems.empty() || !info.deathWrittenTimers.empty();
+        info.hasGate = !info.gatedItems.empty() || !info.gatedTimers.empty();
+        return info;
+    }
+
+    // bounded Phase 1 search collecting distinct post-death CarryOverStates that differ from the initial state
+    std::vector<DeathSetupCandidate> findDeathSetupStates(
+            Game const& start, DeathGimmickInfo const& info, SearchOptions const& opt,
+            int maxCandidates, std::atomic<bool> const* cancel,
+            std::function<void(int, int)> const& progress) {
+        std::vector<DeathSetupCandidate> candidates;
+        if (!start.world || maxCandidates <= 0) return candidates;
+        auto const t0 = std::chrono::steady_clock::now();
+        double const tps = (opt.tps == 240.0 && start.world->tps != 240.0) ? start.world->tps : (opt.tps > 0.0 ? opt.tps : 240.0);
+        double const budget = opt.timeLimit > 0.0 ? std::min(10.0, opt.timeLimit) : 10.0;
+        int const maxHorizon = opt.horizonTicks > 0 ? std::min(opt.horizonTicks, static_cast<int>(std::llround(tps * 25.0)))
+                                                    : static_cast<int>(std::llround(tps * 25.0));
+        CarryOverState const initialCarry = captureCarryOver(start, false);
+
+        auto elapsedSec = [&]() {
+            return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        };
+
+        auto recordDeath = [&](std::vector<uint8_t> const& inputs, Game const& deadGame) {
+            if (!deadGame.died || !deadGame.trig.on || !deadGame.trig.h) return;
+            CarryOverState co = captureCarryOver(deadGame, true);
+            if (co.sameValues(initialCarry)) return;
+            for (auto const& existing : candidates) {
+                if (existing.carryOver.sameValues(co)) return;
+            }
+            DeathSetupCandidate cand;
+            cand.inputs = inputs;
+            cand.carryOver = std::move(co);
+            cand.deathTick = deadGame.tick;
+            cand.killerUid = deadGame.killerUid;
+            cand.writesGated = writesAnyGated(info, initialCarry, cand.carryOver);
+            candidates.push_back(std::move(cand));
+        };
+
+        // Quick constant-input probes (handles immediate-death and hold-to-hit-trigger setups fast).
+        int const maxBtn = start.twoPlayerMode ? 4 : 2;
+        int const probeTicks = std::min(maxHorizon, static_cast<int>(std::llround(tps * 8.0)));
+        for (int b = 0; b < maxBtn && static_cast<int>(candidates.size()) < maxCandidates; ++b) {
+            if (cancel && cancel->load()) break;
+            Game probe = start;
+            std::vector<uint8_t> inputs;
+            inputs.reserve(static_cast<size_t>(probeTicks));
+            for (int t = 0; t < probeTicks && !probe.died && !probe.completed; ++t) {
+                stepTick(probe, static_cast<uint8_t>(b));
+                inputs.push_back(static_cast<uint8_t>(b));
+            }
+            if (probe.died) recordDeath(inputs, probe);
+        }
+
+        // Gather target touch/x positions for OnDeath triggers so the setup beam steers toward them.
+        struct TargetTrig {
+            float x = 0.f;
+            float y = 0.f;
+            bool touch = false;
+        };
+        std::vector<TargetTrig> targets;
+        for (auto const& o : start.world->objs) {
+            if (o.cls == 1 && o.id == 1812 && isTargetOnDeathUid(info, o.uid)) {
+                targets.push_back(TargetTrig{o.x, o.y, o.touchTriggered});
+            }
+        }
+
+        struct SetupNode {
+            int parent = -1;
+            uint8_t btn = 0;
+            uint8_t gap = 0;
+            Game g;
+            int score = 0;
+        };
+        std::vector<SetupNode> arena;
+        arena.reserve(16384);
+        arena.push_back(SetupNode{-1, 0, static_cast<uint8_t>(std::max(1, opt.minPressGap)), start, 0});
+        std::vector<int> frontier{0};
+        auto reconstruct = [&](int nodeIdx) {
+            std::vector<uint8_t> out;
+            for (int cur = nodeIdx; cur >= 0 && arena[static_cast<size_t>(cur)].parent >= 0;
+                 cur = arena[static_cast<size_t>(cur)].parent) {
+                out.push_back(arena[static_cast<size_t>(cur)].btn);
+            }
+            std::reverse(out.begin(), out.end());
+            return out;
+        };
+
+        auto scoreState = [&](Game const& g) -> int {
+            int s = 0;
+            bool hasArmed = false;
+            if (g.trig.on && g.trig.h) {
+                for (auto const& d : g.trig.r().deaths) {
+                    if (!d.stopped && !d.paused) {
+                        hasArmed = true;
+                        break;
+                    }
+                }
+            }
+            if (hasArmed) s += 100000;
+            CarryOverState cur = captureCarryOver(g, false);
+            if (!cur.sameValues(initialCarry)) s += 50000;
+            if (writesAnyGated(info, initialCarry, cur)) s += 100000;
+            float bestBonus = 0.f;
+            for (auto const& tgt : targets) {
+                if (tgt.x + 80.f < g.p1.x) continue;
+                float const dx = std::max(0.f, tgt.x - g.p1.x);
+                float const dy = tgt.touch ? std::fabs(tgt.y - g.p1.y) : 0.f;
+                float const b = 20000.f - dx * 2.f - dy * 20.f;
+                if (b > bestBonus) bestBonus = b;
+            }
+            s += static_cast<int>(bestBonus);
+            s += static_cast<int>(std::min(g.p1.x, 20000.f) * 0.25f);
+            return s;
+        };
+
+        int const beamW = std::clamp(opt.beamWidth, 64, 256);
+        int const minGap = std::clamp(opt.minPressGap, 1, 4);
+        bool haveGated = false;
+        for (auto const& c : candidates) haveGated = haveGated || c.writesGated;
+        double const softStopAfterGated = std::min(budget, 1.5);
+
+        for (int t = 0; t < maxHorizon && !frontier.empty() && static_cast<int>(candidates.size()) < maxCandidates; ++t) {
+            if (cancel && cancel->load()) break;
+            double const el = elapsedSec();
+            if (el >= budget || (haveGated && el >= softStopAfterGated)) break;
+            if (progress && (t % 256 == 0)) progress(t, static_cast<int>(frontier.size()));
+
+            std::vector<std::pair<uint64_t, int>> nextDedup;
+            std::unordered_map<uint64_t, size_t> seenPos;
+            seenPos.reserve(frontier.size() * 2 + 16);
+            std::vector<int> nextFrontier;
+            nextFrontier.reserve(static_cast<size_t>(beamW) * 2);
+
+            for (int parentIdx : frontier) {
+                SetupNode const parent = arena[static_cast<size_t>(parentIdx)];
+                for (int b = 0; b < maxBtn; ++b) {
+                    if (b != parent.btn && parent.gap < minGap) continue;
+                    Game child = parent.g;
+                    stepTick(child, static_cast<uint8_t>(b));
+                    if (child.died) {
+                        std::vector<uint8_t> inp = reconstruct(parentIdx);
+                        inp.push_back(static_cast<uint8_t>(b));
+                        size_t const prevSize = candidates.size();
+                        recordDeath(inp, child);
+                        if (candidates.size() > prevSize && candidates.back().writesGated) haveGated = true;
+                        continue;
+                    }
+                    if (child.completed) continue;
+                    uint64_t const key = setupStateKey(child, b, opt.quantY * 2.f, opt.quantV * 2.f);
+                    int const sc = scoreState(child);
+                    if (auto it = seenPos.find(key); it != seenPos.end()) {
+                        if (sc > nextDedup[it->second].second) {
+                            int const slot = static_cast<int>(it->second);
+                            nextDedup[it->second].second = sc;
+                            arena[static_cast<size_t>(nextFrontier[static_cast<size_t>(slot)])] =
+                                    SetupNode{parentIdx, static_cast<uint8_t>(b),
+                                              static_cast<uint8_t>(b == parent.btn ? std::min<int>(255, parent.gap + 1) : 1),
+                                              std::move(child), sc};
+                        }
+                        continue;
+                    }
+                    int const idx = static_cast<int>(arena.size());
+                    arena.push_back(SetupNode{parentIdx, static_cast<uint8_t>(b),
+                                              static_cast<uint8_t>(b == parent.btn ? std::min<int>(255, parent.gap + 1) : 1),
+                                              std::move(child), sc});
+                    seenPos.emplace(key, nextFrontier.size());
+                    nextDedup.emplace_back(key, sc);
+                    nextFrontier.push_back(idx);
+                }
+            }
+            if (static_cast<int>(nextFrontier.size()) > beamW) {
+                std::partial_sort(nextFrontier.begin(), nextFrontier.begin() + beamW, nextFrontier.end(),
+                                  [&](int a, int b) {
+                                      return arena[static_cast<size_t>(a)].score > arena[static_cast<size_t>(b)].score;
+                                  });
+                nextFrontier.resize(static_cast<size_t>(beamW));
+            }
+            frontier = std::move(nextFrontier);
+        }
+
+        std::sort(candidates.begin(), candidates.end(), [](DeathSetupCandidate const& a, DeathSetupCandidate const& b) {
+            if (a.writesGated != b.writesGated) return a.writesGated;
+            return a.deathTick < b.deathTick;
+        });
+        return candidates;
+    }
+
+    // runs direct Attempt 1 solve; on failure with a death-persistent gimmick chain, searches Phase 1 setup death(s) and solves Phase 2
+    SearchResult solveWithDeathGimmick(
+            Game const& start, SearchOptions const& opt,
+            std::atomic<bool> const* cancel,
+            std::function<void(int, int)> const& progress) {
+        if (opt.carryOver.valid || !opt.twoPhaseDeath || !start.world) {
+            return searchPath(start, opt, cancel, progress);
+        }
+        DeathGimmickInfo const info = detectDeathGimmick(*start.world);
+        if (!info.hasDeathPersistentChain) {
+            return searchPath(start, opt, cancel, progress);
+        }
+
+        auto const t0 = std::chrono::steady_clock::now();
+        auto elapsedSec = [&]() {
+            return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        };
+
+        SearchOptions a1Opt = opt;
+        if (opt.timeLimit > 0.0) a1Opt.timeLimit = std::max(1.0, opt.timeLimit * 0.65);
+        SearchResult direct = searchPath(start, a1Opt, cancel, progress);
+        if (direct.success || (cancel && cancel->load())) return direct;
+
+        double const remAfterA1 = opt.timeLimit > 0.0 ? std::max(1.0, opt.timeLimit - elapsedSec()) : 30.0;
+        SearchOptions p1Opt = opt;
+        p1Opt.timeLimit = std::min(10.0, remAfterA1 * 0.30);
+        auto candidates = findDeathSetupStates(start, info, p1Opt, 4, cancel, progress);
+        if (candidates.empty()) {
+            direct.why += " (death-gimmick: no changed carry-over death found)";
+            direct.stats.seconds = elapsedSec();
+            return direct;
+        }
+
+        CarryOverState const initialCarry = captureCarryOver(start, false);
+        long totalTicks = direct.stats.ticksSimulated;
+        size_t bestP2Ticks = 0;
+        int tried = 0;
+        for (size_t ci = 0; ci < candidates.size(); ++ci) {
+            if (cancel && cancel->load()) break;
+            auto const& cand = candidates[ci];
+            Game verify = start;
+            for (uint8_t b : cand.inputs) {
+                stepTick(verify, b);
+                if (verify.died || verify.completed) break;
+            }
+            if (!verify.died) continue;
+            CarryOverState const verified = captureCarryOver(verify, true);
+            if (verified.sameValues(initialCarry)) continue;
+            ++tried;
+
+            double const remNow = opt.timeLimit > 0.0 ? std::max(1.0, opt.timeLimit - elapsedSec()) : 30.0;
+            size_t const left = candidates.size() - ci;
+            SearchOptions p2Opt = opt;
+            p2Opt.carryOver = verified;
+            p2Opt.twoPhaseDeath = false;
+            if (opt.timeLimit > 0.0) p2Opt.timeLimit = std::max(1.0, remNow / static_cast<double>(left));
+            SearchResult p2 = searchPath(start, p2Opt, cancel, progress);
+            totalTicks += p2.stats.ticksSimulated;
+            if (p2.inputs.size() > bestP2Ticks) bestP2Ticks = p2.inputs.size();
+            if (p2.success) {
+                p2.hasSetup = true;
+                p2.attempts = 2;
+                p2.setupInputs = cand.inputs;
+                p2.carryOver = verified;
+                p2.stats.ticksSimulated = totalTicks;
+                p2.stats.seconds = elapsedSec();
+                return p2;
+            }
+        }
+        direct.stats.ticksSimulated = totalTicks;
+        direct.stats.seconds = elapsedSec();
+        direct.why += " (death-gimmick: tried " + std::to_string(tried) + " setup state(s), best Phase 2 tick " +
+                      std::to_string(bestP2Ticks) + ")";
+        return direct;
     }
 
 }

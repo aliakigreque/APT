@@ -147,6 +147,7 @@ namespace ap {
         size_t m_scriptIdx = 0;
 
         bool m_playing = false;
+        bool m_setupPhase = false;
         bool m_pendingReset = false;
         bool m_redoReset = false;
         int m_redoCount = 0;

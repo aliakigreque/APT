@@ -175,6 +175,9 @@ namespace ap::sim {
     // zeroed touch action
     TouchAction::TouchAction() { std::memset(static_cast<void*>(this), 0, sizeof *this); }
 
+    // zeroed on-death trigger action (1812)
+    DeathAction::DeathAction() { std::memset(static_cast<void*>(this), 0, sizeof *this); }
+
     // zeroed tween
     Tween::Tween() { std::memset(static_cast<void*>(this), 0, sizeof *this); }
 
@@ -213,6 +216,7 @@ namespace ap::sim {
         case 1616:
         case 1611:
         case 1811:
+        case 1812:
         case 1817:
         case 1913:
         case 1916:

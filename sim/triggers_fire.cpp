@@ -469,6 +469,16 @@ namespace ap::sim {
             }
             break;
         }
+        case 1812: {
+            DeathAction d;
+            d.group = trigOfObj(g, o).targetGroup;
+            d.activate = o.tf(Obj::TF_ActivateGroup);
+            d.uid = o.uid;
+            d.control = trigOfObj(g, o).controlID;
+            if (RemapKeys const* k = activationKeys(idx)) d.keys = *k;
+            g.trig.w().deaths.push_back(d);
+            break;
+        }
         case 1817: {
             int const item = trigOfObj(g, o).itemID;
             int newCount;

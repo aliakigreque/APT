@@ -637,6 +637,36 @@ namespace ap::sim {
         std::vector<float> path;
     };
 
+    struct PersistTimerState {
+        int id = 0;
+        double time = 0.0;
+        double target = 0.0;
+        float mod = 1.f;
+        bool running = false;
+        bool stopEnabled = false;
+        bool ignoreTW = false;
+        bool disabled = false;
+        int group = 0;
+        int uid = 0;
+        int control = 0;
+
+        bool operator==(PersistTimerState const& o) const {
+            return id == o.id && time == o.time && target == o.target && mod == o.mod && running == o.running &&
+                   stopEnabled == o.stopEnabled && ignoreTW == o.ignoreTW && disabled == o.disabled &&
+                   group == o.group && uid == o.uid && control == o.control;
+        }
+    };
+
+    struct CarryOverState {
+        std::vector<std::pair<int, int>> items;
+        std::vector<PersistTimerState> timers;
+        int attempts = 1;
+        bool valid = false;
+
+        bool empty() const { return items.empty() && timers.empty(); }
+        bool sameValues(CarryOverState const& o) const { return items == o.items && timers == o.timers; }
+    };
+
     struct World {
         WorldSerial serial;
 
@@ -785,6 +815,7 @@ namespace ap::sim {
         int attempts = 2;
         std::vector<std::pair<int, int>> persistentItems;
         std::vector<std::pair<int, double>> persistentTimers;
+        std::vector<PersistTimerState> carryTimers;
         std::vector<int> persistItemIds;
         std::vector<std::pair<int, std::string>> texts;
 

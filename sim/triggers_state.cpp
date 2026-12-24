@@ -220,6 +220,7 @@ namespace ap::sim {
             for (int v : H.persistItems) bh = mix64(bh, static_cast<uint64_t>(static_cast<uint32_t>(v)) ^ 0x9e11ull);
             bh = mix64(bh, 0x9e1200000000ull | H.persistTimers.size());
             for (int v : H.persistTimers) bh = mix64(bh, static_cast<uint64_t>(static_cast<uint32_t>(v)) ^ 0x9e12ull);
+            bh = hashVec(bh, H.deaths);
             bh = mix64(bh, H.events.size());
             for (auto const& e : H.events.items) {
                 bh = mix64(bh, static_cast<uint64_t>(e.first));
@@ -436,21 +437,161 @@ namespace ap::sim {
         ctx.deferredD.clear();
     }
 
-    // resets the trigger state at the start of an attempt, persistent items keep their value
+    namespace {
+        thread_local CarryOverState const* tl_resetCarry = nullptr;
+    }
+
+    // resets the trigger state at the start of an attempt, persistent items and timers keep their value
     void trigReset(Game& g) {
         g.trig = TrigState{};
         g.trig.on = g.world && g.world->triggersSimulable();
         if (g.trig.on) {
             g.trig.h = RefPtr<TrigHeavy>::create();
             g.trig.d = RefPtr<TrigDyn>::create();
-            for (auto const& [item, value] : g.world->persistentItems) {
-                if (value != 0 && item >= 0 && item <= 9999) g.trig.h->items[item] = value;
+            if (tl_resetCarry && tl_resetCarry->valid) {
+                applyCarryOverToGame(g, *tl_resetCarry);
+            } else {
+                for (auto const& [item, value] : g.world->persistentItems) {
+                    if (value != 0 && item >= 0 && item <= 9999) g.trig.h->items[item] = value;
+                }
+                for (auto const& e : g.world->persistentItems) g.trig.h->persistItems.push_back(e.first);
+                for (auto const& e : g.world->persistentTimers) g.trig.h->persistTimers.push_back(e.first);
+                if (!g.world->carryTimers.empty()) {
+                    for (auto const& ts : g.world->carryTimers) {
+                        if (std::find(g.trig.h->persistTimers.begin(), g.trig.h->persistTimers.end(), ts.id) ==
+                            g.trig.h->persistTimers.end())
+                            g.trig.h->persistTimers.push_back(ts.id);
+                        trigger_impl::createTimer(g, ts.id, ts.time, ts.target, ts.stopEnabled, ts.running, false, ts.mod, ts.ignoreTW,
+                                    ts.group, nullptr, ts.uid, ts.control);
+                        if (int idx = trigger_impl::timerIndex(g, ts.id); idx >= 0) g.trig.h->timers[static_cast<size_t>(idx)].disabled = ts.disabled;
+                    }
+                } else {
+                    for (auto const& [tid, tval] : g.world->persistentTimers) {
+                        if (tid >= 0 && tid <= 9999)
+                            trigger_impl::createTimer(g, tid, tval, 0.0, false, false, true, 1.f, false, 0, nullptr, 0, 0);
+                    }
+                }
             }
-            for (auto const& e : g.world->persistentItems) g.trig.h->persistItems.push_back(e.first);
-            for (auto const& e : g.world->persistentTimers) g.trig.h->persistTimers.push_back(e.first);
+        } else if (tl_resetCarry && tl_resetCarry->valid && tl_resetCarry->attempts > 0) {
+            g.attempts = tl_resetCarry->attempts;
         }
         g.trig.camTrack =
                 g.trig.on && !g.world->cameraSimulable() && g.world->timeline && !g.world->timeline->cam.empty();
+    }
+
+    // fires registered OnDeath triggers (1812) synchronously during PlayLayer::destroyPlayer
+    void trigOnDeath(Game& g) {
+        if (!g.trig.on || !g.trig.h || g.trig.r().deaths.empty()) return;
+        std::vector<DeathAction> const deaths = g.trig.r().deaths;
+        for (DeathAction const& d : deaths) {
+            if (d.stopped || d.paused) continue;
+            trigger_impl::toggleGroupTriggered(g, d.group, d.activate, d.uid, d.control, &d.keys);
+        }
+    }
+
+    // advances pending spawnQueue entries during the post-death delay before resetLevel (0x1403406d0: 0x14036c5e0 runs while dead)
+    void trigSettleDeath(Game& g, double maxDelaySec) {
+        if (!g.trig.on || !g.trig.h || g.trig.r().spawnQueue.empty() || maxDelaySec <= 0.0) return;
+        EventGameScope const evScope(&g);
+        double const tps = (g.world && g.world->tps > 0.0) ? g.world->tps : 240.0;
+        double const dtSec = 1.0 / tps;
+        int const maxTicks = std::max(1, static_cast<int>(std::ceil(maxDelaySec * tps)));
+        for (int i = 0; i < maxTicks; ++i) {
+            auto const& sq = g.trig.r().spawnQueue;
+            if (sq.empty() || g.trig.spawnAbuse) break;
+            bool anyActive = false;
+            for (auto const& sp : sq)
+                if (!sp.paused && !sp.finished) {
+                    anyActive = true;
+                    break;
+                }
+            if (!anyActive) break;
+            g.commandIndex += 2;
+            trigBeginTick(g, dtSec, true, true);
+        }
+    }
+
+    // captures persistent items, persistent timers, and next attempt count as resetLevel carries them over
+    CarryOverState captureCarryOver(Game const& g, bool settleSpawns) {
+        CarryOverState out;
+        out.valid = true;
+        int const curAttempt = g.attempts > 0 ? g.attempts : (g.world ? g.world->attempts : 1);
+        out.attempts = curAttempt + (g.died ? 1 : 0);
+        if (!g.trig.on || !g.trig.h) return out;
+        Game settled;
+        Game const* src = &g;
+        if (settleSpawns && g.died && !g.trig.r().spawnQueue.empty()) {
+            settled = g;
+            trigSettleDeath(settled, 1.0);
+            src = &settled;
+        }
+        TrigHeavy const& H = src->trig.r();
+        std::vector<int> pItems = H.persistItems;
+        std::sort(pItems.begin(), pItems.end());
+        pItems.erase(std::unique(pItems.begin(), pItems.end()), pItems.end());
+        for (int id : pItems) {
+            if (id < 0 || id > 9999) continue;
+            int const val = trigger_impl::countForItem(*src, id);
+            if (val != 0) out.items.emplace_back(id, val);
+        }
+        std::vector<int> pTimers = H.persistTimers;
+        std::sort(pTimers.begin(), pTimers.end());
+        pTimers.erase(std::unique(pTimers.begin(), pTimers.end()), pTimers.end());
+        for (int id : pTimers) {
+            if (id < 0 || id > 9999) continue;
+            if (TimerItem const* t = trigger_impl::findTimer(*src, id)) {
+                PersistTimerState ts;
+                ts.id = t->id;
+                ts.time = t->time;
+                ts.target = t->target;
+                ts.mod = t->mod;
+                ts.running = t->running;
+                ts.stopEnabled = t->stopEnabled;
+                ts.ignoreTW = t->ignoreTW;
+                ts.disabled = t->disabled;
+                ts.group = t->group;
+                ts.uid = t->uid;
+                ts.control = t->control;
+                out.timers.push_back(ts);
+            }
+        }
+        return out;
+    }
+
+    // applies a CarryOverState onto a freshly reset trigger state
+    void applyCarryOverToGame(Game& g, CarryOverState const& co) {
+        if (co.attempts > 0) g.attempts = co.attempts;
+        if (!g.trig.on || !g.trig.h) return;
+        TrigHeavy& H = g.trig.w();
+        H.items.clear();
+        H.persistItems.clear();
+        H.persistTimers.clear();
+        H.timers.clear();
+        H.timerBuckets = 8;
+        for (auto const& [item, value] : co.items) {
+            if (item < 0 || item > 9999) continue;
+            if (value != 0) H.items[item] = value;
+            if (std::find(H.persistItems.begin(), H.persistItems.end(), item) == H.persistItems.end())
+                H.persistItems.push_back(item);
+        }
+        for (auto const& ts : co.timers) {
+            if (ts.id < 0 || ts.id > 9999) continue;
+            if (std::find(H.persistTimers.begin(), H.persistTimers.end(), ts.id) == H.persistTimers.end())
+                H.persistTimers.push_back(ts.id);
+            trigger_impl::createTimer(g, ts.id, ts.time, ts.target, ts.stopEnabled, ts.running, false, ts.mod, ts.ignoreTW, ts.group,
+                        nullptr, ts.uid, ts.control);
+            if (int idx = trigger_impl::timerIndex(g, ts.id); idx >= 0) g.trig.w().timers[static_cast<size_t>(idx)].disabled = ts.disabled;
+        }
+    }
+
+    // resets g to level start while carrying over persistent state and attempt count before pre-start triggers run
+    void resetGameWithCarryOver(Game& g, CarryOverState const& co) {
+        struct Guard {
+            CarryOverState const* prev;
+            explicit Guard(CarryOverState const* next) : prev(tl_resetCarry) { tl_resetCarry = next; }
+            ~Guard() { tl_resetCarry = prev; }
+        } const guard(&co);
+        g.reset();
     }
 
     // start of a step: clears the per step data and runs the spawn queue (updateSpawnTriggers of the game)

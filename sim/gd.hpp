@@ -407,6 +407,7 @@ namespace ap::sim {
         bool died = false;
         int killerUid = 0;
         int deadPlayer = 0;
+        int attempts = 0;
         bool completed = false;
 
         // object by index
@@ -570,6 +571,7 @@ namespace ap::sim {
             died = src.died;
             killerUid = src.killerUid;
             deadPlayer = src.deadPlayer;
+            attempts = src.attempts;
             completed = src.completed;
         }
     };

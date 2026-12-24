@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include "../sim/gd.hpp"
+#include "../sim/jsonl.hpp"
 #include "../sim/recording.hpp"
 #include "../sim/search.hpp"
 #include "../sim/search_internal.hpp"
@@ -1629,7 +1630,7 @@ namespace {
             }
         }
 
-        SearchResult r = searchPath(g, opt, nullptr, [](int t, int n) {
+        auto progressCb = [](int t, int n) {
             g_liveSearchTick = t;
             if ((t % progEvery) == 0)
                 std::printf("  tick %d : %d states (%.1f s)\n", t, n,
@@ -1641,7 +1642,9 @@ namespace {
                 std::fflush(stdout);
                 std::_Exit(0);
             }
-        });
+        };
+        SearchResult r = (liveRate <= 0 && prefix.empty()) ? solveWithDeathGimmick(g, opt, nullptr, progressCb)
+                                                           : searchPath(g, opt, nullptr, progressCb);
         if (liveRate > 0) {
             int const baseBeam = opt.beamWidth;
             int beamMul = 1;
@@ -1735,7 +1738,30 @@ namespace {
             r.inputs.insert(r.inputs.begin(), prefix.begin(), prefix.end());
         }
 
+        if (r.hasSetup) {
+            std::printf("death-gimmick : %d attempt(s) ; Phase 1 (setup) %zu ticks ; carry-over items :",
+                        r.attempts, r.setupInputs.size());
+            if (r.carryOver.items.empty()) std::printf(" (none)");
+            for (auto const& e : r.carryOver.items) std::printf(" %d=%d", e.first, e.second);
+            if (!r.carryOver.timers.empty()) {
+                std::printf(" ; timers :");
+                for (auto const& t : r.carryOver.timers) std::printf(" %d=%.3f", t.id, t.time);
+            }
+            std::printf(" (attempt %d)\n", r.carryOver.attempts);
+        }
         Game replay = prefix.empty() ? g : g0;
+        if (r.hasSetup) {
+            Game setupReplay = g;
+            for (uint8_t b : r.setupInputs) {
+                stepTick(setupReplay, b);
+                if (setupReplay.died || setupReplay.completed) break;
+            }
+            CarryOverState const co = captureCarryOver(setupReplay, true);
+            std::printf("phase 1 replay : dead=%d (uid %d) complete=%d x=%.1f y=%.1f tick %d\n", setupReplay.died,
+                        setupReplay.killerUid, setupReplay.completed, setupReplay.p1.x, setupReplay.p1.y,
+                        setupReplay.tick);
+            resetGameWithCarryOver(replay, co);
+        }
         int const dumpEvery = debugOptions().pathEvery;
         for (uint8_t b : r.inputs) {
             stepTick(replay, b);
@@ -1818,9 +1844,56 @@ namespace {
                                 o.type, o.x, o.y, o.rect.x, o.rect.y, o.rect.w, o.rect.h);
         }
         if (outPath) {
-            std::ofstream file(outPath);
-            for (size_t i = 0; i < r.inputs.size(); ++i) file << static_cast<char>('0' + (r.inputs[i] & 3));
-            file << "\n";
+            std::string const pathStr(outPath);
+            bool const isJson = pathStr.size() >= 5 && pathStr.compare(pathStr.size() - 5, 5, ".json") == 0;
+            if (isJson) {
+                std::ofstream file(outPath);
+                auto writeToggles = [&](std::vector<uint8_t> const& seq) {
+                    file << "[";
+                    uint8_t prev = 0;
+                    bool first = true;
+                    for (size_t i = 0; i < seq.size(); ++i) {
+                        uint8_t const b = seq[i] & 3;
+                        if ((b ^ prev) & 1) {
+                            if (!first) file << ",";
+                            first = false;
+                            file << "{\"frame\":" << i << ",\"btn\":1,\"2p\":false,\"down\":" << ((b & 1) ? "true" : "false") << "}";
+                        }
+                        if ((b ^ prev) & 2) {
+                            if (!first) file << ",";
+                            first = false;
+                            file << "{\"frame\":" << i << ",\"btn\":1,\"2p\":true,\"down\":" << ((b & 2) ? "true" : "false") << "}";
+                        }
+                        prev = b;
+                    }
+                    file << "]";
+                };
+                file << "{\"gameVersion\":2.2091,\"version\":1.0,\"framerate\":" << w.tps
+                     << ",\"level\":{\"id\":" << w.levelId << ",\"name\":\"" << w.levelName << "\"}"
+                     << ",\"seed\":" << static_cast<unsigned long long>(replay.rngSeed)
+                     << ",\"inputs\":";
+                writeToggles(r.inputs);
+                if (r.hasSetup) {
+                    file << ",\"setup\":{\"ticks\":" << r.setupInputs.size() << ",\"inputs\":";
+                    writeToggles(r.setupInputs);
+                    file << ",\"carryOver\":{\"attempts\":" << r.carryOver.attempts << ",\"items\":[";
+                    for (size_t k = 0; k < r.carryOver.items.size(); ++k) {
+                        if (k) file << ",";
+                        file << "[" << r.carryOver.items[k].first << "," << r.carryOver.items[k].second << "]";
+                    }
+                    file << "]}}";
+                }
+                file << "}\n";
+            } else {
+                std::ofstream file(outPath);
+                for (size_t i = 0; i < r.inputs.size(); ++i) file << static_cast<char>('0' + (r.inputs[i] & 3));
+                file << "\n";
+                if (r.hasSetup) {
+                    std::ofstream sfile(pathStr + ".setup");
+                    for (size_t i = 0; i < r.setupInputs.size(); ++i) sfile << static_cast<char>('0' + (r.setupInputs[i] & 3));
+                    sfile << "\n";
+                }
+            }
         }
         return r.success ? 0 : 1;
     }
@@ -2284,9 +2357,68 @@ namespace {
             return 1;
         }
         applyEnvContext(w);
-        std::ifstream macroFile(argv[3]);
+        std::string const macroPath(argv[3]);
         std::string line;
-        std::getline(macroFile, line);
+        std::string setupLine;
+        bool hasSetup = false;
+        if (macroPath.size() >= 5 && macroPath.compare(macroPath.size() - 5, 5, ".json") == 0) {
+            std::ifstream mf(macroPath);
+            std::string jsonText((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
+            ap::jsonl::Value root;
+            if (!ap::jsonl::Parser(jsonText).parse(root) || root.kind != ap::jsonl::Value::Object) {
+                std::fprintf(stderr, "macro : invalid JSON\n");
+                return 1;
+            }
+            auto togglesToLine = [](ap::jsonl::Value const* arr, int totalTicks) {
+                struct Tog { int step; bool down; bool p2; };
+                std::vector<Tog> togs;
+                int maxStep = std::max(0, totalTicks - 1);
+                if (arr && arr->kind == ap::jsonl::Value::Array) {
+                    for (auto const& e : arr->arr) {
+                        if (e.kind != ap::jsonl::Value::Object || e.intOr("btn", 1) != 1) continue;
+                        int const step = std::max(0, e.intOr("frame", 0));
+                        togs.push_back(Tog{step, e.boolOr("down", false), e.boolOr("2p", false)});
+                        if (step > maxStep) maxStep = step;
+                    }
+                }
+                std::stable_sort(togs.begin(), togs.end(), [](Tog const& a, Tog const& b) { return a.step < b.step; });
+                int const len = totalTicks > 0 ? totalTicks : (togs.empty() ? 0 : maxStep + 1);
+                std::string out(static_cast<size_t>(len), '0');
+                uint8_t cur = 0;
+                size_t ti = 0;
+                for (int t = 0; t < len; ++t) {
+                    while (ti < togs.size() && togs[ti].step <= t) {
+                        uint8_t const bit = togs[ti].p2 ? 2 : 1;
+                        if (togs[ti].down) cur |= bit; else cur &= static_cast<uint8_t>(~bit);
+                        ++ti;
+                    }
+                    out[static_cast<size_t>(t)] = static_cast<char>('0' + (cur & 3));
+                }
+                return out;
+            };
+            if (auto const* setup = root.get("setup"); setup && setup->kind == ap::jsonl::Value::Object) {
+                hasSetup = true;
+                setupLine = togglesToLine(setup->get("inputs"), setup->intOr("ticks", 0));
+            }
+            line = togglesToLine(root.get("inputs"), root.intOr("ticks", 0));
+            if (line.size() < 24000) line.append(24000 - line.size(), line.empty() ? '0' : line.back());
+        } else {
+            std::ifstream macroFile(macroPath);
+            std::string firstLine;
+            std::getline(macroFile, firstLine);
+            if (firstLine.rfind("# setup ", 0) == 0) {
+                hasSetup = true;
+                setupLine = firstLine.substr(8);
+                std::getline(macroFile, line);
+            } else {
+                line = firstLine;
+                std::ifstream sfile(macroPath + ".setup");
+                if (sfile.good()) {
+                    hasSetup = true;
+                    std::getline(sfile, setupLine);
+                }
+            }
+        }
         int from = 0;
         int to = 1 << 30;
         int thenBtn = -1;
@@ -2322,6 +2454,26 @@ namespace {
         Game g;
         setupGame(g, w);
         if (hasFlag(argc, argv, "--noclip")) g.noclip = true;
+        if (hasSetup) {
+            Game gSetup;
+            setupGame(gSetup, w);
+            size_t si = 0;
+            for (; si < setupLine.size() && !gSetup.died && !gSetup.completed; ++si) {
+                uint8_t const b = static_cast<uint8_t>(setupLine[si] >= '0' && setupLine[si] <= '3' ? setupLine[si] - '0' : 0);
+                stepTick(gSetup, b);
+            }
+            CarryOverState const co = captureCarryOver(gSetup, true);
+            std::printf("setup replay : tick %zu dead=%d (uid %d) complete=%d ; carry-over items :", si,
+                        gSetup.died, gSetup.killerUid, gSetup.completed);
+            if (co.items.empty()) std::printf(" (none)");
+            for (auto const& e : co.items) std::printf(" %d=%d", e.first, e.second);
+            if (!co.timers.empty()) {
+                std::printf(" ; timers :");
+                for (auto const& t : co.timers) std::printf(" %d=%.3f", t.id, t.time);
+            }
+            std::printf(" (attempt %d)\n", co.attempts);
+            resetGameWithCarryOver(g, co);
+        }
         auto show = [&](int t, uint8_t b) {
             std::printf(
                     "t=%d b=%d x=%.3f y=%.3f yv=%.4f mode=%c size=%.1f ud=%d ground=%d slope=%d rot=%.1f speed=%.1f "
@@ -3756,7 +3908,346 @@ namespace {
         return check.failures;
     }
 
-    // "apsim test": runs every self test on the handmade levels (synth, synthcore, synthmove, synthslope, synthw2); exits
+    // "apsim synthdeath": tests OnDeath (1812), ItemPersist (3641) items/timers, delayed post-death spawn settle,
+    // Stop (1616) on 1812, direct-solve preference, trap avoidance, and two-phase solve + replay.
+    int cmdSynthDeath() {
+        Checks check;
+        auto finishWorld = [](World& w) {
+            w.build();
+            analyzeTriggers(w);
+            w.build();
+        };
+        auto addPersist = [&](World& w, int uid, float x, int item, bool isTimer = false) {
+            Obj p = makeEffect(uid, ObjId::PersistentItemTrigger, Modifier, x, 300.f, 30.f, 30.f);
+            p.trigger = true;
+            w.trigMut(p).itemID = item;
+            ExtProps ex;
+            ex.kv.push_back({491, 1.0});
+            if (isTimer) ex.kv.push_back({494, 1.0});
+            p.ext = static_cast<int>(w.ext.size());
+            w.ext.push_back(std::move(ex));
+            w.objs.push_back(p);
+        };
+        auto addPickup = [&](World& w, int uid, float x, int item, int count, int group, bool spawn = true, bool overrideVal = true) {
+            Obj p = makeEffect(uid, ObjId::PickupTrigger, Modifier, x, 300.f, 30.f, 30.f);
+            p.trigger = true;
+            p.spawnTriggered = spawn;
+            if (overrideVal) p.tflags |= Obj::TF_CountOverride;
+            w.trigMut(p).itemID = item;
+            w.trigMut(p).count = count;
+            if (group > 0) w.addGroup(p, group);
+            w.objs.push_back(p);
+        };
+        auto addOnDeath = [&](World& w, int uid, float x, float y, int tgt, bool touch = false, bool spawn = false, int group = 0) {
+            Obj d = makeEffect(uid, 1812, Modifier, x, y, 30.f, 30.f);
+            d.trigger = true;
+            d.touchTriggered = touch;
+            d.spawnTriggered = spawn;
+            d.tflags |= Obj::TF_ActivateGroup;
+            w.trigMut(d).targetGroup = tgt;
+            if (group > 0) w.addGroup(d, group);
+            w.objs.push_back(d);
+        };
+        auto addInstantCount = [&](World& w, int uid, float x, int item, int count, int tgt, bool activate) {
+            Obj c = makeEffect(uid, 1811, Modifier, x, 300.f, 30.f, 30.f);
+            c.trigger = true;
+            if (activate) c.tflags |= Obj::TF_ActivateGroup;
+            w.trigMut(c).itemID = item;
+            w.trigMut(c).count = count;
+            w.trigMut(c).targetGroup = tgt;
+            w.objs.push_back(c);
+        };
+        auto addBlockingWall = [&](World& w, int& nextUid, float x, int group) {
+            for (float y = 105.f; y <= 615.f; y += 30.f) {
+                Obj b = makeBlock(nextUid++, x, y, Solid, 30.f, 30.f);
+                w.addGroup(b, group);
+                w.objs.push_back(b);
+            }
+        };
+
+        // 1. Instant-death gimmick: 1812 armed at x=20 -> die on wall g=10 -> sets persistent item 1=1 -> unlocks Attempt 2
+        {
+            World w;
+            w.levelName = "death_instant";
+            w.length = 1200.f;
+            w.maxGameplayY = 2400.f;
+            w.startX = 0.f;
+            w.startY = 105.f;
+            w.enable22 = true;
+            w.hasTriggerData = true;
+            int uid = 1;
+            addPersist(w, uid++, -100.f, 1);
+            addInstantCount(w, uid++, -50.f, 1, 1, 10, false);
+            addOnDeath(w, uid++, 20.f, 300.f, 20);
+            addPickup(w, uid++, 40.f, 1, 1, 20, true);
+            addBlockingWall(w, uid, 220.f, 10);
+            finishWorld(w);
+
+            DeathGimmickInfo const info = detectDeathGimmick(w);
+            check(info.hasOnDeath && info.hasPersistent && info.hasDeathPersistentChain && info.hasGate,
+                  "death1812 : detectDeathGimmick identifies chain and gate");
+
+            Game g;
+            setupGame(g, w);
+            SearchOptions opt;
+            opt.beamWidth = 100;
+            opt.timeLimit = 10.0;
+            opt.threads = 1;
+            SearchResult const r = solveWithDeathGimmick(g, opt);
+            check(r.success && r.hasSetup && r.attempts == 2,
+                  "death1812 : instant-death gimmick solves in 2 attempts");
+
+            Game g1;
+            setupGame(g1, w);
+            for (uint8_t b : r.setupInputs) {
+                stepTick(g1, b);
+                if (g1.died || g1.completed) break;
+            }
+            CarryOverState const co = captureCarryOver(g1, true);
+            bool hasItem1 = false;
+            for (auto const& e : co.items)
+                if (e.first == 1 && e.second == 1) hasItem1 = true;
+            Game g2;
+            setupGame(g2, w);
+            resetGameWithCarryOver(g2, co);
+            for (uint8_t b : r.inputs) {
+                stepTick(g2, b);
+                if (g2.died || g2.completed) break;
+            }
+            check(g1.died && hasItem1 && !g2.died && g2.completed,
+                  "death1812 : instant-death two-attempt replay verifies dead=1 carry-over then complete=1");
+        }
+
+        // 2. Reach-trigger-then-die gimmick + non-persistent item reset
+        {
+            World w;
+            w.levelName = "death_reach";
+            w.length = 1200.f;
+            w.maxGameplayY = 2400.f;
+            w.startX = 0.f;
+            w.startY = 105.f;
+            w.enable22 = true;
+            w.hasTriggerData = true;
+            int uid = 1;
+            addPersist(w, uid++, -100.f, 1);
+            addInstantCount(w, uid++, -50.f, 1, 1, 10, false);
+            addPickup(w, uid++, 30.f, 9, 7, 0, false);
+            addOnDeath(w, uid++, 70.f, 165.f, 20, true, false);
+            addPickup(w, uid++, 120.f, 1, 1, 20, true);
+            addBlockingWall(w, uid, 280.f, 10);
+            finishWorld(w);
+
+            Game g;
+            setupGame(g, w);
+            SearchOptions opt;
+            opt.beamWidth = 120;
+            opt.timeLimit = 10.0;
+            opt.threads = 1;
+            SearchResult const r = solveWithDeathGimmick(g, opt);
+            check(r.success && r.hasSetup && r.attempts == 2,
+                  "death1812 : reach-trigger-then-die gimmick solves in 2 attempts");
+
+            Game g1;
+            setupGame(g1, w);
+            for (uint8_t b : r.setupInputs) {
+                stepTick(g1, b);
+                if (g1.died || g1.completed) break;
+            }
+            CarryOverState const co = captureCarryOver(g1, true);
+            bool item9Reset = true;
+            for (auto const& e : co.items)
+                if (e.first == 9) item9Reset = false;
+            Game g2;
+            setupGame(g2, w);
+            resetGameWithCarryOver(g2, co);
+            for (uint8_t b : r.inputs) {
+                stepTick(g2, b);
+                if (g2.died || g2.completed) break;
+            }
+            check(g1.died && item9Reset && !g2.died && g2.completed,
+                  "death1812 : reach-trigger replay drops non-persistent item 9 and completes Attempt 2");
+        }
+
+        // 3. Stop trigger (1616) suppresses an armed 1812 on death
+        {
+            World w;
+            w.levelName = "death_stop";
+            w.length = 1200.f;
+            w.maxGameplayY = 2400.f;
+            w.startX = 0.f;
+            w.startY = 105.f;
+            w.enable22 = true;
+            w.hasTriggerData = true;
+            int uid = 1;
+            addPersist(w, uid++, -100.f, 1);
+            addOnDeath(w, uid++, 20.f, 300.f, 20, false, false, 30);
+            addPickup(w, uid++, 30.f, 1, 1, 20, true);
+            Obj st = makeEffect(uid++, 1616, Modifier, 80.f, 300.f, 30.f, 30.f);
+            st.trigger = true;
+            w.trigMut(st).targetGroup = 30;
+            w.trigMut(st).stopCmd = 0;
+            w.objs.push_back(st);
+            w.objs.push_back(makeBlock(uid++, 180.f, 105.f, Hazard, 30.f, 30.f));
+            finishWorld(w);
+
+            Game g;
+            setupGame(g, w);
+            for (int t = 0; t < 400 && !g.died; ++t) stepTick(g, 0);
+            CarryOverState const co = captureCarryOver(g, true);
+            check(g.died && co.items.empty(), "death1812 : Stop trigger (1616) suppresses armed OnDeath trigger");
+        }
+
+        // 4. Delayed SpawnTrigger from 1812: 0.15s settles before resetLevel; 1.5s does not
+        {
+            auto runDelay = [&](float delaySec) -> CarryOverState {
+                World w;
+                w.levelName = "death_delay";
+                w.length = 1200.f;
+                w.maxGameplayY = 2400.f;
+                w.startX = 0.f;
+                w.startY = 105.f;
+                w.enable22 = true;
+                w.hasTriggerData = true;
+                int uid = 1;
+                addPersist(w, uid++, -100.f, 1);
+                addOnDeath(w, uid++, 20.f, 300.f, 20);
+                Obj sp = makeEffect(uid++, 1268, Modifier, 40.f, 300.f, 30.f, 30.f);
+                sp.trigger = true;
+                sp.spawnTriggered = true;
+                w.trigMut(sp).targetGroup = 21;
+                w.trigMut(sp).spawnDelay = delaySec;
+                w.addGroup(sp, 20);
+                w.objs.push_back(sp);
+                addPickup(w, uid++, 60.f, 1, 5, 21, true);
+                w.objs.push_back(makeBlock(uid++, 150.f, 105.f, Hazard, 30.f, 30.f));
+                finishWorld(w);
+                Game g;
+                setupGame(g, w);
+                for (int t = 0; t < 400 && !g.died; ++t) stepTick(g, 0);
+                return captureCarryOver(g, true);
+            };
+            CarryOverState const fast = runDelay(0.15f);
+            CarryOverState const slow = runDelay(1.50f);
+            bool fastOk = false;
+            for (auto const& e : fast.items)
+                if (e.first == 1 && e.second == 5) fastOk = true;
+            check(fastOk && slow.items.empty(),
+                  "death1812 : post-death spawn settle runs 0.15s delay and skips 1.50s delay");
+        }
+
+        // 5. Persistent timer (3641 key 494=1) carries over; non-persistent timer resets
+        {
+            World w;
+            w.levelName = "death_timer";
+            w.length = 1200.f;
+            w.maxGameplayY = 2400.f;
+            w.startX = 0.f;
+            w.startY = 105.f;
+            w.enable22 = true;
+            w.hasTriggerData = true;
+            int uid = 1;
+            addPersist(w, uid++, -100.f, 1, true);
+            auto addTimer = [&](float x, int id, double startVal) {
+                Obj tm = makeEffect(uid++, ObjId::TimeTrigger, Modifier, x, 300.f, 30.f, 30.f);
+                tm.trigger = true;
+                w.trigMut(tm).itemID = id;
+                ExtProps ex;
+                ex.kv.push_back({467, startVal});
+                ex.kv.push_back({470, 1.0});
+                ex.kv.push_back({471, 1.0});
+                tm.ext = static_cast<int>(w.ext.size());
+                w.ext.push_back(std::move(ex));
+                w.objs.push_back(tm);
+            };
+            addTimer(50.f, 1, 3.25);
+            addTimer(60.f, 2, 9.5);
+            w.objs.push_back(makeBlock(uid++, 150.f, 105.f, Hazard, 30.f, 30.f));
+            finishWorld(w);
+
+            Game g1;
+            setupGame(g1, w);
+            for (int t = 0; t < 400 && !g1.died; ++t) stepTick(g1, 0);
+            CarryOverState const co = captureCarryOver(g1, true);
+            Game g2;
+            setupGame(g2, w);
+            resetGameWithCarryOver(g2, co);
+            bool hasT1 = false, hasT2 = false;
+            for (auto const& tm : g2.trig.r().timers) {
+                if (tm.id == 1 && std::fabs(tm.time - 3.25) < 1e-6) hasT1 = true;
+                if (tm.id == 2) hasT2 = true;
+            }
+            check(g1.died && hasT1 && !hasT2,
+                  "death3641 : persistent timer carries across reset while non-persistent timer resets");
+        }
+
+        // 6. Direct-solve preference when Attempt 1 is already solvable despite 1812 + persistent item
+        {
+            World w;
+            w.levelName = "death_direct";
+            w.length = 1200.f;
+            w.maxGameplayY = 2400.f;
+            w.startX = 0.f;
+            w.startY = 105.f;
+            w.enable22 = true;
+            w.hasTriggerData = true;
+            int uid = 1;
+            addPersist(w, uid++, -100.f, 1);
+            addOnDeath(w, uid++, 20.f, 300.f, 20);
+            addPickup(w, uid++, 30.f, 1, 1, 20, true);
+            addInstantCount(w, uid++, -50.f, 1, 1, 10, false);
+            w.objs.push_back(makeBlock(uid++, 220.f, 105.f, Hazard, 30.f, 30.f));
+            finishWorld(w);
+
+            Game g;
+            setupGame(g, w);
+            SearchOptions opt;
+            opt.beamWidth = 100;
+            opt.timeLimit = 10.0;
+            opt.threads = 1;
+            SearchResult const r = solveWithDeathGimmick(g, opt);
+            check(r.success && !r.hasSetup && r.attempts == 1,
+                  "death1812 : prefers direct 1-attempt solve when level is solvable without dying");
+        }
+
+        // 7. Trap vs unlock 1812: straight hold=0 triggers trap item 2 (no unlock); jumping touches unlock 1812 (item 1)
+        {
+            World w;
+            w.levelName = "death_trap_vs_unlock";
+            w.length = 1200.f;
+            w.maxGameplayY = 2400.f;
+            w.startX = 0.f;
+            w.startY = 105.f;
+            w.enable22 = true;
+            w.hasTriggerData = true;
+            int uid = 1;
+            addPersist(w, uid++, -100.f, 1);
+            addPersist(w, uid++, -90.f, 2);
+            addInstantCount(w, uid++, -50.f, 1, 1, 10, false);
+            addOnDeath(w, uid++, 40.f, 105.f, 21, true, false);
+            addPickup(w, uid++, 45.f, 2, 1, 21, true);
+            addOnDeath(w, uid++, 70.f, 165.f, 20, true, false);
+            addPickup(w, uid++, 115.f, 1, 1, 20, true);
+            addBlockingWall(w, uid, 280.f, 10);
+            finishWorld(w);
+
+            Game g;
+            setupGame(g, w);
+            SearchOptions opt;
+            opt.beamWidth = 120;
+            opt.timeLimit = 10.0;
+            opt.threads = 1;
+            SearchResult const r = solveWithDeathGimmick(g, opt);
+            bool pickedUnlock = false;
+            for (auto const& e : r.carryOver.items)
+                if (e.first == 1 && e.second == 1) pickedUnlock = true;
+            check(r.success && r.hasSetup && r.attempts == 2 && pickedUnlock,
+                  "death1812 : selects unlocking CarryOverState over trap OnDeath state");
+        }
+
+        return check.failures;
+    }
+
+    // "apsim test": runs every self test on the handmade levels (synth, synthcore, synthmove, synthslope, synthw2, synthdeath); exits
     // with 1 when a check fails
     int cmdTest() {
         struct Suite {
@@ -3767,7 +4258,8 @@ namespace {
                                 {"synthcore", [] { return cmdSynthCore(); }},
                                 {"synthmove", [] { return cmdSynthMove(); }},
                                 {"synthslope", [] { return cmdSynthSlope(false); }},
-                                {"synthw2", [] { return cmdSynthW2(); }}};
+                                {"synthw2", [] { return cmdSynthW2(); }},
+                                {"synthdeath", [] { return cmdSynthDeath(); }}};
         int failures = 0;
         for (auto const& suite : suites) {
             std::printf("== %s\n", suite.name);

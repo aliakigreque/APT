@@ -111,6 +111,22 @@ namespace ap {
         }
         root["inputs"] = inputs;
 
+        if (hasSetupAttempt) {
+            auto setup = matjson::Value::object();
+            setup["ticks"] = setupTicks;
+            auto setupInputs = matjson::Value::array();
+            for (auto const& toggle : setupToggles) {
+                auto input = matjson::Value::object();
+                input["frame"] = toggle.step;
+                input["btn"] = 1;
+                input["2p"] = toggle.p2;
+                input["down"] = toggle.down;
+                setupInputs.push(input);
+            }
+            setup["inputs"] = setupInputs;
+            root["setup"] = setup;
+        }
+
         std::string safeName;
         for (char c : levelName) {
             safeName += (std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_') ? c : '_';
@@ -160,21 +176,32 @@ namespace ap {
             out.macro.hasSeed = rawSeed != 0;
         }
 
-        for (auto const& input : root["inputs"]) {
-            if (!input.isObject() || !input.contains("frame") || !input["frame"].isNumber()) continue;
-            int const button = input.contains("btn") && input["btn"].isNumber() ? static_cast<int>(input["btn"].asInt().unwrapOr(std::intmax_t{1})) : 1;
-            // Platformer inputs (btn != 1) are skipped because APT only simulates classic jump inputs.
-            if (button != 1) continue;
-            double const frame = input["frame"].asDouble().unwrapOr(0.0);
-            Toggle toggle;
-            toggle.step = static_cast<int>(std::llround(frame));
-            toggle.down = input.contains("down") && input["down"].isBool() && input["down"].asBool().unwrapOr(false);
-            toggle.p2 = input.contains("2p") && input["2p"].isBool() && input["2p"].asBool().unwrapOr(false);
-            if (toggle.step < 0) continue;
-            out.macro.toggles.push_back(toggle);
+        auto readToggleArray = [](matjson::Value const& arr, std::vector<Toggle>& dst) {
+            for (auto const& input : arr) {
+                if (!input.isObject() || !input.contains("frame") || !input["frame"].isNumber()) continue;
+                int const button = input.contains("btn") && input["btn"].isNumber() ? static_cast<int>(input["btn"].asInt().unwrapOr(std::intmax_t{1})) : 1;
+                // Platformer inputs (btn != 1) are skipped because APT only simulates classic jump inputs.
+                if (button != 1) continue;
+                double const frame = input["frame"].asDouble().unwrapOr(0.0);
+                Toggle toggle;
+                toggle.step = static_cast<int>(std::llround(frame));
+                toggle.down = input.contains("down") && input["down"].isBool() && input["down"].asBool().unwrapOr(false);
+                toggle.p2 = input.contains("2p") && input["2p"].isBool() && input["2p"].asBool().unwrapOr(false);
+                if (toggle.step < 0) continue;
+                dst.push_back(toggle);
+            }
+            std::stable_sort(dst.begin(), dst.end(), [](Toggle const& a, Toggle const& b) { return a.step < b.step; });
+        };
+        readToggleArray(root["inputs"], out.macro.toggles);
+        if (root.contains("setup") && root["setup"].isObject()) {
+            auto const& setup = root["setup"];
+            out.macro.hasSetupAttempt = true;
+            if (setup.contains("ticks") && setup["ticks"].isNumber())
+                out.macro.setupTicks = static_cast<int>(std::max<std::intmax_t>(0, setup["ticks"].asInt().unwrapOr(std::intmax_t{0})));
+            if (setup.contains("inputs") && setup["inputs"].isArray())
+                readToggleArray(setup["inputs"], out.macro.setupToggles);
         }
-        std::stable_sort(out.macro.toggles.begin(), out.macro.toggles.end(), [](Toggle const& a, Toggle const& b) { return a.step < b.step; });
-        if (out.macro.toggles.empty()) return Err("the macro has no jump inputs");
+        if (out.macro.toggles.empty() && !out.macro.hasSetupAttempt) return Err("the macro has no jump inputs");
         return Ok(std::move(out));
     }
 

@@ -216,7 +216,7 @@ namespace ap::sim {
             case 4:
                 return g.time2;
             case 5:
-                return static_cast<double>(g.world ? g.world->attempts : 1);
+                return static_cast<double>(g.attempts > 0 ? g.attempts : (g.world ? g.world->attempts : 1));
             default:
                 return 0.0;
             }
@@ -781,6 +781,14 @@ namespace ap::sim {
                     touch.stopped = true;
                 else
                     touch.paused = (cmd == 1);
+            }
+            for (auto& death : heavy.deaths) {
+                bool const match = control >= 0 ? (death.control == control) : (death.uid == uid);
+                if (!match) continue;
+                if (cmd == 0)
+                    death.stopped = true;
+                else
+                    death.paused = (cmd == 1);
             }
             for (auto& tween : g.trig.tweens.items) {
                 bool const match = control >= 0 ? (tween.second.control == control) : (tween.second.uid == uid);
