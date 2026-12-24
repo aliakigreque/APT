@@ -306,8 +306,9 @@ namespace ap::sim {
         FlexVec(FlexVec const& o) : n(o.n), cap(N), heap(nullptr) {
             if (n > 0) {
                 if (o.heap) {
-                    heap = new T[static_cast<size_t>(n)];
-                    cap = n;
+                    int const allocCap = std::max(n, N);
+                    heap = new T[static_cast<size_t>(allocCap)];
+                    cap = allocCap;
                     std::copy_n(o.heap, n, heap);
                 } else {
                     std::copy_n(o.data, n, data);
@@ -330,19 +331,24 @@ namespace ap::sim {
                 return *this;
             }
             if (!o.heap) {
-                T const* src = o.data;
-                if (heap) {
-                    std::copy_n(src, on, heap);
+                if (heap && cap < on) {
+                    delete[] heap;
+                    heap = nullptr;
+                    cap = N;
+                    std::copy_n(o.data, on, data);
+                } else if (heap) {
+                    std::copy_n(o.data, on, heap);
                 } else {
-                    std::copy_n(src, on, data);
+                    std::copy_n(o.data, on, data);
                 }
                 n = on;
                 return *this;
             }
             if (!heap || cap < on) {
                 delete[] heap;
-                heap = new T[static_cast<size_t>(on)];
-                cap = on;
+                int const allocCap = std::max(on, N);
+                heap = new T[static_cast<size_t>(allocCap)];
+                cap = allocCap;
             }
             std::copy_n(o.heap, on, heap);
             n = on;

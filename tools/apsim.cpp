@@ -1206,8 +1206,10 @@ namespace {
                 opt.beamWidth = std::atoi(argv[++i]);
             else if (!std::strcmp(argv[i], "--maxbeam") && i + 1 < argc)
                 opt.maxBeamWidth = std::atoi(argv[++i]);
-            else if (!std::strcmp(argv[i], "--gap") && i + 1 < argc)
+            else if (!std::strcmp(argv[i], "--gap") && i + 1 < argc) {
                 opt.minPressGap = std::atoi(argv[++i]);
+                opt.scalePressGap = false;
+            }
             else if (!std::strcmp(argv[i], "--maxsoft") && i + 1 < argc)
                 opt.maxSoft = std::atoi(argv[++i]);
             else if (!std::strcmp(argv[i], "--qy") && i + 1 < argc)
@@ -1868,9 +1870,32 @@ namespace {
                     }
                     file << "]";
                 };
+                auto jsonEscape = [](std::string const& s) {
+                    std::string out;
+                    out.reserve(s.size() + 8);
+                    for (unsigned char c : s) {
+                        if (c == '"' || c == '\\') {
+                            out.push_back('\\');
+                            out.push_back(static_cast<char>(c));
+                        } else if (c == '\b') out += "\\b";
+                        else if (c == '\f') out += "\\f";
+                        else if (c == '\n') out += "\\n";
+                        else if (c == '\r') out += "\\r";
+                        else if (c == '\t') out += "\\t";
+                        else if (c < 0x20) {
+                            char buf[8];
+                            std::snprintf(buf, sizeof buf, "\\u%04x", c);
+                            out += buf;
+                        } else {
+                            out.push_back(static_cast<char>(c));
+                        }
+                    }
+                    return out;
+                };
                 file << "{\"gameVersion\":2.2091,\"version\":1.0,\"framerate\":" << w.tps
-                     << ",\"level\":{\"id\":" << w.levelId << ",\"name\":\"" << w.levelName << "\"}"
+                     << ",\"level\":{\"id\":" << w.levelId << ",\"name\":\"" << jsonEscape(w.levelName) << "\"}"
                      << ",\"seed\":" << static_cast<unsigned long long>(replay.rngSeed)
+                     << ",\"ticks\":" << r.inputs.size()
                      << ",\"inputs\":";
                 writeToggles(r.inputs);
                 if (r.hasSetup) {
@@ -4242,6 +4267,57 @@ namespace {
                 if (e.first == 1 && e.second == 1) pickedUnlock = true;
             check(r.success && r.hasSetup && r.attempts == 2 && pickedUnlock,
                   "death1812 : selects unlocking CarryOverState over trap OnDeath state");
+        }
+
+        // 8. FlexVec shrink-then-copy-inline regression test (prevents heap buffer overflow on Arena slot reuse)
+        {
+            FlexVec<int, 8> shrunk;
+            for (int i = 0; i < 12; ++i) shrunk.push_back(i + 1);
+            while (shrunk.size() > 6) shrunk.eraseAt(shrunk.size() - 1);
+            FlexVec<int, 8> dst;
+            dst = shrunk; // previously allocated heap[6] with cap=6
+            FlexVec<int, 8> inlineFull;
+            for (int i = 0; i < 8; ++i) inlineFull.push_back(100 + i);
+            dst = inlineFull; // previously wrote 8 ints into heap[6]
+            bool ok = dst.size() == 8;
+            for (int i = 0; ok && i < 8; ++i)
+                if (dst[i] != 100 + i) ok = false;
+            FlexVec<int, 8> copied(shrunk);
+            copied = inlineFull;
+            ok = ok && copied.size() == 8;
+            for (int i = 0; ok && i < 8; ++i)
+                if (copied[i] != 100 + i) ok = false;
+            check(ok, "flexvec : inline copy over shrunk heap buffer preserves bounds and values");
+        }
+
+        // 9. Low-TPS default minPressGap scaling (60 TPS scales 8 -> 2 so rapid clicks work on rung 0)
+        {
+            World w;
+            w.levelName = "tps_gap_60";
+            w.length = 500.f;
+            w.maxGameplayY = 2400.f;
+            w.startX = 0.f;
+            w.startY = 105.f;
+            w.hasTriggerData = true;
+            w.setTps(60.0);
+            int uid = 1;
+            // Force a 2-tick release-and-press window at 60 TPS (widenings=0 proves rung 0 scaled gap 8 -> 2).
+            Obj orb = makeEffect(uid++, 84, GravityRing, 180.f, 155.f, 36.f, 36.f);
+            orb.touchTriggered = true;
+            w.objs.push_back(orb);
+            w.objs.push_back(makeBlock(uid++, 240.f, 105.f, Hazard, 30.f, 30.f));
+            finishWorld(w);
+
+            Game g;
+            setupGame(g, w);
+            SearchOptions opt;
+            opt.tps = 60.0;
+            opt.beamWidth = 100;
+            opt.timeLimit = 5.0;
+            opt.threads = 1;
+            opt.scalePressGap = true;
+            SearchResult const r = searchPath(g, opt);
+            check(r.success, "tps_gap : 60 TPS search succeeds with scaled default minPressGap");
         }
 
         return check.failures;

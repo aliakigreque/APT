@@ -1344,9 +1344,12 @@ namespace ap::sim {
             }
         if (total == 0 || domCount * 2 < total) domKiller = 0;
         int const deadXBucket = static_cast<int>(std::floor(lastLiveX / 60.f));
-        bool const lowWidth = live.size() * 20 <= static_cast<size_t>(std::max(1, beam));
-        bool const isWide = lowWidth ? (beam >= std::min(opt.maxBeamWidth, 800))
-                                     : (beam >= std::min(opt.maxBeamWidth, 1600));
+        bool const saturatedSinceRestart = peakLayerSinceRestart >= std::max(1, beam);
+        bool const lowWidth = !saturatedSinceRestart && peakLayerSinceRestart * 4 <= std::max(1, beam) &&
+                              live.size() * 20 <= static_cast<size_t>(std::max(1, beam));
+        int const wideTarget = lowWidth ? std::min(opt.maxBeamWidth, std::max(800, opt.beamWidth * 4))
+                                        : std::min(opt.maxBeamWidth, std::max(1600, opt.beamWidth * 16));
+        bool const isWide = beam >= wideTarget;
         bool const isFine = qY <= opt.quantY * 0.5f || layerQY <= opt.quantY * 0.5f || fineNow;
         bool const isGap1 = gapNow <= 1;
         size_t const learnState = itemTargets.size() + needOff.size() + avoidUids.size() + avoidTouches.size() +
@@ -1369,11 +1372,11 @@ namespace ap::sim {
             spot->maxTickSeen = tick;
             return Flow::Next;
         }
+        if (!lowWidth) spot->lowLayerWidth = false;
         if (isWide && isFine && isGap1) {
             spot->triedWide = true;
             spot->triedFine = true;
             spot->triedGap1 = true;
-            if (!lowWidth) spot->lowLayerWidth = false;
             int const progTol = spot->lowLayerWidth ? scaleTicks(3) : 0;
             if (tick > spot->maxTickSeen + progTol) {
                 spot->maxTickSeen = tick;
@@ -1382,12 +1385,13 @@ namespace ap::sim {
                 spot->maxTickSeen = std::max(spot->maxTickSeen, tick);
                 ++spot->fullCapAttempts;
             }
-            if (spot->fullCapAttempts >= 2 && spot->triedWide && spot->triedFine && spot->triedGap1) {
+            if (spot->fullCapAttempts >= 2 && spot->triedWide && spot->triedFine && spot->triedGap1 &&
+                (spot->lowLayerWidth || popStreak >= 1 || (soft.empty() && hard.size() <= 1))) {
                 if (debugOptions().check)
                     std::fprintf(stderr,
-                                 "[exhausted] tick %d (x~%.0f) : killer %d exhausted (%d full-cap attempts, max tick %d, layer %zu, lowWidth=%d) ; stopping\n",
+                                 "[exhausted] tick %d (x~%.0f) : killer %d exhausted (%d full-cap attempts, max tick %d, layer %zu, peak %d, lowWidth=%d, popStreak=%d) ; stopping\n",
                                  tick, lastLiveX, domKiller, spot->fullCapAttempts, spot->maxTickSeen, live.size(),
-                                 spot->lowLayerWidth ? 1 : 0);
+                                 peakLayerSinceRestart, spot->lowLayerWidth ? 1 : 0, popStreak);
                 finalResult = finish(-1, false, "no path found (tick " + std::to_string(tick) + ", exhausted)");
                 return Flow::Return;
             }
@@ -1823,7 +1827,7 @@ namespace ap::sim {
             if (loopImpasse) beam = opt.beamWidth;
             qY = opt.quantY;
             qV = opt.quantV;
-            gapNow = opt.minPressGap;
+            gapNow = basePressGap;
             currentRung = 0;
         }
         return Flow::Next;

@@ -93,6 +93,9 @@ namespace ap::sim {
         tps = (opt.tps == 240.0 && start.world && start.world->tps != 240.0) ? start.world->tps : opt.tps;
         if (!(tps > 0.0) || !std::isfinite(tps)) tps = 240.0;
         tpsScale = (tps == 240.0) ? 1.0 : (tps / 240.0);
+        basePressGap = std::max(1, opt.minPressGap);
+        if (opt.scalePressGap && tpsScale != 1.0)
+            basePressGap = std::clamp(scaleTicks(opt.minPressGap), 1, 32);
         for (int i = 0; i < kNLadder; ++i) {
             scaledLadder[static_cast<size_t>(i)] = kLadder[i];
             scaledLadder[static_cast<size_t>(i)].back = scaleTicks(kLadder[i].back);
@@ -496,7 +499,7 @@ namespace ap::sim {
         rootTick = start.tick;
         beam = opt.beamWidth;
         widenedAtTick = -1;
-        gapNow = opt.minPressGap;
+        gapNow = basePressGap;
         currentRung = 0;
         completedSettleStart = -1;
         completedBestDebt = (1 << 30);
@@ -518,6 +521,7 @@ namespace ap::sim {
         if (revisitOn)
             for (auto const& v : opt.priorPath) visitAddXY(v[0], v[1], static_cast<int>(v[2]));
         deadLearns = 0;
+        peakLayerSinceRestart = 0;
         popBeforeTick = std::numeric_limits<int>::max();
         trapSoftFrom = -1;
         qY = opt.quantY;
@@ -631,7 +635,7 @@ namespace ap::sim {
                     !(cancel && cancel->load())) {
                     RobustOptions rOpt;
                     rOpt.apply = true;
-                    rOpt.minPressGap = std::max(1, opt.minPressGap);
+                    rOpt.minPressGap = std::max(1, basePressGap);
                     RobustReport rep;
                     std::vector<uint8_t> centered = robustifyPlan(start, finalResult.inputs, rOpt, &rep, cancel);
                     if (rep.validated && rep.moved > 0 && !(cancel && cancel->load())) {

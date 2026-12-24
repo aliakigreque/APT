@@ -418,7 +418,7 @@ namespace ap::sim {
     // back to the normal beam, grid and press gap once the front passed the spot that needed them
     auto SearchRun::narrowBack() -> void {
         if (spotTick >= 0 && !liveNext.empty() && liveNext[0]->g && liveNext[0]->g->p1.x > spotX + 60.f) {
-            if (beam > opt.beamWidth || qY < opt.quantY || gapNow < opt.minPressGap) {
+            if (beam > opt.beamWidth || qY < opt.quantY || gapNow < basePressGap) {
                 bool merged = false;
                 for (auto& pass : passed)
                     if (std::fabs(pass.x - spotX) <= 90.f) {
@@ -461,12 +461,12 @@ namespace ap::sim {
         }
         frontX = (!liveNext.empty() && liveNext[0]->g) ? liveNext[0]->g->p1.x : 0.f;
         narrowAfter = opt.playedTicks ? scaleTicks(120) : scaleTicks(480);
-        if ((beam > opt.beamWidth || qY != opt.quantY || gapNow != opt.minPressGap) && widenedAtTick >= 0 &&
+        if ((beam > opt.beamWidth || qY != opt.quantY || gapNow != basePressGap) && widenedAtTick >= 0 &&
             tick - widenedAtTick > narrowAfter && frontX > holdX + 60.f && spotTick < 0) {
             beam = opt.beamWidth;
             qY = opt.quantY;
             qV = opt.quantV;
-            gapNow = opt.minPressGap;
+            gapNow = basePressGap;
             currentRung = 0;
         }
     }
@@ -981,6 +981,7 @@ namespace ap::sim {
     // frees the dropped states, records the layer in the history and moves to the next tick
     auto SearchRun::advanceTick() -> void {
         res.stats.maxLayer = std::max(res.stats.maxLayer, static_cast<int>(liveNext.size()));
+        peakLayerSinceRestart = std::max(peakLayerSinceRestart, static_cast<int>(liveNext.size()));
         res.stats.mergeSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - expandEnd).count();
         for (Node* p : liveNext) p->kept = true;
         releaseUnkept(nextBuckets);

@@ -133,7 +133,7 @@ namespace ap::sim {
         int nActs = 0;
         bool const canPress2 = holding2Before || tick - nLastPress2 >= gapHere || (nRing2 && tick - nLastPress2 >= std::min(gapHere, ringGapHere));
         bool const segMode = parentGame->p1.isDart && !twoButtons;
-        int const minSeg = std::max(1, opt.minPressGap / 3);
+        int const minSeg = std::max(1, basePressGap / 3);
         for (int buttons = 0; buttons < (twoButtons ? 4 : 2); ++buttons) {
             if ((buttons & 1) && !canPress) continue;
             if ((buttons & 2) && !canPress2) continue;

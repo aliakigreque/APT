@@ -17,6 +17,7 @@ namespace ap::sim {
         int maxBeamWidth = 40000;
         int horizonTicks = 0;
         int minPressGap = 8;
+        bool scalePressGap = true;
         float quantY = 2.f;
         float quantV = 0.5f;
         bool preferFewInputs = true;

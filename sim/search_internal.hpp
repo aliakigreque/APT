@@ -2094,6 +2094,7 @@ namespace ap::sim::search_impl {
         int completedBestDebt = (1 << 30);
         int beam;
         int widenedAtTick;
+        int basePressGap = 8;
         int gapNow;
         Rung const* ladder;
         int gapForRung(int rung);
@@ -2396,6 +2397,7 @@ namespace ap::sim::search_impl {
             bool lowLayerWidth = true;
         };
         std::vector<ExhaustedSpot> exhaustedSpots;
+        int peakLayerSinceRestart;
         int lastPopRestartTick;
         int lastLostSeen;
         CountTable classCount;

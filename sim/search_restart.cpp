@@ -40,7 +40,7 @@ namespace ap::sim {
     auto SearchRun::gapForRung(int rung) -> int {
         int const gapDiv = ladder[std::min(rung, kNLadder - 1)].gapDiv;
         if (gapDiv <= 0) return 1;
-        return std::max(1, opt.minPressGap / gapDiv);
+        return std::max(1, basePressGap / gapDiv);
     }
 
     auto SearchRun::flyTriesExhausted(float x) -> bool {
@@ -150,6 +150,7 @@ namespace ap::sim {
         for (auto& node : curBuckets[0]) live.push_back(&node);
         history.clear();
         rootTick = atTick;
+        peakLayerSinceRestart = static_cast<int>(live.size());
         if (!roots.empty()) applyPassed(roots[0].g->p1.x);
         calmTicks = 0;
         lastDeathTick = atTick;

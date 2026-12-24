@@ -623,6 +623,7 @@ namespace ap {
         options.tps = tps;
         options.centerClicks = settings.centerClicks;
         options.minPressGap = minGapForTps(settings, tps);
+        options.scalePressGap = false;
         options.horizonTicks = 0;
         options.timeLimit = settings.timeLimit > 0 ? static_cast<double>(settings.timeLimit) : 0.0;
         ThreadPlan const plan = searchThreads(false);
@@ -1168,6 +1169,7 @@ namespace ap {
                 options.maxBeamWidth = std::max(options.beamWidth * 16, 6000);
                 options.tps = tps;
                 options.minPressGap = minGapForTps(settings, tps);
+                options.scalePressGap = false;
                 options.horizonTicks = 0;
                 ThreadPlan const plan = searchThreads(true);
                 options.threads = plan.threads;

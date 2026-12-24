@@ -380,7 +380,7 @@ namespace ap::sim {
             beam = opt.beamWidth;
             qY = opt.quantY;
             qV = opt.quantV;
-            gapNow = opt.minPressGap;
+            gapNow = basePressGap;
             currentRung = 0;
             for (auto& b : nextBuckets)
                 for (auto& node : b) node.kept = false;
@@ -596,7 +596,7 @@ namespace ap::sim {
         beam = opt.beamWidth;
         qY = opt.quantY;
         qV = opt.quantV;
-        gapNow = opt.minPressGap;
+        gapNow = basePressGap;
         currentRung = 0;
         if (!soft.empty())
             restartFromSoft(soft.back());
