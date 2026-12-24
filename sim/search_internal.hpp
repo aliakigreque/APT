@@ -649,6 +649,44 @@ namespace ap::sim::search_impl {
             return {lo, hi};
         }
 
+        // true if any geometry interval in columns [x, x + ahead] overlaps vertical band [yLo, yHi]
+        bool anyAhead(float x, float ahead, float yLo, float yHi) const {
+            long const c0 = std::max<long>(0, static_cast<long>(std::floor((x - x0) / 30.f)));
+            long const c1 = std::min<long>(static_cast<long>(numCols) - 1,
+                                           static_cast<long>(std::floor((x + ahead - x0) / 30.f)));
+            if (c0 > c1 || numCols == 0) return false;
+            for (long c = c0; c <= c1; ++c) {
+                size_t const cu = static_cast<size_t>(c);
+                for (uint32_t i = colOff[cu], e = colOff[cu + 1]; i < e; ++i) {
+                    auto const& iv = colData[i];
+                    if (iv.second > yLo && iv.first < yHi) return true;
+                }
+            }
+            return false;
+        }
+
+        // true if supporting floor is missing directly below [x, x + ahead] (a pit/drop ahead)
+        bool dropAhead(float x, float ahead, float groundY, float footY) const {
+            if (footY <= groundY + 1.f) return false;
+            long const c0 = std::max<long>(0, static_cast<long>(std::floor((x - x0) / 30.f)));
+            long const c1 = std::min<long>(static_cast<long>(numCols) - 1,
+                                           static_cast<long>(std::floor((x + ahead - x0) / 30.f)));
+            if (c0 > c1 || numCols == 0) return true;
+            for (long c = c0; c <= c1; ++c) {
+                size_t const cu = static_cast<size_t>(c);
+                bool supported = false;
+                for (uint32_t i = colOff[cu], e = colOff[cu + 1]; i < e; ++i) {
+                    auto const& iv = colData[i];
+                    if (iv.second >= footY - 2.f && iv.second <= footY + 2.f) {
+                        supported = true;
+                        break;
+                    }
+                }
+                if (!supported) return true;
+            }
+            return false;
+        }
+
         // 1 on the roof of the structure, 2 under its bottom, 0 inside (or nothing around); zero-alloc O(1)/O(log K)
         int escaped(float x, float y, float groundY) const {
             long const c = static_cast<long>(std::floor((x - x0) / 30.f));
@@ -2037,6 +2075,7 @@ namespace ap::sim::search_impl {
         };
         std::vector<ClickZone> clickZones;
         bool hasClickCountGoal = false;
+        std::vector<int> watchCountItems;
         float itemRewardUntilX;
         struct PaceItem {
             int item;
@@ -2234,6 +2273,7 @@ namespace ap::sim::search_impl {
         bool inDeadChoice(int idx) const;
         std::vector<std::pair<float, int>> choiceObjs;
         std::vector<float> ringX;
+        std::vector<float> padX;
         bool hasEventTrigger = false;
         static constexpr int kDeadChoiceKiller = -20;
         static constexpr int kMaxDeadChoices = 32;
@@ -2308,6 +2348,22 @@ namespace ap::sim::search_impl {
         std::vector<uint64_t> cellsBuf;
         int adaptWidenSeen;
         std::vector<std::pair<float, float>> noAdaptZones;
+        struct RolloutSpan {
+            int startTick = 0;
+            int endTick = 0;
+            float x0 = 0.f;
+            float x1 = 0.f;
+        };
+        std::vector<std::pair<float, float>> noRolloutZones;
+        std::deque<RolloutSpan> rolloutSpans;
+        int nextRolloutTick = 0;
+        int lastRolloutSoftTick = -1000000;
+        int highTpsStride = 1;
+        long rolloutRuns = 0;
+        long rolloutTicks = 0;
+        std::array<long, 8> rolloutRej{};
+        void markNoRolloutNear(int deadTick, float deadX);
+        Flow tryCorridorRollout();
         int calmTicks = 0;
         int lastDeathTick = -1000000;
         int lastDebtRiseTick = -1000000;

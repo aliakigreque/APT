@@ -290,7 +290,8 @@ namespace ap::sim {
                     }
                     if (sameSpeed) continue;
                     bool const ground = !(g.p1.isShip || g.p1.isBird || g.p1.isDart || g.p1.isSwing);
-                    bool otherFloor = opt.speedSepGround && ground && dy > 0.f && cues.structure.separated(it->first, y, yLo, yHi);
+                    bool otherFloor = opt.speedSepGround && ground && dy > 0.f && !(g.world->twoPlayer && g.isDualMode) &&
+                                      cues.structure.separated(it->first, y, yLo, yHi);
                     if (otherFloor && y < yLo && cues.structure.freeAt(it->first, y).first < -1e29f) otherFloor = false;
                     if (otherFloor)
                         for (int m : c.members) {
@@ -313,7 +314,7 @@ namespace ap::sim {
                     }
                 } else if (isPrepaid) {
                     bool reach = dy <= portalReach(g.p1, c) || outside;
-                    if (!reach && !cues.structure.empty() && dy > 0.f) {
+                    if (!reach && !cues.structure.empty() && dy > 0.f && !(g.world->twoPlayer && g.isDualMode)) {
                         Player const& player = g.p1;
                         if (player.isShip || player.isBird || player.isDart || player.isSwing) {
                             bool hasExitPortal = false;

@@ -93,6 +93,7 @@ namespace ap::sim {
         tps = (opt.tps == 240.0 && start.world && start.world->tps != 240.0) ? start.world->tps : opt.tps;
         if (!(tps > 0.0) || !std::isfinite(tps)) tps = 240.0;
         tpsScale = (tps == 240.0) ? 1.0 : (tps / 240.0);
+        highTpsStride = (tps > 240.0) ? std::clamp(static_cast<int>(std::llround(tps / 240.0)), 1, 8) : 1;
         basePressGap = std::max(1, opt.minPressGap);
         if (opt.scalePressGap && tpsScale != 1.0)
             basePressGap = std::clamp(scaleTicks(opt.minPressGap), 1, 32);
@@ -221,18 +222,19 @@ namespace ap::sim {
                 if ((o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) && start.world->trigOf(o).targetGroup > 0)
                     choiceObjs.emplace_back(o.x, static_cast<int>(k));
                 if (o.isRing()) ringX.push_back(o.x);
+                if (o.isPad()) padX.push_back(o.x);
                 if (o.cls == 1 && o.id == ObjId::EventTrigger) hasEventTrigger = true;
             }
             std::sort(choiceObjs.begin(), choiceObjs.end());
             std::sort(ringX.begin(), ringX.end());
+            std::sort(padX.begin(), padX.end());
             if (opt.emptyCost > 0) buildEmpty(*start.world, cues.empty);
             if (opt.extentCost > 0) buildExtent(*start.world, cues.extent, 105.f);
 
             if (opt.pruneVoid && !start.world->platformer) buildVoidHull(*start.world, cues.voidHull);
             if (opt.awayKill > 0 && !start.world->platformer && !start.world->twoPlayer)
                 cues.presence.build(*start.world);
-            if ((opt.escapeKill > 0 || opt.escapeCost > 0 || opt.speedSepGround) && !start.world->platformer &&
-                !start.world->twoPlayer)
+            if ((opt.escapeKill > 0 || opt.escapeCost > 0 || opt.speedSepGround) && !start.world->platformer)
                 cues.structure.build(*start.world);
             if (!start.world->platformer) {
                 constexpr float kEndSlack = 900.f;
@@ -286,6 +288,13 @@ namespace ap::sim {
             if (debugOptions().check)
                 for (auto const& z : clickZones)
                     std::fprintf(stderr, "[counter] clicks owed x %.0f .. %.0f (object %d -> %d)\n", z.x0, z.x1, z.item, z.count);
+            watchCountItems.clear();
+            for (auto const& z : clickZones) watchCountItems.push_back(z.item);
+            if (hasClickCountGoal)
+                for (auto const& target : countTargets) watchCountItems.push_back(target.item);
+            std::sort(watchCountItems.begin(), watchCountItems.end());
+            watchCountItems.erase(std::unique(watchCountItems.begin(), watchCountItems.end()), watchCountItems.end());
+            if (watchCountItems.size() > 8) watchCountItems.resize(8);
         }
         itemRewardUntilX = std::numeric_limits<float>::infinity();
         if (start.world && start.trig.on) {
@@ -517,7 +526,7 @@ namespace ap::sim {
         lastAwayKillX = -1e30f;
         lastRevisitKillTick = std::numeric_limits<int>::min() / 2;
         lastRevisitX = 0.f;
-        revisitOn = opt.revisitKill && !(start.world && (start.world->platformer || start.world->twoPlayer));
+        revisitOn = opt.revisitKill && !(start.world && start.world->platformer);
         if (revisitOn)
             for (auto const& v : opt.priorPath) visitAddXY(v[0], v[1], static_cast<int>(v[2]));
         deadLearns = 0;
@@ -579,6 +588,10 @@ namespace ap::sim {
         shardSort.assign(static_cast<size_t>(nThreads), {});
         missRectsOf.assign(static_cast<size_t>(nThreads), {});
         adaptWidenSeen = 0;
+        noRolloutZones.clear();
+        rolloutSpans.clear();
+        nextRolloutTick = start.tick;
+        lastRolloutSoftTick = std::numeric_limits<int>::min() / 2;
         calmTicks = 0;
         lastDeathTick = start.tick;
         lastDebtRiseTick = std::numeric_limits<int>::min() / 2;
@@ -665,6 +678,7 @@ namespace ap::sim {
                 }
                 return std::move(finalResult);
             }
+            if (tryCorridorRollout() == Flow::Continue) continue;
             prepareLayer();
             expandLayer();
             countKills();

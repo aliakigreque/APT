@@ -33,6 +33,7 @@ namespace ap::sim {
         if (prevMinDebt >= 0 && minDebt > prevMinDebt) {
             lastDebtRiseTick = tick;
             calmTicks = 0;
+            markNoRolloutNear(tick, lastLiveX);
             findMissedPortal();
             tryFlyExit();
             checkNominalBeam();

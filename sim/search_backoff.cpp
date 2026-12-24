@@ -7,6 +7,7 @@ namespace ap::sim {
     // every state died: learns why (kills, traps, missed portals, items) and restarts wider or from an earlier point
     auto SearchRun::backOff() -> Flow {
         if (liveNext.empty()) {
+            markNoRolloutNear(tick, lastLiveX);
             if (Flow const flow = learnDeadChoice(); flow != Flow::Next) return flow;
             allowKilledZones();
             checkDeadPortals();
@@ -1373,6 +1374,20 @@ namespace ap::sim {
             return Flow::Next;
         }
         if (!lowWidth) spot->lowLayerWidth = false;
+        // If popStreak >= 1 already popped further back after a full-capability failure (wide+fine+gap=1)
+        // and still hits the exact same dead end with no progress, stop instead of replaying streaks 1..4.
+        if (spot->triedWide && spot->triedFine && spot->triedGap1 && popStreak >= 1 && isWide &&
+            tick <= spot->maxTickSeen) {
+            ++spot->fullCapAttempts;
+            if (spot->fullCapAttempts >= 2) {
+                if (debugOptions().check)
+                    std::fprintf(stderr,
+                                 "[exhausted] tick %d (x~%.0f) : killer %d exhausted on popStreak=%d (%d attempts, max tick %d) ; stopping\n",
+                                 tick, lastLiveX, domKiller, popStreak, spot->fullCapAttempts, spot->maxTickSeen);
+                finalResult = finish(-1, false, "no path found (tick " + std::to_string(tick) + ", exhausted)");
+                return Flow::Return;
+            }
+        }
         if (isWide && isFine && isGap1) {
             spot->triedWide = true;
             spot->triedFine = true;
@@ -1385,8 +1400,8 @@ namespace ap::sim {
                 spot->maxTickSeen = std::max(spot->maxTickSeen, tick);
                 ++spot->fullCapAttempts;
             }
-            if (spot->fullCapAttempts >= 2 && spot->triedWide && spot->triedFine && spot->triedGap1 &&
-                (spot->lowLayerWidth || popStreak >= 1 || (soft.empty() && hard.size() <= 1))) {
+            if ((spot->fullCapAttempts >= 2 || rootTick == res.startTick) && spot->triedWide && spot->triedFine &&
+                spot->triedGap1 && (spot->lowLayerWidth || popStreak >= 1 || (soft.empty() && hard.size() <= 1))) {
                 if (debugOptions().check)
                     std::fprintf(stderr,
                                  "[exhausted] tick %d (x~%.0f) : killer %d exhausted (%d full-cap attempts, max tick %d, layer %zu, peak %d, lowWidth=%d, popStreak=%d) ; stopping\n",
@@ -1413,6 +1428,12 @@ namespace ap::sim {
             rungOf = &spotRungs.back().second;
         }
         if (loopImpasse) *rungOf = std::max(*rungOf, kNRungs);
+        // After rung 5 (beam x16, q/1, gap/2) fails at a narrow funnel dead end (live*20 <= beam),
+        // skip the weaker/redundant intermediate wide rungs (6: gap/1, 7: gap/4) and go straight to rung 8 (q/2, gap=1).
+        if ((*rungOf == 6 || *rungOf == 7) && beam >= std::min(opt.maxBeamWidth, opt.beamWidth * 16) &&
+            live.size() * 20 <= static_cast<size_t>(std::max(1, beam))) {
+            *rungOf = 8;
+        }
     }
 
     // on the 4th rung, learns the portals just behind the front as places to try

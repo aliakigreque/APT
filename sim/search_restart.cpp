@@ -72,7 +72,7 @@ namespace ap::sim {
     }
 
     auto SearchRun::visitAdd(Game const& g) -> void {
-        if (revisitOn && !g.died) visitAddXY(g.p1.x, g.p1.y, g.tick);
+        if (revisitOn && !g.died && !g.isDualMode) visitAddXY(g.p1.x, g.p1.y, g.tick);
     }
 
     auto SearchRun::revisited(Game const& g) -> bool {
@@ -232,6 +232,11 @@ namespace ap::sim {
     }
 
     auto SearchRun::finish(int bestIdx, bool success, std::string why) -> SearchResult {
+        if (debugOptions().check) {
+            std::fprintf(stderr, "[rollout] runs=%ld ticks=%ld rej=[forbid=%ld obj=%ld obs=%ld touch=%ld open=%ld narrow=%ld short=%ld]\n",
+                         rolloutRuns, rolloutTicks, rolloutRej[0], rolloutRej[1], rolloutRej[2], rolloutRej[3],
+                         rolloutRej[4], rolloutRej[5], rolloutRej[6]);
+        }
         if (debugOptions().check && bestIdx >= 0) {
             std::map<std::pair<int, char>, std::pair<int, int>> byDebtMode;
             for (Node* node : live) {

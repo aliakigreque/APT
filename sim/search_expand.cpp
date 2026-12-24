@@ -139,6 +139,45 @@ namespace ap::sim {
             if ((buttons & 2) && !canPress2) continue;
             acts[nActs++] = static_cast<uint8_t>(buttons);
         }
+        // High-TPS rung-0 action-stride: when tps > 240 on rung 0 and state has safe clearance,
+        // coalesce branching decisions to stride ticks (instantly dropping to 1 near hazards/orbs/portals/pads/triggers).
+        if (highTpsStride > 1 && currentRung == 0 && !twoButtons && !opt.playedTicks && nActs == 2 &&
+            (tick % highTpsStride) != 0 && !fineNow && !zoneHold && !choiceHeld &&
+            !hasClickCountGoal && clickZones.empty() && !parentGame->p1.controlsDisabled &&
+            !parentGame->p1.isDashing && !parentGame->p1.isOnSlope && !parentGame->p1.wasOnSlope &&
+            parentGame->p1.touchingRings.n == 0 && (!parentGame->isDualMode || parentGame->p2.touchingRings.n == 0) &&
+            parentGame->hazGap > 18.f && parentGame->obbGap > 18.f) {
+            bool nearEvent = false;
+            float const look = 40.f;
+            if (!cues.passX.empty()) {
+                auto it = std::lower_bound(cues.passX.begin(), cues.passX.end(),
+                                           std::make_pair(prevX - 30.f, -(1 << 30)));
+                if (it != cues.passX.end() && it->first <= prevX + look) nearEvent = true;
+            }
+            if (!nearEvent && !ringX.empty()) {
+                auto it = std::lower_bound(ringX.begin(), ringX.end(), prevX - 20.f);
+                if (it != ringX.end() && *it <= prevX + look) nearEvent = true;
+            }
+            if (!nearEvent && !padX.empty()) {
+                auto it = std::lower_bound(padX.begin(), padX.end(), prevX - 20.f);
+                if (it != padX.end() && *it <= prevX + look) nearEvent = true;
+            }
+            if (!nearEvent && !choiceObjs.empty()) {
+                auto it = std::lower_bound(choiceObjs.begin(), choiceObjs.end(), std::make_pair(prevX - 20.f, -1));
+                if (it != choiceObjs.end() && it->first <= prevX + look) nearEvent = true;
+            }
+            if (!nearEvent && parentGame->trig.on) {
+                for (TouchAction const& a : parentGame->trig.r().touches)
+                    if (!a.stopped && !a.paused) {
+                        nearEvent = true;
+                        break;
+                    }
+            }
+            if (!nearEvent) {
+                acts[0] = holdingBefore ? 1 : 0;
+                nActs = 1;
+            }
+        }
         // Safe rung-0 redundant-input pruning: in cube mode, when airborne, rising cleanly far from floor/ceiling,
         // not holding, not touching any ring, no ring ahead for buffering, no active touch/event triggers,
         // starting a brand-new midair press is deferred (completely relaxed on currentRung >= 1).
@@ -350,7 +389,7 @@ namespace ap::sim {
                 }
             }
 
-        if (!c.game->died && revisitOn && c.game->p1.x < pn.prevX - kRevisitJump && !c.game->isPlatformer &&
+        if (!c.game->died && revisitOn && !c.game->isDualMode && c.game->p1.x < pn.prevX - kRevisitJump && !c.game->isPlatformer &&
             revisited(*c.game)) {
             bool ok = false;
             for (auto const& z : revisitOk)
@@ -369,7 +408,8 @@ namespace ap::sim {
     // counts the ticks the child spends away from every object of the level, and kills it after too many
     auto SearchRun::checkPresence(ExpandWorker& wk, ParentInfo& pn, int ai, ChildStep& c) -> void {
         c.cAway = pn.nAway;
-        if (!c.game->died && cues.presence.ok() && !c.game->isPlatformer) {
+        if (!c.game->died && cues.presence.ok() && !c.game->isPlatformer &&
+            !(c.game->world->twoPlayer && c.game->isDualMode)) {
             int const presence1 =
                     c.inEndZone ? 1 : cues.presence.any(*c.game, c.game->p1.x, c.game->p1.y, opt.awayRx, opt.awayRy);
             int const presence2 =
@@ -483,9 +523,10 @@ namespace ap::sim {
 
     // escape rules: the child left the level's structure above or below (cost, then kill)
     auto SearchRun::checkEscape(ExpandWorker& wk, ParentInfo& pn, int ai, ChildStep& c) -> void {
+        bool const dual2P = c.game->world->twoPlayer && c.game->isDualMode;
         bool const escOn =
-                (escapeKill > 0 || opt.escapeCost > 0) && !c.game->died && !c.game->isPlatformer && !c.inEndZone;
-        bool const roofOn = opt.escapeRoofCost > 0 && !c.game->died && !c.game->isPlatformer && !c.inEndZone;
+                (escapeKill > 0 || opt.escapeCost > 0) && !c.game->died && !c.game->isPlatformer && !c.inEndZone && !dual2P;
+        bool const roofOn = opt.escapeRoofCost > 0 && !c.game->died && !c.game->isPlatformer && !c.inEndZone && !dual2P;
         if (!c.game->died && !c.game->isPlatformer && !c.inEndZone) c.cSpan.tpNote(*c.game);
         int const escSide = (escOn || roofOn) ? escapeSide(*c.game, c.cSpan) : 0;
         if (escOn) c.cSpan.escStep(escSide == 2 || (escSide == 1 && opt.escapeRoof), 0);

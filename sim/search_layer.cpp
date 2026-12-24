@@ -272,13 +272,13 @@ namespace ap::sim {
                                 uint64_t const fragBits = static_cast<uint64_t>(std::min(p->frag, 0xff)) & 0xffu;
                                 uint64_t const pressBits =
                                         static_cast<uint64_t>(std::clamp(p->lastPress + 0xffff - tick, 0, 0xffff));
-                                uint64_t const hashBits =
+                                uint64_t const tieBits =
                                         (tieSalt ? KeyHash::splitmix(p->keyHash ^ tieSalt) : p->keyHash) & 0xfffffu;
                                 uint64_t const debtBits =
                                         g_debtFirst ? static_cast<uint64_t>(std::clamp(p->debt, 0, 15)) : 0u;
                                 sortS[wp++] = {
                                         (debtBits << 60) | (costBits << 44) | (fragBits << 36) | (pressBits << 20) |
-                                                hashBits,
+                                                tieBits,
                                         p};
                             }
                             sortS.resize(wp);
@@ -388,11 +388,11 @@ namespace ap::sim {
                 uint64_t const costBits = static_cast<uint64_t>(std::min(p->cost, 0xffff)) & 0xffffu;
                 uint64_t const fragBits = static_cast<uint64_t>(std::min(p->frag, 0xff)) & 0xffu;
                 uint64_t const pressBits = static_cast<uint64_t>(std::clamp(p->lastPress + 0xffff - tick, 0, 0xffff));
-                uint64_t const hashBits =
+                uint64_t const tieBits =
                         (tieSalt ? KeyHash::splitmix(p->keyHash ^ tieSalt) : p->keyHash) & 0xfffffu;
                 uint64_t const debtBits = g_debtFirst ? static_cast<uint64_t>(std::clamp(p->debt, 0, 15)) : 0u;
                 sortBuf.emplace_back(
-                        (debtBits << 60) | (costBits << 44) | (fragBits << 36) | (pressBits << 20) | hashBits, p);
+                        (debtBits << 60) | (costBits << 44) | (fragBits << 36) | (pressBits << 20) | tieBits, p);
             }
             std::sort(sortBuf.begin(), sortBuf.end(), [](auto const& a, auto const& b) {
                 return a.first != b.first ? a.first < b.first : nodeLess(*a.second, *b.second);
@@ -531,7 +531,7 @@ namespace ap::sim {
                 }
                 bool const noRecentDeath = (lastTotalDeaths == 0) && (tick - lastDeathTick > scaleTicks(12));
                 bool const debtStable = (liveNext[0]->debt == 0) || (tick - lastDebtRiseTick > scaleTicks(48));
-                float const lookAhead = (flying ? 260.f : 320.f) * std::max(0.7f, front.playerSpeed);
+                float const lookAhead = (front.isDart ? 120.f : (flying ? 220.f : 300.f)) * std::max(0.7f, front.playerSpeed);
                 auto pIt = std::lower_bound(cues.passX.begin(), cues.passX.end(),
                                             std::make_pair(front.x - 30.f, -(1 << 30)));
                 bool const objAhead = (pIt != cues.passX.end() && pIt->first <= front.x + lookAhead);
@@ -561,18 +561,24 @@ namespace ap::sim {
                 calmTicks = 0;
 
             bool const exactClickGoal = !clickZones.empty() || hasClickCountGoal;
-            bool const canNarrowFlying = flying && !exactClickGoal && !flyingObjNear && !fineNow && !zoneHold &&
+            bool const canNarrowFlying = flying && !flyingObjNear && !fineNow && !zoneHold &&
                                          !choiceHeld && !inNoAdapt && beam == opt.beamWidth && tick >= noReduceUntil &&
                                          (tick - widenedAtTick > scaleTicks(48)) &&
                                          (!liveNext.empty() && liveNext[0]->g &&
-                                          liveNext[0]->g->p1.isDart &&
+                                          (liveNext[0]->g->p1.isDart || (exactClickGoal && !watchCountItems.empty())) &&
                                           liveNext[0]->g->p1.touchingRings.n == 0);
             bool const activeAdapt = adaptK > 0 && !inNoAdapt && (!flying || canNarrowFlying) && !fineNow &&
                                      !zoneHold && !choiceHeld && beam == opt.beamWidth && tick >= noReduceUntil;
             int effK = adaptK;
             int effMin = adaptMin;
             float cellYStep = 12.f;
-            if (!flying) {
+            if (exactClickGoal && !watchCountItems.empty()) {
+                // General item-count-aware adaptive bucketing: preserve distinct watched item counts
+                // per quantized (mode, y, vy) cell, narrowing gently without dropping needed counts.
+                effK = (corridorCalm && calmTicks >= scaleTicks(24)) ? 2 : 3;
+                effMin = std::min(adaptMin, (corridorCalm && calmTicks >= scaleTicks(24)) ? 32 : 48);
+                cellYStep = flying ? 24.f : 12.f;
+            } else if (!flying) {
                 if (corridorCalm && !exactClickGoal) {
                     if (calmTicks >= scaleTicks(48) && minHaz >= 24.f && tick - lastDeathTick > scaleTicks(36)) {
                         effK = 2;
@@ -610,6 +616,15 @@ namespace ap::sim {
                             << 30;
                     if (node->g->isDualMode)
                         cell ^= KeyHash::splitmix(static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int>(std::floor(node->g->p2.y / 12.f)))) + 0x1234567ull);
+                    if (exactClickGoal && !watchCountItems.empty() && node->g->trig.on) {
+                        uint64_t itemHash = 0x517cc1b727220a95ull;
+                        for (int id : watchCountItems) {
+                            int const val = trigItemValue(*node->g, id);
+                            itemHash = KeyHash::splitmix(itemHash ^ (static_cast<uint64_t>(static_cast<uint32_t>(id)) << 32) ^
+                                                         static_cast<uint64_t>(static_cast<uint32_t>(val)));
+                        }
+                        cell ^= itemHash;
+                    }
                     cellsBuf.push_back(cell);
                 }
                 std::sort(cellsBuf.begin(), cellsBuf.end());
@@ -767,6 +782,36 @@ namespace ap::sim {
                             ++bandUses;
                             pick(i);
                         }
+                    }
+                }
+
+                if ((!clickZones.empty() || hasClickCountGoal) && !watchCountItems.empty() && maxKeep >= 16 &&
+                    static_cast<int>(pickedList.size()) < maxKeep) {
+                    size_t const itemReserveMax =
+                            std::min(static_cast<size_t>(maxKeep),
+                                     pickedList.size() + static_cast<size_t>(std::max(8, maxKeep / 3)));
+                    coarseCount.clear();
+                    for (size_t i = 0; i < nNodes; ++i) {
+                        if (!pickMark[i]) continue;
+                        uint64_t ih = 0x517cc1b727220a95ull;
+                        if (liveNext[i]->g && liveNext[i]->g->trig.on)
+                            for (int id : watchCountItems)
+                                ih = KeyHash::splitmix(
+                                        ih ^ (static_cast<uint64_t>(static_cast<uint32_t>(id)) << 32) ^
+                                        static_cast<uint64_t>(static_cast<uint32_t>(trigItemValue(*liveNext[i]->g, id))));
+                        coarseCount[ih] = 1;
+                    }
+                    for (size_t i = 0; i < nNodes && pickedList.size() < itemReserveMax; ++i) {
+                        if (pickMark[i]) continue;
+                        uint64_t ih = 0x517cc1b727220a95ull;
+                        if (liveNext[i]->g && liveNext[i]->g->trig.on)
+                            for (int id : watchCountItems)
+                                ih = KeyHash::splitmix(
+                                        ih ^ (static_cast<uint64_t>(static_cast<uint32_t>(id)) << 32) ^
+                                        static_cast<uint64_t>(static_cast<uint32_t>(trigItemValue(*liveNext[i]->g, id))));
+                        if (coarseCount.contains(ih)) continue;
+                        coarseCount[ih] = 1;
+                        pick(i);
                     }
                 }
 
@@ -976,6 +1021,432 @@ namespace ap::sim {
                                         node.g ? node.g->p1.yVelocity : 0.0);
                         }
         }
+    }
+
+    // disables speculative corridor rollout across spans implicated in a downstream dead end or debt rise
+    auto SearchRun::markNoRolloutNear(int deadTick, float deadX) -> void {
+        int const backTicks = scaleTicks(960);
+        for (auto const& sp : rolloutSpans) {
+            if (sp.endTick < deadTick - backTicks && !(sp.x1 >= deadX - 2400.f && sp.x0 <= deadX + 300.f)) continue;
+            float x0 = sp.x0 - 600.f;
+            float x1 = sp.x1 + 900.f;
+            bool merged = false;
+            for (auto& z : noRolloutZones) {
+                if (x0 <= z.second && x1 >= z.first) {
+                    z.first = std::min(z.first, x0);
+                    z.second = std::max(z.second, x1);
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged && noRolloutZones.size() < 128) noRolloutZones.emplace_back(x0, x1);
+        }
+    }
+
+    // speculative 1-lane exact-physics corridor rollout on rung 0 (calls exact stepTick; fully reversible via backoff + noRolloutZones)
+    auto SearchRun::tryCorridorRollout() -> Flow {
+        if (opt.playedTicks || track.on || currentRung != 0 || fineNow || zoneHold || choiceHeld ||
+            beam != opt.beamWidth || live.empty())
+            return Flow::Next;
+        if (hasClickCountGoal || !clickZones.empty() || !itemTargets.empty() || !groupGoals.empty())
+            return Flow::Next;
+        if (tick < nextRolloutTick || tick < noReduceUntil || tick >= endTick) return Flow::Next;
+        bool const heavyDeaths = lastTotalDeaths > 0 && (lastTotalExpanded < 20 || lastTotalDeaths * 4 >= lastTotalExpanded);
+        if (heavyDeaths || tick - lastDebtRiseTick <= scaleTicks(24) || tick - widenedAtTick <= scaleTicks(24))
+            return Flow::Next;
+        Node* const lead = live[0];
+        if (!lead->g || lead->g->died || lead->g->completed || !lead->g->world || lead->g->isPlatformer ||
+            lead->g->isDualMode || lead->g->p1.isSideways || lead->g->p1.isGoingLeft ||
+            lead->g->p1.controlsDisabled || lead->g->p1.isDashing || lead->g->p1.touchingRings.n != 0)
+            return Flow::Next;
+        if (lead->debt != 0 || lead->away > 0 || cues.structure.empty()) return Flow::Next;
+        Game const& g0 = *lead->g;
+        Player const& p0 = g0.p1;
+        bool const flying0 = p0.isShip || p0.isBird || p0.isDart || p0.isSwing;
+        float const minHaz0 = p0.isDart ? 8.f : (flying0 ? 12.f : 14.f);
+        if (g0.hazGap < minHaz0 || g0.obbGap < minHaz0) return Flow::Next;
+        auto inForbidden = [&](float x, float ahead) {
+            for (auto const& z : noRolloutZones)
+                if (x + ahead >= z.first && x - 30.f <= z.second) return true;
+            for (auto const& z : noAdaptZones)
+                if (x + ahead >= z.first && x - 30.f <= z.second) return true;
+            for (auto const& a : cues.attract)
+                if (a.cone && a.x > x && a.x - x < 1200.f) return true;
+            return false;
+        };
+        auto objAhead = [&](float x, float look) {
+            if (!cues.passX.empty()) {
+                auto it = std::lower_bound(cues.passX.begin(), cues.passX.end(), std::make_pair(x - 30.f, -(1 << 30)));
+                if (it != cues.passX.end() && it->first <= x + look) return true;
+            }
+            if (!ringX.empty()) {
+                auto it = std::lower_bound(ringX.begin(), ringX.end(), x - 20.f);
+                if (it != ringX.end() && *it <= x + look) return true;
+            }
+            if (!padX.empty()) {
+                auto it = std::lower_bound(padX.begin(), padX.end(), x - 20.f);
+                if (it != padX.end() && *it <= x + look) return true;
+            }
+            if (!choiceObjs.empty()) {
+                auto it = std::lower_bound(choiceObjs.begin(), choiceObjs.end(), std::make_pair(x - 20.f, -1));
+                if (it != choiceObjs.end() && it->first <= x + look) return true;
+            }
+            if (!cues.traps.empty()) {
+                auto it = std::lower_bound(cues.traps.begin(), cues.traps.end(), x + look,
+                                           [](Trap const& t, float v) { return t.x0 <= v; });
+                if (it != cues.traps.begin()) {
+                    --it;
+                    if (it->x1 >= x - 30.f) return true;
+                }
+            }
+            return false;
+        };
+        float const initLook = (p0.isDart ? 90.f : (flying0 ? 120.f : 80.f)) * std::max(0.7f, p0.playerSpeed);
+        if (inForbidden(p0.x, initLook)) {
+            ++rolloutRej[0];
+            nextRolloutTick = tick + scaleTicks(8);
+            return Flow::Next;
+        }
+        if (objAhead(p0.x, initLook)) {
+            ++rolloutRej[1];
+            nextRolloutTick = tick + scaleTicks(8);
+            return Flow::Next;
+        }
+        if (!flying0) {
+            float const halfH = p0.vehicleSize != 1.f ? 9.f : 15.f;
+            float const groundY = 105.f - (15.f - halfH);
+            float const yLo = p0.isUpsideDown ? (p0.y - halfH - 8.f) : (p0.y - halfH + 2.f);
+            float const yHi = p0.isUpsideDown ? (p0.y + halfH - 2.f) : (p0.y + halfH + 8.f);
+            if (!p0.isOnGround || cues.structure.anyAhead(p0.x, initLook, yLo, yHi) ||
+                (!p0.isUpsideDown && cues.structure.dropAhead(p0.x, initLook, groundY, p0.y - halfH))) {
+                ++rolloutRej[2];
+                nextRolloutTick = tick + scaleTicks(8);
+                return Flow::Next;
+            }
+        }
+        if (g0.trig.on) {
+            for (TouchAction const& a : g0.trig.r().touches)
+                if (!a.stopped && !a.paused) {
+                    ++rolloutRej[3];
+                    nextRolloutTick = tick + scaleTicks(16);
+                    return Flow::Next;
+                }
+        }
+        // Only start cube/robot/ball/spider rollout when not holding jump (or cleanly coasting).
+        if (!flying0 && p0.holdingJump) return Flow::Next;
+        char const mode0 = modeCharOf(p0);
+        int const maxK = std::min(tps > 240.0 ? scaleTicks(320) : scaleTicks(160), std::max(0, endTick - tick));
+        int const minAccept = scaleTicks(12);
+        int const trimBack = scaleTicks(p0.isDart ? 12 : (flying0 ? 16 : 8));
+        int const minSeg = std::max(basePressGap, scaleTicks(4));
+        int const minPulseGap = std::max(basePressGap, scaleTicks(12));
+        if (maxK < minAccept) return Flow::Next;
+
+        struct ProbeSnap {
+            Game g;
+            Span span;
+            int cost;
+            int frag;
+            int lastPress;
+            int lastRelease;
+            bool ringSincePress;
+        };
+        Game probe = g0;
+        probe.timingMargin = true;
+        Span span = lead->span;
+        int cost = lead->cost;
+        int frag = lead->frag;
+        int lastPress = lead->lastPress;
+        int lastRelease = lead->lastRelease;
+        bool ringSincePress = lead->ringSincePress;
+        unsigned const baseItemChanges = g0.itemChanges;
+        uint16_t const baseTp1 = p0.tpCount;
+        float const startX = p0.x;
+
+        std::vector<uint8_t> acts;
+        acts.reserve(static_cast<size_t>(maxK));
+        // Store periodic checkpoints inside the probe so trimming back never needs to re-simulate.
+        std::vector<ProbeSnap> snaps;
+        bool hitDone = false;
+        bool curUp = p0.isUpsideDown ? !p0.holdingJump : p0.holdingJump;
+        int lastSwitch = tick - minPulseGap;
+        int simSteps = 0;
+
+        auto chooseAction = [&](int curTick, Game const& g, bool& ok) -> uint8_t {
+            ok = true;
+            Player const& p = g.p1;
+            if (!flying0) {
+                float const halfH = p.vehicleSize != 1.f ? 9.f : 15.f;
+                float const groundY = 105.f - (15.f - halfH);
+                float const yLo = p.isUpsideDown ? (p.y - halfH - 8.f) : (p.y - halfH + 2.f);
+                float const yHi = p.isUpsideDown ? (p.y + halfH - 2.f) : (p.y + halfH + 8.f);
+                float const obsLook = 80.f * std::max(0.7f, p.playerSpeed);
+                if (!p.isOnGround || cues.structure.anyAhead(p.x, obsLook, yLo, yHi) ||
+                    (!p.isUpsideDown && cues.structure.dropAhead(p.x, obsLook, groundY, p.y - halfH))) {
+                    ok = false;
+                }
+                return 0;
+            }
+            float const spd = std::max(0.7f, p.playerSpeed);
+            float const look1 = (p.isDart ? 28.f : 40.f) * spd;
+            float const look2 = (p.isDart ? 56.f : 75.f) * spd;
+            auto const f0 = cues.structure.freeAt(p.x, p.y);
+            auto const f1 = cues.structure.freeAt(p.x + look1, p.y);
+            auto const f2 = cues.structure.freeAt(p.x + look2, p.y);
+            float const lo0 = f0.first < -1e29f ? 105.f : f0.first;
+            float const hi0 = f0.second;
+            float const lo1 = f1.first < -1e29f ? 105.f : f1.first;
+            float const hi1 = f1.second;
+            float const lo2 = f2.first < -1e29f ? 105.f : f2.first;
+            float const hi2 = f2.second;
+            if (!(hi0 < 1e29f && hi1 < 1e29f && hi2 < 1e29f)) {
+                ++rolloutRej[4];
+                ok = false;
+                return 0;
+            }
+            float const minCorr = p.isDart ? 40.f : 52.f;
+            if (hi0 - lo0 < minCorr || hi1 - lo1 < minCorr || hi2 - lo2 < minCorr) {
+                ++rolloutRej[5];
+                ok = false;
+                return 0;
+            }
+            float const pad = p.isDart ? 14.f : 22.f;
+            float const m1 = 0.5f * (lo1 + hi1);
+            float const m2 = 0.5f * (lo2 + hi2);
+            float const mid = std::clamp(0.6f * m1 + 0.4f * m2, lo0 + pad, hi0 - pad);
+            if (p.isDart) {
+                float const deadband = 6.f;
+                bool wantUp = curUp;
+                if (p.y < mid - deadband)
+                    wantUp = true;
+                else if (p.y > mid + deadband)
+                    wantUp = false;
+                bool const curHold = p.holdingJump;
+                bool const wantHold = p.isUpsideDown ? !wantUp : wantUp;
+                if (wantHold != curHold && curTick - lastSwitch < minSeg) return curHold ? 1 : 0;
+                if (wantHold != curHold) {
+                    curUp = wantUp;
+                    lastSwitch = curTick;
+                }
+                return wantHold ? 1 : 0;
+            }
+            if (p.isShip) {
+                double const predY = static_cast<double>(p.y) + 4.0 * p.yVelocity;
+                bool const wantUp = predY < static_cast<double>(mid);
+                bool const curHold = p.holdingJump;
+                bool const wantHold = p.isUpsideDown ? !wantUp : wantUp;
+                if (wantHold != curHold && curTick - lastSwitch < minSeg) return curHold ? 1 : 0;
+                if (wantHold != curHold) lastSwitch = curTick;
+                return wantHold ? 1 : 0;
+            }
+            if (p.isBird) {
+                double const predY = static_cast<double>(p.y) + 3.0 * p.yVelocity;
+                bool const needJump = p.isUpsideDown ? (predY > static_cast<double>(mid) + 12.0)
+                                                     : (predY < static_cast<double>(mid) - 12.0);
+                if (needJump && curTick - lastSwitch >= minPulseGap) {
+                    lastSwitch = curTick;
+                    return 1;
+                }
+                return 0;
+            }
+            // Swing
+            bool const wrongDir = p.isUpsideDown ? (p.y < mid - 10.f && p.yVelocity <= 0.0)
+                                                 : (p.y > mid + 10.f && p.yVelocity >= 0.0);
+            if (wrongDir && curTick - lastSwitch >= minPulseGap) {
+                lastSwitch = curTick;
+                return 1;
+            }
+            return 0;
+        };
+
+        bool earlyStop = false;
+        for (int k = 0; k < maxK; ++k) {
+            int const curTick = tick + k;
+            bool ok = true;
+            uint8_t const act = chooseAction(curTick, probe, ok);
+            if (!ok) {
+                earlyStop = true;
+                break;
+            }
+            float const prevX = probe.p1.x;
+            bool const holdBefore = probe.p1.holdingJump;
+            stepTick(probe, act);
+            ++simSteps;
+            bool const holdNow = (act & 1) != 0;
+            bool const isPress = holdNow && !holdBefore;
+            bool const inEnd = probe.p1.x >= cues.endZoneX;
+            if (probe.died || probe.isDualMode || probe.p1.isSideways || probe.p1.isGoingLeft ||
+                probe.p1.controlsDisabled || probe.p1.isDashing || modeCharOf(probe.p1) != mode0 ||
+                probe.p1.tpCount != baseTp1 || probe.itemChanges != baseItemChanges ||
+                probe.p1.touchingRings.n != 0) {
+                earlyStop = true;
+                break;
+            }
+            if (probe.hazGap < minHaz0 || probe.obbGap < minHaz0) {
+                earlyStop = true;
+                break;
+            }
+            if (opt.extentCost > 0 && !inEnd && outsideExtent(probe, cues.extent, opt.extentMargin)) {
+                earlyStop = true;
+                break;
+            }
+            if (cues.presence.ok() && !inEnd &&
+                cues.presence.any(probe, probe.p1.x, probe.p1.y, opt.awayRx, opt.awayRy) == 0) {
+                earlyStop = true;
+                break;
+            }
+            if (!inEnd && escapeSide(probe, span) != 0) {
+                earlyStop = true;
+                break;
+            }
+            int speedMisses = 0;
+            if (missedPortalsCost(probe, prevX, cues, opt, speedMisses, false) > 0 || speedMisses > 0 ||
+                g_portalMisses > 0) {
+                earlyStop = true;
+                break;
+            }
+            float const lookNow = (p0.isDart ? 60.f : (flying0 ? 100.f : 70.f)) * std::max(0.7f, probe.p1.playerSpeed);
+            if (!probe.completed && (inForbidden(probe.p1.x, lookNow) || objAhead(probe.p1.x, lookNow))) {
+                earlyStop = true;
+                break;
+            }
+            if (isPress) {
+                cost += opt.pressCost;
+                lastPress = curTick;
+                ringSincePress = probe.p1.touchedRing || probe.p1.touchedCustomRing;
+            } else if (holdBefore && !holdNow) {
+                lastRelease = curTick;
+            }
+            if (probe.tickGap < opt.fragileGap) frag += opt.fragileCost;
+            if (probe.obbGap < opt.fragileObbGap) cost += opt.fragileObbCost;
+            span.tpNote(probe);
+            if (!inEnd && stuckKill > 0 &&
+                span.step(probe.p1.x, probe.p1.y, probe.tick, stuckKill, opt.stuckMargin, probe.p1.isGoingLeft)) {
+                earlyStop = true;
+                break;
+            }
+            acts.push_back(act);
+            if (probe.completed) {
+                hitDone = true;
+                break;
+            }
+            if ((acts.size() & 7u) == 0u)
+                snaps.push_back(ProbeSnap{probe, span, cost, frag, lastPress, lastRelease, ringSincePress});
+        }
+        simulated.fetch_add(simSteps, std::memory_order_relaxed);
+        int accepted = static_cast<int>(acts.size());
+        if (!hitDone && earlyStop) accepted -= trimBack;
+        if (accepted < minAccept && !hitDone) {
+            ++rolloutRej[6];
+            nextRolloutTick = tick + scaleTicks(8);
+            return Flow::Next;
+        }
+        ++rolloutRuns;
+        rolloutTicks += accepted;
+        ProbeSnap finalSnap;
+        if (accepted == static_cast<int>(acts.size())) {
+            finalSnap = ProbeSnap{std::move(probe), span, cost, frag, lastPress, lastRelease, ringSincePress};
+        } else {
+            // Rewind to the nearest saved probe snapshot <= accepted and step the remaining <= 7 ticks.
+            int const snapIdx = accepted / 8 - 1;
+            if (snapIdx >= 0 && static_cast<size_t>(snapIdx) < snaps.size()) {
+                finalSnap = std::move(snaps[static_cast<size_t>(snapIdx)]);
+                int const baseK = (snapIdx + 1) * 8;
+                for (int k = baseK; k < accepted; ++k) {
+                    bool const hb = finalSnap.g.p1.holdingJump;
+                    uint8_t const a = acts[static_cast<size_t>(k)];
+                    stepTick(finalSnap.g, a);
+                    ++simSteps;
+                    if (finalSnap.g.died) {
+                        nextRolloutTick = tick + scaleTicks(8);
+                        return Flow::Next;
+                    }
+                    bool const hn = (a & 1) != 0;
+                    if (hn && !hb) {
+                        finalSnap.cost += opt.pressCost;
+                        finalSnap.lastPress = tick + k;
+                        finalSnap.ringSincePress = finalSnap.g.p1.touchedRing || finalSnap.g.p1.touchedCustomRing;
+                    } else if (hb && !hn) {
+                        finalSnap.lastRelease = tick + k;
+                    }
+                    if (finalSnap.g.tickGap < opt.fragileGap) finalSnap.frag += opt.fragileCost;
+                    if (finalSnap.g.obbGap < opt.fragileObbGap) finalSnap.cost += opt.fragileObbCost;
+                    finalSnap.span.tpNote(finalSnap.g);
+                }
+            } else {
+                nextRolloutTick = tick + scaleTicks(8);
+                return Flow::Next;
+            }
+            acts.resize(static_cast<size_t>(accepted));
+        }
+
+        // Save a soft checkpoint before collapsing to the 1-lane rollout so any downstream dead end can restore cleanly.
+        if (soft.empty() || tick - lastRolloutSoftTick >= scaleTicks(240)) {
+            makeSoft();
+            lastRolloutSoftTick = tick;
+        }
+        rolloutSpans.push_back(RolloutSpan{tick, tick + accepted, startX, finalSnap.g.p1.x});
+        while (rolloutSpans.size() > 64) rolloutSpans.pop_front();
+
+        for (int k = 0; k < accepted; ++k) {
+            std::vector<std::pair<int32_t, uint8_t>> layer;
+            layer.emplace_back(0, acts[static_cast<size_t>(k)]);
+            history.push_back(std::move(layer));
+        }
+        for (int w = 0; w < nThreads; ++w) nextBuckets[static_cast<size_t>(w)].clear();
+        nextBuckets[0].emplace_back();
+        Node& node = nextBuckets[0].back();
+        node.g = arenas[0].alloc();
+        *node.g = std::move(finalSnap.g);
+        node.owner = 0;
+        node.parent = 0;
+        node.action = acts.back();
+        node.cost = finalSnap.cost;
+        node.frag = finalSnap.frag;
+        node.debt = 0;
+        node.pdebt = 0;
+        node.away = -1;
+        node.span = finalSnap.span;
+        node.lastPress = finalSnap.lastPress;
+        node.lastRelease = finalSnap.lastRelease;
+        node.lastPress2 = lead->lastPress2;
+        node.lastRelease2 = lead->lastRelease2;
+        node.ringSincePress = finalSnap.ringSincePress;
+        node.ringSincePress2 = false;
+        node.backX = lead->backX;
+        node.backSig = lead->backSig;
+        node.backSigP = lead->backSigP;
+        node.backN = lead->backN;
+        node.backTick0 = lead->backTick0;
+        node.lin0 = lead->lin0;
+        node.lin1 = lead->lin1;
+        node.key = makeKey(*node.g, qY, qV);
+        node.keyHash = static_cast<uint64_t>(KeyHash{}(node.key));
+        node.trigH = node.g->trig.on ? trigHashMain(*node.g) : 0u;
+        node.trigHOk = true;
+        node.mergeHash = node.trigH
+                                 ? KeyHash::splitmix(node.keyHash ^ (static_cast<uint64_t>(node.trigH) * 0x9e3779b97f4a7c15ull))
+                                 : node.keyHash;
+        node.cls = classOfState(node.key, *node.g);
+        node.trigSig = computeTrigSig(*node.g);
+        node.trigSigOk = true;
+        node.kept = false;
+        node.dead = false;
+
+        for (Node* old : live) old->kept = false;
+        releaseUnkept(curBuckets);
+        for (auto& a : arenas) a.flushDeferred();
+        curBuckets.swap(nextBuckets);
+        live.assign(1, &curBuckets[0][0]);
+        tick += accepted;
+        lastLiveX = live[0]->g->p1.x;
+        res.stats.maxLayer = std::max(res.stats.maxLayer, 1);
+        peakLayerSinceRestart = std::max(peakLayerSinceRestart, 1);
+        nextRolloutTick = tick + scaleTicks(4);
+        keepSoftPoint();
+        publishPrefix();
+        if (progress && (tick & 31) != 0) progress(tick, 1);
+        return Flow::Continue;
     }
 
     // frees the dropped states, records the layer in the history and moves to the next tick
