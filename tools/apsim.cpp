@@ -1234,6 +1234,12 @@ namespace {
             }
             else if (!std::strcmp(argv[i], "--center-clicks"))
                 opt.centerClicks = true;
+            else if (!std::strcmp(argv[i], "--human"))
+                opt.humanClicks = true;
+            else if (!std::strcmp(argv[i], "--anti-secret-way"))
+                opt.antiSecretWay = true;
+            else if (!std::strcmp(argv[i], "--no-anti-secret-way"))
+                opt.antiSecretWay = false;
             else if (!std::strcmp(argv[i], "--nofragile")) {
                 opt.fragileCost = 0;
                 opt.fragileObbCost = 0;
@@ -1765,8 +1771,38 @@ namespace {
             resetGameWithCarryOver(replay, co);
         }
         int const dumpEvery = debugOptions().pathEvery;
-        for (uint8_t b : r.inputs) {
+        double clrSum = 0.0;
+        float clrMin = 1e9f;
+        int clrCount = 0;
+        int lastPressTick = -1000000;
+        int minPressGap = 1 << 30;
+        long pressGapSum = 0;
+        int pressGapCount = 0;
+        uint8_t prevAct = 0;
+        for (size_t idx = 0; idx < r.inputs.size(); ++idx) {
+            uint8_t const b = r.inputs[idx];
+            if (((b & 1) && !(prevAct & 1)) || ((b & 2) && !(prevAct & 2))) {
+                int const t = static_cast<int>(idx);
+                if (lastPressTick > -100000) {
+                    int const gNow = t - lastPressTick;
+                    minPressGap = std::min(minPressGap, gNow);
+                    pressGapSum += gNow;
+                    ++pressGapCount;
+                }
+                lastPressTick = t;
+            }
+            prevAct = b;
             stepTick(replay, b);
+            if (opt.humanClicks || opt.centerClicks) {
+                if (replay.p1.isShip || replay.p1.isDart || replay.p1.isBird || replay.p1.isSwing) {
+                    float const mg = std::min(replay.hazGap, replay.obbGap);
+                    if (mg < 1e8f) {
+                        clrMin = std::min(clrMin, mg);
+                        clrSum += std::max(0.f, mg);
+                        ++clrCount;
+                    }
+                }
+            }
             if (dumpEvery > 0 && replay.tick % dumpEvery == 0)
                 std::printf("  path tick %d : x=%.1f y=%.1f mode %c%s speed %.2f\n", replay.tick, replay.p1.x,
                             replay.p1.y,
@@ -1782,6 +1818,16 @@ namespace {
         }
         std::printf("replay : dead=%d (uid %d) complete=%d x=%.1f y=%.1f tick %d\n", replay.died, replay.killerUid,
                     replay.completed, replay.p1.x, replay.p1.y, replay.tick);
+        if (opt.humanClicks || opt.centerClicks) {
+            std::printf(
+                    "human : presses %d ; press gap min %d avg %.1f ; fly clearance min %.2f avg %.2f (n=%d) ; "
+                    "robust segs %d moved %d (rec used %d, centered %d) window avg %.2f min %d narrow %d valid %d\n",
+                    r.presses, pressGapCount ? minPressGap : 0,
+                    pressGapCount ? static_cast<double>(pressGapSum) / pressGapCount : 0.0,
+                    clrCount ? clrMin : -1.f, clrCount ? clrSum / clrCount : -1.0, clrCount,
+                    r.robustSegments, r.robustMoved, r.robustRecoveryUsed, r.robustRecoveryCentered,
+                    r.robustAvgWindow, r.robustMinWindow, r.robustNarrow, r.robustValidated ? 1 : 0);
+        }
         if (w.hasRandom || w.tpMulti) {
             uint32_t const startRng = (prefix.empty() ? g : g0).rng;
             unsigned long long draws = 0;
@@ -2586,7 +2632,20 @@ namespace {
 
     // "apsim synthsearch [seed] [threads] [qy] [qv]": random level of spikes and blocks, tests the search on it
     int cmdSynthSearch(int argc, char** argv) {
-        unsigned seed = argc > 2 ? static_cast<unsigned>(std::atoi(argv[2])) : 7u;
+        std::vector<char const*> pos;
+        bool humanFlag = false;
+        bool antiSecretFlag = false;
+        for (int i = 2; i < argc; ++i) {
+            if (!std::strcmp(argv[i], "--human"))
+                humanFlag = true;
+            else if (!std::strcmp(argv[i], "--anti-secret-way"))
+                antiSecretFlag = true;
+            else if (!std::strcmp(argv[i], "--no-anti-secret-way"))
+                antiSecretFlag = false;
+            else
+                pos.push_back(argv[i]);
+        }
+        unsigned seed = !pos.empty() ? static_cast<unsigned>(std::atoi(pos[0])) : 7u;
         std::mt19937 rng(seed);
         World w;
         w.levelName = "synthsearch";
@@ -2629,9 +2688,11 @@ namespace {
         setupGame(g, w);
         SearchOptions opt;
         opt.beamWidth = 500;
-        if (argc > 3) opt.threads = std::atoi(argv[3]);
-        if (argc > 4) opt.quantY = static_cast<float>(std::atof(argv[4]));
-        if (argc > 5) opt.quantV = static_cast<float>(std::atof(argv[5]));
+        opt.humanClicks = humanFlag;
+        opt.antiSecretWay = antiSecretFlag;
+        if (pos.size() > 1) opt.threads = std::atoi(pos[1]);
+        if (pos.size() > 2) opt.quantY = static_cast<float>(std::atof(pos[2]));
+        if (pos.size() > 3) opt.quantV = static_cast<float>(std::atof(pos[3]));
         std::printf("synthetic level : %zu objects, length %.0f (about %d ticks)\n", w.objs.size(), w.length,
                     static_cast<int>(w.length / 1.29825f));
         SearchResult r = searchPath(g, opt, nullptr, [](int t, int n) {
@@ -2917,8 +2978,15 @@ namespace {
                 robustOpt.maxShift = std::atoi(argv[++i]);
             else if (!std::strcmp(argv[i], "--tps") && i + 1 < argc)
                 tpsArg = std::atof(argv[++i]);
+            else if (!std::strcmp(argv[i], "--recovery"))
+                robustOpt.recoverySafe = true;
+            else if (!std::strcmp(argv[i], "--recovery-horizon") && i + 1 < argc)
+                robustOpt.recoveryHorizon = std::atoi(argv[++i]);
+            else if (!std::strcmp(argv[i], "--recovery-beam") && i + 1 < argc)
+                robustOpt.recoveryBeam = std::atoi(argv[++i]);
         }
         if (tpsArg > 0.0) w.setTps(tpsArg);
+        robustOpt.tps = w.tps;
         Game g;
         setupGame(g, w);
         auto t0 = std::chrono::steady_clock::now();
@@ -2927,9 +2995,9 @@ namespace {
         double const seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::printf(
                 "presses : %d ; measured windows : mean %.2f ticks, minimum %d ; 1 tick : %d (releases : %d) ; unknown "
-                ": %d ; edges centered : %d ; validated %d (%.2f s)\n",
+                ": %d ; edges centered : %d ; recovery used %d centered %d ; validated %d (%.2f s)\n",
                 rep.segments, rep.avgWindow, rep.minWindow, rep.narrow, rep.narrowRelease, rep.noConverge, rep.moved,
-                rep.validated ? 1 : 0, seconds);
+                rep.recoveryUsed, rep.recoveryCentered, rep.validated ? 1 : 0, seconds);
         std::map<int, int> hist;
         for (int v : rep.windows) ++hist[v];
         std::printf("histogram :");
@@ -4510,7 +4578,294 @@ namespace {
         return check.failures;
     }
 
-    // "apsim test": runs every self test on the handmade levels (synth, synthcore, synthmove, synthslope, synthw2, synthdeath); exits
+    // "apsim synthhuman": tests Stage C recovery-safe centering, human straight-fly tradeoff, and anti-secret-way
+    int cmdSynthHuman() {
+        Checks check;
+        auto finishWorld = [](World& w) {
+            w.build();
+        };
+        auto replayCheck = [](Game const& start, std::vector<uint8_t> const& inputs) {
+            Game g = start;
+            for (uint8_t b : inputs) {
+                stepTick(g, b);
+                if (g.died || g.completed) break;
+            }
+            return g;
+        };
+
+        // 1. human_recovery_center: ship corridor where exact-rejoin window is narrow (<=2 ticks)
+        // while recovery-safe window is wider -> robustifyPlan(recoverySafe=true) centers edges and completes.
+        {
+            World w;
+            w.levelName = "human_recovery_center";
+            w.length = 1100.f;
+            w.maxGameplayY = 2400.f;
+            w.startX = 0.f;
+            w.startY = 255.f;
+            w.startMode = 1; // Ship
+            int uid = 1;
+            // Solid ceiling & floor with a narrow mid-gate opening the ship must fly through.
+            for (float x = 0.f; x <= 1100.f; x += 30.f) {
+                w.objs.push_back(makeBlock(uid++, x, 135.f, Solid, 30.f, 30.f));
+                w.objs.push_back(makeBlock(uid++, x, 375.f, Solid, 30.f, 30.f));
+            }
+            // Gate at x=450 leaving y=[225, 345] open (wide enough for recovery-safe shifts).
+            for (float y = 165.f; y < 225.f; y += 30.f) w.objs.push_back(makeBlock(uid++, 450.f, y, Hazard, 30.f, 30.f));
+            for (float y = 345.f; y < 375.f; y += 30.f) w.objs.push_back(makeBlock(uid++, 450.f, y, Hazard, 30.f, 30.f));
+            finishWorld(w);
+
+            Game start;
+            setupGame(start, w);
+            // Build an edge-hugging valid ship plan by finding the earliest surviving press tick.
+            int firstOk = -1;
+            std::vector<uint8_t> edgePlan;
+            for (int a = 5; a < 180 && firstOk < 0; ++a) {
+                std::vector<uint8_t> cand(900, 0);
+                for (int t = a; t < a + 35 && t < 900; ++t) cand[static_cast<size_t>(t)] = 1;
+                // Add gentle hold later if needed to stay off the floor before completion.
+                for (int t = 320; t < 350; ++t) cand[static_cast<size_t>(t)] = 1;
+                for (int t = 550; t < 580; ++t) cand[static_cast<size_t>(t)] = 1;
+                Game g = replayCheck(start, cand);
+                if (!g.died && g.completed) {
+                    firstOk = a;
+                    cand.resize(static_cast<size_t>(g.tick));
+                    edgePlan = std::move(cand);
+                }
+            }
+            if (firstOk < 0) {
+                // Fallback: search a valid plan and measure it.
+                SearchOptions so;
+                so.beamWidth = 100;
+                so.timeLimit = 10.0;
+                so.threads = 1;
+                SearchResult sr = searchPath(start, so);
+                edgePlan = sr.inputs;
+            }
+            // Verify baseline exact-rejoin cannot center a ship press (narrow/noConverge), while recoverySafe does!
+            RobustOptions exactOpt;
+            exactOpt.apply = true;
+            exactOpt.maxShift = 8;
+            exactOpt.settle = 90;
+            exactOpt.minPressGap = 4;
+            exactOpt.recoverySafe = false;
+            RobustReport exactRep;
+            (void)robustifyPlan(start, edgePlan, exactOpt, &exactRep);
+
+            RobustOptions recOpt = exactOpt;
+            recOpt.recoverySafe = true;
+            recOpt.recoveryHorizon = 96;
+            recOpt.recoveryBeam = 20;
+            recOpt.tps = w.tps;
+            RobustReport recRep;
+            std::vector<uint8_t> recOut = robustifyPlan(start, edgePlan, recOpt, &recRep);
+            Game rg = replayCheck(start, recOut);
+            std::printf("  human_recovery_center : exact(moved=%d avg=%.2f noConv=%d) rec(moved=%d used=%d centered=%d avg=%.2f valid=%d dead=%d complete=%d)\n",
+                        exactRep.moved, exactRep.avgWindow, exactRep.noConverge,
+                        recRep.moved, recRep.recoveryUsed, recRep.recoveryCentered, recRep.avgWindow,
+                        recRep.validated ? 1 : 0, rg.died ? 1 : 0, rg.completed ? 1 : 0);
+            check(!edgePlan.empty() && exactRep.avgWindow <= 2.0 && recRep.recoveryUsed > 0 &&
+                      recRep.avgWindow > 2.0 && recRep.validated && !rg.died && rg.completed,
+                  "human_recovery_center : centers narrow flying press in recovery-safe window and replays dead=0 complete=1");
+        }
+
+        // 2. human_straight_fly: tight spiked ship corridor where beam search minimizing presses grazes
+        // with fewer clicks while humanClicks=true chooses a smoother, higher-clearance centered path without jitter spam.
+        {
+            World w;
+            w.levelName = "human_straight_fly";
+            w.length = 3000.f;
+            w.maxGameplayY = 2400.f;
+            w.startX = 0.f;
+            w.startY = 270.f;
+            w.startMode = 1; // Ship
+            int uid = 1;
+            // Solid floor top=210 (center 195), ceiling bot=330 (center 345) -> tunnel [210, 330], center 270.
+            // Dense floor/ceiling spikes leave a 62px gap [239, 301] (player=30px -> max center clearance 16px).
+            for (float x = 0.f; x <= 3000.f; x += 30.f) {
+                w.objs.push_back(makeBlock(uid++, x, 195.f, Solid, 30.f, 30.f));
+                w.objs.push_back(makeBlock(uid++, x, 345.f, Solid, 30.f, 30.f));
+            }
+            for (float x = 300.f; x <= 1750.f; x += 60.f) {
+                w.objs.push_back(makeBlock(uid++, x, 224.f, Hazard, 24.f, 30.f));
+                w.objs.push_back(makeBlock(uid++, x, 316.f, Hazard, 24.f, 30.f));
+            }
+            finishWorld(w);
+
+            auto measureFly = [](Game const& start, std::vector<uint8_t> const& inputs) {
+                struct M {
+                    int presses = 0;
+                    int minGap = 1 << 30;
+                    double avgHazGap = 0.0;
+                    double avgCenterOff = 0.0;
+                    bool dead = false;
+                    bool completed = false;
+                } m;
+                Game g = start;
+                uint8_t prev = 0;
+                int lastP = -1000000;
+                double gapSum = 0.0;
+                double offSum = 0.0;
+                int n = 0;
+                for (size_t t = 0; t < inputs.size(); ++t) {
+                    uint8_t const b = inputs[t];
+                    if ((b & 1) && !(prev & 1)) {
+                        ++m.presses;
+                        if (lastP > -100000) m.minGap = std::min(m.minGap, static_cast<int>(t) - lastP);
+                        lastP = static_cast<int>(t);
+                    }
+                    prev = b;
+                    stepTick(g, b);
+                    if (g.p1.x >= 300.f && g.p1.x <= 1750.f) {
+                        // Exact vertical clearance to spike corridor [239, 301] (player half-height 15).
+                        float const clear = std::max(0.f, std::min(g.p1.y - 15.f - 239.f, 301.f - (g.p1.y + 15.f)));
+                        gapSum += clear;
+                        offSum += std::fabs(g.p1.y - 270.f);
+                        ++n;
+                    }
+                    if (g.died || g.completed) break;
+                }
+                m.avgHazGap = n ? gapSum / n : 0.0;
+                m.avgCenterOff = n ? offSum / n : 0.0;
+                m.dead = g.died;
+                m.completed = g.completed;
+                return m;
+            };
+
+            Game start;
+            setupGame(start, w);
+
+            SearchOptions baseOpt;
+            baseOpt.beamWidth = 150;
+            baseOpt.maxBeamWidth = 1600;
+            baseOpt.timeLimit = 10.0;
+            baseOpt.threads = 1;
+            baseOpt.humanClicks = false;
+            SearchResult baseR = searchPath(start, baseOpt);
+            auto bm = measureFly(start, baseR.inputs);
+
+            SearchOptions humOpt = baseOpt;
+            humOpt.humanClicks = true;
+            SearchResult humR = searchPath(start, humOpt);
+            auto hm = measureFly(start, humR.inputs);
+
+            std::printf("  human_straight_fly : base(presses=%d minGap=%d avgClr=%.2f avgOff=%.2f dead=%d done=%d) human(presses=%d minGap=%d avgClr=%.2f avgOff=%.2f dead=%d done=%d)\n",
+                        bm.presses, bm.presses > 1 ? bm.minGap : 0, bm.avgHazGap, bm.avgCenterOff, bm.dead ? 1 : 0, bm.completed ? 1 : 0,
+                        hm.presses, hm.presses > 1 ? hm.minGap : 0, hm.avgHazGap, hm.avgCenterOff, hm.dead ? 1 : 0, hm.completed ? 1 : 0);
+            check(baseR.success && humR.success && !hm.dead && hm.completed &&
+                      hm.avgHazGap > bm.avgHazGap && hm.avgCenterOff < bm.avgCenterOff &&
+                      hm.presses >= 18 && hm.presses < bm.presses &&
+                      (hm.presses <= 1 || hm.minGap >= 10),
+                  "human_straight_fly : chooses smoother higher-clearance path without jitter spam");
+        }
+
+        // 3. anti_secret_way: (a) intended lower portal corridor + easier open roof above;
+        // (b) blocked intended corridor still completes via deep backoff (rung >= 3).
+        {
+            auto makeSecretWorld = [](bool blockCorridor) {
+                World w;
+                w.levelName = blockCorridor ? "anti_secret_blocked" : "anti_secret_open";
+                w.length = 2200.f;
+                w.maxGameplayY = 2400.f;
+                w.startX = 0.f;
+                w.startY = 200.f;
+                w.startMode = 1; // Ship
+                int uid = 1;
+                // Single-layer ceiling divider at y=330 (rect [315, 345]) above built-in ground y=90..105.
+                // Ship flying above y=345 is >160px above the lower portal [105, 165], so portalReach(160) does
+                // not catch it and escaped() sees only 1 layer.
+                for (float x = 300.f; x <= 1150.f; x += 30.f) {
+                    w.objs.push_back(makeBlock(uid++, x, 330.f, Solid, 30.f, 30.f));
+                }
+                // Tall entrance barrier forcing extra maneuvering inside the lower corridor (open roof is easier!).
+                for (float x = 580.f; x <= 980.f; x += 90.f) {
+                    w.objs.push_back(makeBlock(uid++, x, 130.f, Hazard, 24.f, 50.f));
+                    w.objs.push_back(makeBlock(uid++, x + 45.f, 290.f, Hazard, 24.f, 50.f));
+                }
+                // Intended corridor guide: Gravity-flip + SpeedFast? Use InverseGravityPortal + NormalGravityPortal
+                // (mode/gravity portals are >160px below roof y>=360, so open_off bypasses them cleanly while
+                // antiSecretWay catches both envelope escape and separated portal bypass).
+                Obj p1 = makeBlock(uid++, 480.f, 135.f, InverseGravityPortal, 36.f, 60.f);
+                p1.id = 11;
+                w.objs.push_back(p1);
+                // Solid collar above p1 inside the corridor so taking the corridor goes through p1.
+                for (float y = 180.f; y <= 300.f; y += 30.f)
+                    w.objs.push_back(makeBlock(uid++, 480.f, y, Solid, 30.f, 30.f));
+                Obj p2 = makeBlock(uid++, 1050.f, 270.f, NormalGravityPortal, 36.f, 60.f);
+                p2.id = 10;
+                w.objs.push_back(p2);
+                if (blockCorridor) {
+                    for (float y = 120.f; y < 315.f; y += 30.f)
+                        w.objs.push_back(makeBlock(uid++, 800.f, y, Solid, 30.f, 30.f));
+                }
+                w.build();
+                return w;
+            };
+
+            auto tookRoof = [](Game const& start, std::vector<uint8_t> const& inputs) {
+                Game g = start;
+                float maxY = 0.f;
+                for (uint8_t b : inputs) {
+                    stepTick(g, b);
+                    if (g.p1.x >= 400.f && g.p1.x <= 1050.f) maxY = std::max(maxY, g.p1.y);
+                    if (g.died || g.completed) break;
+                }
+                return maxY;
+            };
+            auto hitGravityPortal = [](Game const& start, std::vector<uint8_t> const& inputs) {
+                Game g = start;
+                bool hit = false;
+                for (uint8_t b : inputs) {
+                    stepTick(g, b);
+                    if (g.p1.isUpsideDown) hit = true;
+                    if (g.died || g.completed) break;
+                }
+                return hit;
+            };
+
+            World wOpen = makeSecretWorld(false);
+            Game gOpen;
+            setupGame(gOpen, wOpen);
+            SearchOptions optOff;
+            optOff.beamWidth = 120;
+            optOff.maxBeamWidth = 1600;
+            optOff.timeLimit = 10.0;
+            optOff.threads = 1;
+            optOff.antiSecretWay = false;
+            SearchResult rOff = searchPath(gOpen, optOff);
+            float const maxYOff = tookRoof(gOpen, rOff.inputs);
+            bool const portalOff = hitGravityPortal(gOpen, rOff.inputs);
+
+            SearchOptions optOn = optOff;
+            optOn.antiSecretWay = true;
+            SearchResult rOn = searchPath(gOpen, optOn);
+            float const maxYOn = tookRoof(gOpen, rOn.inputs);
+            bool const portalOn = hitGravityPortal(gOpen, rOn.inputs);
+            Game repOn = replayCheck(gOpen, rOn.inputs);
+
+            World wBlocked = makeSecretWorld(true);
+            Game gBlocked;
+            setupGame(gBlocked, wBlocked);
+            SearchOptions optBlk = optOn;
+            optBlk.beamWidth = 120;
+            optBlk.maxBeamWidth = 2400;
+            SearchResult rBlk = searchPath(gBlocked, optBlk);
+            Game repBlk = replayCheck(gBlocked, rBlk.inputs);
+
+            std::printf("  anti_secret_way : open_off(ok=%d maxY=%.1f portal=%d) open_on(ok=%d maxY=%.1f portal=%d) blocked_on(ok=%d dead=%d done=%d wid=%d)\n",
+                        rOff.success ? 1 : 0, maxYOff, portalOff ? 1 : 0,
+                        rOn.success ? 1 : 0, maxYOn, portalOn ? 1 : 0,
+                        rBlk.success ? 1 : 0, repBlk.died ? 1 : 0, repBlk.completed ? 1 : 0, rBlk.stats.widenings);
+            check(rOn.success && !repOn.died && repOn.completed && portalOn && maxYOn < 330.f &&
+                      rOff.success && maxYOff > 340.f && !portalOff,
+                  "anti_secret_way : stays inside intended lower portal corridor instead of open roof");
+            check(rBlk.success && !repBlk.died && repBlk.completed,
+                  "anti_secret_way : blocked intended corridor still completes via deep backoff");
+        }
+
+        return check.failures;
+    }
+
+    // "apsim test": runs every self test on the handmade levels (synth, synthcore, synthmove, synthslope, synthw2, synthdeath, synthhuman); exits
     // with 1 when a check fails
     int cmdTest() {
         struct Suite {
@@ -4522,7 +4877,8 @@ namespace {
                                 {"synthmove", [] { return cmdSynthMove(); }},
                                 {"synthslope", [] { return cmdSynthSlope(false); }},
                                 {"synthw2", [] { return cmdSynthW2(); }},
-                                {"synthdeath", [] { return cmdSynthDeath(); }}};
+                                {"synthdeath", [] { return cmdSynthDeath(); }},
+                                {"synthhuman", [] { return cmdSynthHuman(); }}};
         int failures = 0;
         for (auto const& suite : suites) {
             std::printf("== %s\n", suite.name);

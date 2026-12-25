@@ -18,6 +18,8 @@ namespace ap {
         bool tpsBypass = false;
         double tpsValue = 240.0;
         bool centerClicks = false;
+        bool humanClicks = false;
+        bool antiSecretWay = true;
 
         bool safeMode = true;
         bool autoReset = false;

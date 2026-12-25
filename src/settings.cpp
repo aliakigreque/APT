@@ -20,6 +20,8 @@ namespace ap {
             "save-on-death",
             "fast-search",
             "center-clicks",
+            "human-clicks",
+            "anti-secret-way",
             "tps-bypass",
             "tps-value",
             "max-cps",
@@ -62,6 +64,8 @@ namespace ap {
         double const rawTps = mod->getSettingValue<double>("tps-value");
         tpsValue = std::isfinite(rawTps) ? std::clamp(rawTps, 10.0, 10000.0) : 240.0;
         centerClicks = mod->getSettingValue<bool>("center-clicks");
+        humanClicks = mod->getSettingValue<bool>("human-clicks");
+        antiSecretWay = mod->getSettingValue<bool>("anti-secret-way");
 
         overlay = mod->getSettingValue<bool>("overlay");
         safeMode = mod->getSettingValue<bool>("safe-mode");
@@ -168,7 +172,7 @@ $on_mod(Loaded) {
         ap::Settings::get().reload();
         ap::Overlay::applySettings();
     };
-    for (auto key : {"overlay", "safe-mode", "auto-reset", "save-on-death", "fast-search", "center-clicks", "tps-bypass", "show-status"}) {
+    for (auto key : {"overlay", "safe-mode", "auto-reset", "save-on-death", "fast-search", "center-clicks", "human-clicks", "anti-secret-way", "tps-bypass", "show-status"}) {
         listenForSettingChanges<bool>(key, [onChange](bool) { onChange(); });
     }
     for (auto key : {"max-cps", "search-beam", "search-time-limit"}) {

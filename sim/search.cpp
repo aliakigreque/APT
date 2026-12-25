@@ -235,8 +235,11 @@ namespace ap::sim {
             if (opt.pruneVoid && !start.world->platformer) buildVoidHull(*start.world, cues.voidHull);
             if (opt.awayKill > 0 && !start.world->platformer && !start.world->twoPlayer)
                 cues.presence.build(*start.world);
-            if ((opt.escapeKill > 0 || opt.escapeCost > 0 || opt.speedSepGround) && !start.world->platformer)
+            if ((opt.escapeKill > 0 || opt.escapeCost > 0 || opt.speedSepGround || opt.antiSecretWay || opt.humanClicks) &&
+                !start.world->platformer) {
                 cues.structure.build(*start.world);
+                if (opt.antiSecretWay) cues.structure.buildIntent(*start.world);
+            }
             if (!start.world->platformer) {
                 constexpr float kEndSlack = 900.f;
                 float const endX = endActivationX(*start.world);
@@ -882,13 +885,25 @@ namespace ap::sim {
             if (checkCancelled() == Flow::Return) return std::move(finalResult);
             if (checkBudget() == Flow::Return) return std::move(finalResult);
             if (checkCompleted() == Flow::Return) {
-                if (opt.centerClicks && !opt.playedTicks && finalResult.success && !finalResult.inputs.empty() &&
-                    !(cancel && cancel->load())) {
+                if ((opt.centerClicks || opt.humanClicks) && !opt.playedTicks && finalResult.success &&
+                    !finalResult.inputs.empty() && !(cancel && cancel->load())) {
                     RobustOptions rOpt;
                     rOpt.apply = true;
                     rOpt.minPressGap = std::max(1, basePressGap);
+                    rOpt.recoverySafe = true;
+                    rOpt.recoveryHorizon = 84;
+                    rOpt.recoveryBeam = 20;
+                    rOpt.tps = tps;
                     RobustReport rep;
                     std::vector<uint8_t> centered = robustifyPlan(start, finalResult.inputs, rOpt, &rep, cancel);
+                    finalResult.robustSegments = rep.segments;
+                    finalResult.robustMoved = rep.moved;
+                    finalResult.robustNarrow = rep.narrow;
+                    finalResult.robustMinWindow = rep.minWindow;
+                    finalResult.robustAvgWindow = rep.avgWindow;
+                    finalResult.robustRecoveryUsed = rep.recoveryUsed;
+                    finalResult.robustRecoveryCentered = rep.recoveryCentered;
+                    finalResult.robustValidated = rep.validated;
                     if (rep.validated && rep.moved > 0 && !(cancel && cancel->load())) {
                         Game origCheck = start;
                         for (uint8_t act : finalResult.inputs) {

@@ -416,5 +416,68 @@ namespace ap::sim {
             return std::min(cost, opt.missedOrbCost);
         }
 
+        // extra penalty for bypassing an aligned active portal/speed portal over a roof or far out of corridor
+        int antiSecretBypassCost(Game const& g, float prevX, Cues const& cues, SearchOptions const& opt) {
+            if (cues.passX.empty() || g.p1.isSideways || g.isPlatformer || (g.world->twoPlayer && g.isDualMode))
+                return 0;
+            float const nowX = g.p1.x;
+            bool const rev = g.p1.isGoingLeft && nowX < prevX && (prevX - nowX) < 100.f;
+            if (!(prevX < nowX) && !rev) return 0;
+            float const xLo = rev ? nowX : prevX;
+            float const xHi = rev ? prevX : nowX;
+            auto it = rev ? std::lower_bound(cues.passX.begin(), cues.passX.end(), std::make_pair(xLo, -(1 << 30)))
+                          : std::upper_bound(cues.passX.begin(), cues.passX.end(), std::make_pair(xLo, 1 << 30));
+            if (it == cues.passX.end() || !(rev ? it->first < xHi : it->first <= xHi)) return 0;
+            int cost = 0;
+            for (; it != cues.passX.end() && (rev ? it->first < xHi : it->first <= xHi); ++it) {
+                World::PortalCluster const& c = clusterOf(cues, it->second);
+                if (c.learned || c.dyn) continue;
+                bool taken = false;
+                bool anyActive = false;
+                bool anyEffect = false;
+                for (int m : c.members) {
+                    if (portalTakenBy(g, m)) {
+                        taken = true;
+                        break;
+                    }
+                    if (!const_cast<Game&>(g).obj(m).disabled()) {
+                        anyActive = true;
+                        Obj const& o = g.world->objs[static_cast<size_t>(m)];
+                        if (c.speed) {
+                            int const id = o.id;
+                            float const speed = id == ObjId::SpeedSlow      ? 0.7f
+                                                : id == ObjId::SpeedFast    ? 1.1f
+                                                : id == ObjId::SpeedFaster  ? 1.3f
+                                                : id == ObjId::SpeedFastest ? 1.6f
+                                                : id == ObjId::SpeedNormal  ? 0.9f
+                                                                            : -1.f;
+                            if (std::fabs(speed - g.p1.playerSpeed) > 0.01f) anyEffect = true;
+                        } else if (!portalNoOp(g, o)) {
+                            anyEffect = true;
+                        }
+                    }
+                }
+                if (taken || !anyActive || !anyEffect) continue;
+                // Only penalize when separated by geometry or beyond normal portal reach (not already caught).
+                float const y = g.p1.y;
+                float const dy = y < c.yLo ? c.yLo - y : (y > c.yHi ? y - c.yHi : 0.f);
+                bool const sep = dy > 0.f && cues.structure.separated(it->first, y, c.yLo, c.yHi);
+                if (sep || dy > portalReach(g.p1, c)) {
+                    // Skip if another portal cluster at virtually the same X was taken.
+                    bool siblingTaken = false;
+                    auto sib = std::lower_bound(cues.passX.begin(), cues.passX.end(),
+                                                std::make_pair(it->first - 30.f, -(1 << 30)));
+                    for (; sib != cues.passX.end() && sib->first <= it->first + 30.f; ++sib) {
+                        if (clusterTaken(g, clusterOf(cues, sib->second))) {
+                            siblingTaken = true;
+                            break;
+                        }
+                    }
+                    if (!siblingTaken) cost += std::max(200, opt.missedPortalCost * 2);
+                }
+            }
+            return cost;
+        }
+
     }
 }

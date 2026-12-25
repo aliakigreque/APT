@@ -622,6 +622,8 @@ namespace ap {
         options.maxBeamWidth = std::max(settings.beamWidth * 16, 6000);
         options.tps = tps;
         options.centerClicks = settings.centerClicks;
+        options.humanClicks = settings.humanClicks;
+        options.antiSecretWay = settings.antiSecretWay;
         options.minPressGap = minGapForTps(settings, tps);
         options.scalePressGap = false;
         options.horizonTicks = 0;
@@ -629,9 +631,11 @@ namespace ap {
         ThreadPlan const plan = searchThreads(false);
         options.threads = plan.threads;
         options.threadChoices = plan.choices;
-        Log::printf("offline search: {} threads at most (CPU: {} logical threads, {} physical cores, {:g} TPS{}){}",
+        Log::printf("offline search: {} threads at most (CPU: {} logical threads, {} physical cores, {:g} TPS{}{}{}){}",
                     plan.threads, std::thread::hardware_concurrency(), physicalCores(), tps,
                     settings.centerClicks ? ", center clicks on" : "",
+                    settings.humanClicks ? ", human clicks on" : "",
+                    settings.antiSecretWay ? ", anti-secret-way on" : ", anti-secret-way off",
                     plan.choices.empty() ? std::string()
                                         : fmt::format(", the search measures the fastest of {}", choicesText(plan.choices)));
         sim::Game g = freshGame();
@@ -1168,6 +1172,8 @@ namespace ap {
                 options.beamWidth = settings.beamWidth * beamMul;
                 options.maxBeamWidth = std::max(options.beamWidth * 16, 6000);
                 options.tps = tps;
+                options.humanClicks = settings.humanClicks;
+                options.antiSecretWay = settings.antiSecretWay;
                 options.minPressGap = minGapForTps(settings, tps);
                 options.scalePressGap = false;
                 options.horizonTicks = 0;

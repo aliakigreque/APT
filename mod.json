@@ -168,9 +168,21 @@
 		},
 		"center-clicks": {
 			"name": "Center clicks (offline)",
-			"description": "Runs robustifyPlan after offline solves to center clicks away from tight frame edges.",
+			"description": "Runs recovery-safe robustifyPlan after offline solves to center clicks away from tight frame edges.",
 			"type": "bool",
 			"default": false
+		},
+		"human-clicks": {
+			"name": "Human clicks",
+			"description": "Prefers higher clearance, smoother straight fly, comfortable click cadence, and recovery-safe click centering (relaxes automatically if a part needs tighter inputs).",
+			"type": "bool",
+			"default": false
+		},
+		"anti-secret-way": {
+			"name": "Anti-secret-way",
+			"description": "Keeps the bot inside the intended playable corridor and through aligned portals/orbs/pads (relaxes automatically on deep backoff if the intended route is blocked).",
+			"type": "bool",
+			"default": true
 		},
 		"display-title": {
 			"type": "title",

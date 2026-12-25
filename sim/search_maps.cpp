@@ -373,5 +373,108 @@ namespace ap::sim {
             return 0;
         }
 
+        // builds the intended playable corridor envelope [intentLo, intentHi] per 30-px column,
+        // anchored on portals, speed portals, orbs, pads, and enclosing multi-layer structures.
+        void StructureMap::buildIntent(World const& w) {
+            intentLo.clear();
+            intentHi.clear();
+            intentFromGuide.clear();
+            if (numCols == 0) return;
+
+            std::vector<float> guideLo(numCols, 1e30f);
+            std::vector<float> guideHi(numCols, -1e30f);
+            std::vector<uint8_t> hasGuide(numCols, 0);
+
+            for (auto const& o : w.objs) {
+                if (o.disabled || o.movable || o.rect.w > 3000.f || o.rect.h > 3000.f) continue;
+                bool const guide = o.isPortal() || o.isSpeedPortal() || o.isRing() || o.isPad();
+                if (!guide) continue;
+                if (o.trigger && !o.isSpeedPortal()) continue;
+                long const c0 = std::max<long>(0, static_cast<long>(std::floor((o.rect.x - x0) / 30.f)));
+                long const c1 = std::min<long>(static_cast<long>(numCols) - 1,
+                                               static_cast<long>(std::floor((o.rect.maxX() - x0) / 30.f)));
+                if (c0 > c1) continue;
+                for (long c = c0; c <= c1; ++c) {
+                    size_t const cu = static_cast<size_t>(c);
+                    guideLo[cu] = std::min(guideLo[cu], o.rect.y);
+                    guideHi[cu] = std::max(guideHi[cu], o.rect.maxY());
+                    hasGuide[cu] = 1;
+                }
+            }
+
+            intentLo.assign(numCols, 1e30f);
+            intentHi.assign(numCols, -1e30f);
+            intentFromGuide.assign(numCols, 0);
+
+            // Nearest guide column on left and right for interpolation across short gaps.
+            std::vector<long> leftIdx(numCols, -1);
+            std::vector<long> rightIdx(numCols, -1);
+            long last = -1;
+            for (size_t c = 0; c < numCols; ++c) {
+                if (hasGuide[c]) last = static_cast<long>(c);
+                leftIdx[c] = last;
+            }
+            last = -1;
+            for (size_t c = numCols; c-- > 0;) {
+                if (hasGuide[c]) last = static_cast<long>(c);
+                rightIdx[c] = last;
+            }
+
+            constexpr long kMaxInterpCols = 30;  // 900 px between two guide anchors
+            constexpr long kMaxExtendCols = 10;  // 300 px out from a single guide anchor
+
+            for (size_t c = 0; c < numCols; ++c) {
+                if (hasGuide[c]) {
+                    intentLo[c] = guideLo[c];
+                    intentHi[c] = guideHi[c];
+                    intentFromGuide[c] = 1;
+                    continue;
+                }
+                long const l = leftIdx[c];
+                long const r = rightIdx[c];
+                long const dl = l >= 0 ? static_cast<long>(c) - l : kMaxInterpCols + 1;
+                long const dr = r >= 0 ? r - static_cast<long>(c) : kMaxInterpCols + 1;
+                if (l >= 0 && r >= 0 && (r - l) <= kMaxInterpCols) {
+                    float const t = static_cast<float>(static_cast<long>(c) - l) / static_cast<float>(r - l);
+                    intentLo[c] = guideLo[static_cast<size_t>(l)] +
+                                  (guideLo[static_cast<size_t>(r)] - guideLo[static_cast<size_t>(l)]) * t;
+                    intentHi[c] = guideHi[static_cast<size_t>(l)] +
+                                  (guideHi[static_cast<size_t>(r)] - guideHi[static_cast<size_t>(l)]) * t;
+                    intentFromGuide[c] = 1;
+                } else if (l >= 0 && dl <= kMaxExtendCols) {
+                    intentLo[c] = guideLo[static_cast<size_t>(l)];
+                    intentHi[c] = guideHi[static_cast<size_t>(l)];
+                    intentFromGuide[c] = 1;
+                } else if (r >= 0 && dr <= kMaxExtendCols) {
+                    intentLo[c] = guideLo[static_cast<size_t>(r)];
+                    intentHi[c] = guideHi[static_cast<size_t>(r)];
+                    intentFromGuide[c] = 1;
+                } else {
+                    // Fallback to enclosing multi-layer geometry (floor + ceiling) when unguided.
+                    uint32_t const b = colOff[c];
+                    uint32_t const e = colOff[c + 1];
+                    int numLayers = 0;
+                    float top = -1e30f;
+                    for (uint32_t i = b; i < e; ++i) {
+                        auto const& iv = colData[i];
+                        if (numLayers == 0 || iv.first > top + 60.f) {
+                            ++numLayers;
+                            top = iv.second;
+                        } else if (iv.second > top) {
+                            top = iv.second;
+                        }
+                    }
+                    if (numLayers >= 2 && e > b) {
+                        float const floorTop = colData[b].second;
+                        float const ceilBot = colData[e - 1].first;
+                        if (ceilBot > floorTop + 30.f) {
+                            intentLo[c] = floorTop;
+                            intentHi[c] = ceilBot;
+                        }
+                    }
+                }
+            }
+        }
+
     }
 }

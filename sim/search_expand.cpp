@@ -826,7 +826,29 @@ namespace ap::sim {
                         }
                     }
                 }
-                c.child->cost += rewarded ? -opt.pressCost : opt.pressCost;
+                int pressCostNow = opt.pressCost;
+                bool const clickLimited = hasClickCountGoal || !monoGoals.empty();
+                if (opt.humanClicks && !clickLimited && currentRung <= 1 && !rewarded) {
+                    bool const flyNow = c.game->p1.isShip || c.game->p1.isDart || c.game->p1.isBird || c.game->p1.isSwing;
+                    int const comfortableGap = scaleTicks(14);
+                    int const spamGap = scaleTicks(10);
+                    bool const p1Press = (c.hold && !pn.holdingBefore);
+                    int const pressInt = p1Press ? (tick - pn.nLastPress) : (tick - pn.nLastPress2);
+                    int const relInt = p1Press ? (tick - pn.nLastRelease) : (tick - pn.nLastRelease2);
+                    if (pressInt >= comfortableGap && relInt >= scaleTicks(4)) {
+                        pressCostNow = flyNow ? 1 : opt.pressCost;
+                    } else if (pressInt < spamGap || relInt < scaleTicks(3)) {
+                        double const spamDef = std::max(
+                            static_cast<double>(spamGap - std::min(pressInt, spamGap)),
+                            static_cast<double>(scaleTicks(3) - std::min(relInt, scaleTicks(3))) * 2.0) /
+                            std::max(0.01, tpsScale);
+                        pressCostNow = opt.pressCost + 18 + static_cast<int>(std::lround(spamDef * 10.0));
+                    } else {
+                        double const nearDef = static_cast<double>(comfortableGap - pressInt) / std::max(0.01, tpsScale);
+                        pressCostNow = opt.pressCost + static_cast<int>(std::lround(nearDef * 1.5));
+                    }
+                }
+                c.child->cost += rewarded ? -opt.pressCost : pressCostNow;
                 if (movedAway) c.child->cost += opt.missedSpeedCost * movedAway;
             }
             if (!monoGoals.empty() && !c.game->isPlatformer && c.game->trig.on) {
@@ -850,6 +872,60 @@ namespace ap::sim {
             if (c.game->tickGap < opt.fragileGap) c.child->frag += opt.fragileCost;
             if (c.game->obbGap < opt.fragileObbGap && !pn.prevObbFragile && !fineNow)
                 c.child->cost += opt.fragileObbCost;
+            if (opt.humanClicks && currentRung <= 1 && !c.inEndZone && !hasClickCountGoal && monoGoals.empty() &&
+                (tick % std::max(1, highTpsStride)) == 0) {
+                Player const& hp = c.game->p1;
+                bool const flyNow = hp.isShip || hp.isDart || hp.isBird || hp.isSwing;
+                if (flyNow) {
+                    double const tickW = (tpsScale < 1.0) ? (1.0 / tpsScale) : 1.0;
+                    float minGap = std::min(c.game->hazGap, c.game->obbGap);
+                    float tunnelH = 1e30f;
+                    if (!cues.structure.empty() && !hp.isSideways) {
+                        auto const fy = cues.structure.freeAt(hp.x, hp.y);
+                        if (fy.first > -1e29f && fy.second < 1e29f) {
+                            tunnelH = fy.second - fy.first;
+                            if (tunnelH > 0.f && tunnelH <= 300.f) {
+                                float const halfH = playerRect(hp).h * 0.5f;
+                                float const wallGap =
+                                        std::max(0.f, std::min(hp.y - halfH - fy.first, fy.second - (hp.y + halfH)));
+                                minGap = std::min(minGap, wallGap);
+                            }
+                        }
+                    }
+                    if (minGap < 18.f) {
+                        float const clamped = std::max(0.f, minGap);
+                        float const frac = (18.f - clamped) / 18.f;
+                        c.child->cost += static_cast<int>(std::lround(frac * frac * 12.0f * tickW));
+                    }
+                    // Straight-fly smoothing: keep flying modes near tunnel center and damp oscillation.
+                    if (tunnelH <= 210.f && !hp.isDart && !cues.structure.empty() && !hp.isSideways) {
+                        auto const fy = cues.structure.freeAt(hp.x, hp.y);
+                        if (fy.first > -1e29f && fy.second < 1e29f) {
+                            float const off = std::fabs(hp.y - 0.5f * (fy.first + fy.second));
+                            if (off > 6.f)
+                                c.child->cost += static_cast<int>(std::lround(std::min(4.0, (off - 6.f) * 0.12) * tickW));
+                        }
+                        double const absVy = std::fabs(hp.yVelocity);
+                        if (absVy > 1.2)
+                            c.child->cost += static_cast<int>(std::lround(std::min(6.0, (absVy - 1.2) * 1.1) * tickW));
+                    }
+                }
+            }
+            if (opt.antiSecretWay && !hasClickCountGoal && monoGoals.empty() && currentRung <= 2 && !c.inEndZone &&
+                !c.game->isPlatformer && !c.game->p1.isSideways && !(c.game->world->twoPlayer && c.game->isDualMode) &&
+                !c.cSpan.tpRecent(false, c.game->tick)) {
+                if ((tick % std::max(1, highTpsStride)) == 0) {
+                    int const envPen = cues.structure.intentPenalty(c.game->p1);
+                    if (envPen > 0 &&
+                        !(c.game->trig.on && trigMovedGameplayIn(*c.game, c.game->p1.x - 150.f, c.game->p1.x + 150.f,
+                                                                 c.game->p1.y - 120.f, c.game->p1.y + 120.f))) {
+                        double const tickW = (tpsScale < 1.0) ? (1.0 / tpsScale) : 1.0;
+                        c.child->cost += static_cast<int>(std::lround(static_cast<double>(envPen) * tickW));
+                    }
+                }
+                int const bypassPen = antiSecretBypassCost(*c.game, pn.prevX, cues, opt);
+                if (bypassPen > 0) c.child->cost += bypassPen;
+            }
             if (!fineNow && c.game->hazGap < opt.tightGap && !(pn.prevHaz < opt.tightGap))
                 c.child->cost += opt.tightCost;
             if (!fineNow && c.game->hazGap < opt.tightGap2 && !(pn.prevHaz < opt.tightGap2))
@@ -984,6 +1060,18 @@ namespace ap::sim {
                     c.child->cost += segCost;
                 else if (pn.holding2Before && !hold2 && tick - pn.nLastPress2 <= microTicks)
                     c.child->cost += segCost;
+            }
+        }
+        if (opt.humanClicks && opt.preferFewInputs && !hasClickCountGoal && monoGoals.empty() &&
+            currentRung <= 1 && !pn.segMode && !c.inEndZone) {
+            Player const& hp = c.game->p1;
+            bool const flyNow = hp.isShip || hp.isDart || hp.isBird || hp.isSwing;
+            if (flyNow && hp.touchingRings.n == 0) {
+                int const shortTap = scaleTicks(4);
+                if (pn.holdingBefore && !c.hold && (tick - pn.nLastPress) < shortTap)
+                    c.child->cost += 14;
+                if (twoButtons && pn.holding2Before && !hold2 && (tick - pn.nLastPress2) < shortTap)
+                    c.child->cost += 14;
             }
         }
         {

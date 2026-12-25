@@ -1137,7 +1137,7 @@ namespace ap::sim {
 
     // speculative 1-lane exact-physics corridor rollout on rung 0 (calls exact stepTick; fully reversible via backoff + noRolloutZones)
     auto SearchRun::tryCorridorRollout() -> Flow {
-        if (opt.playedTicks || track.on || currentRung != 0 || fineNow || zoneHold || choiceHeld ||
+        if (opt.playedTicks || opt.humanClicks || track.on || currentRung != 0 || fineNow || zoneHold || choiceHeld ||
             beam != opt.beamWidth || live.empty())
             return Flow::Next;
         if (hasClickCountGoal || !clickZones.empty() || !monoGoals.empty() || !itemTargets.empty() ||
@@ -1389,6 +1389,13 @@ namespace ap::sim {
                 break;
             }
             if (!inEnd && escapeSide(probe, span) != 0) {
+                earlyStop = true;
+                break;
+            }
+            if (!inEnd && opt.antiSecretWay && !hasClickCountGoal && monoGoals.empty() && currentRung <= 2 &&
+                cues.structure.intentPenalty(probe.p1) > 0 &&
+                !(probe.trig.on && trigMovedGameplayIn(probe, probe.p1.x - 150.f, probe.p1.x + 150.f,
+                                                       probe.p1.y - 120.f, probe.p1.y + 120.f))) {
                 earlyStop = true;
                 break;
             }

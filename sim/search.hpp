@@ -96,6 +96,8 @@ namespace ap::sim {
         bool floorReserve = false;
         double tps = 240.0;
         bool centerClicks = false;
+        bool humanClicks = false;
+        bool antiSecretWay = false;
         bool twoPhaseDeath = true;
         CarryOverState carryOver;
         std::function<void(std::vector<uint8_t> const& prefix)> onPrefix;
@@ -139,6 +141,14 @@ namespace ap::sim {
         int attempts = 1;
         std::vector<uint8_t> setupInputs;
         CarryOverState carryOver;
+        int robustSegments = 0;
+        int robustMoved = 0;
+        int robustNarrow = 0;
+        int robustMinWindow = 0;
+        double robustAvgWindow = 0.0;
+        int robustRecoveryUsed = 0;
+        int robustRecoveryCentered = 0;
+        bool robustValidated = false;
     };
 
     struct DeathGimmickInfo {

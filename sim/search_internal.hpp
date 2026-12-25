@@ -497,9 +497,36 @@ namespace ap::sim::search_impl {
         std::vector<std::pair<float, float>> triData;
         std::vector<float> triMaxSec;
         std::vector<uint8_t> triAllTwoLayers;
+        std::vector<float> intentLo;
+        std::vector<float> intentHi;
+        std::vector<uint8_t> intentFromGuide;
 
         // true if the structure map has no column
         bool empty() const { return numCols == 0; }
+
+        void buildIntent(World const& w);
+
+        // Penalty when player 1 escapes the intended corridor envelope (0 when inside or unconstrained).
+        int intentPenalty(Player const& p) const {
+            if (intentLo.empty() || numCols == 0 || p.isSideways) return 0;
+            long const c = static_cast<long>(std::floor((p.x - x0) / 30.f));
+            if (c < 0 || c >= static_cast<long>(numCols)) return 0;
+            size_t const cu = static_cast<size_t>(c);
+            float const lo = intentLo[cu];
+            float const hi = intentHi[cu];
+            if (!(lo <= hi)) return 0;
+            bool const fly = p.isShip || p.isBird || p.isDart || p.isSwing;
+            float const margin = fly ? 90.f : 120.f;
+            bool const sep = separated(p.x, p.y, lo, hi);
+            float excess = 0.f;
+            if (p.y > hi + margin)
+                excess = p.y - (hi + margin);
+            else if (p.y < lo - margin)
+                excess = (lo - margin) - p.y;
+            if (!sep && excess <= 0.f) return 0;
+            int const dist = static_cast<int>(std::min(200.f, excess / 15.f));
+            return (sep ? 18 : 10) + dist;
+        }
 
         // fills the map from the level geometry, flattening columns and pre-sorting 3-column escaped windows
         void build(World const& w) {
@@ -902,6 +929,8 @@ namespace ap::sim::search_impl {
     }
 
     int lateSpeedCost(Game const& g, float prevX, Cues const& cues, SearchOptions const& opt);
+
+    int antiSecretBypassCost(Game const& g, float prevX, Cues const& cues, SearchOptions const& opt);
 
     char modeCharOf(Player const& p);
 
