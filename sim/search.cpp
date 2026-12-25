@@ -1287,10 +1287,19 @@ namespace ap::sim {
             return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         };
 
+        // Returns true if applying a post-death carry-over state immediately violates level menu/LDM rules.
+        auto violatesMenuAfterCarryOver = [&](CarryOverState const& co) {
+            if (!start.world || (start.world->menus.empty() && start.world->ldmTouch.empty())) return false;
+            Game probe = start;
+            resetGameWithCarryOver(probe, co);
+            return menuViolation(probe);
+        };
+
         auto recordDeath = [&](std::vector<uint8_t> const& inputs, Game const& deadGame) {
             if (!deadGame.died || !deadGame.trig.on || !deadGame.trig.h) return;
             CarryOverState co = captureCarryOver(deadGame, true);
             if (co.sameValues(initialCarry)) return;
+            if (violatesMenuAfterCarryOver(co)) return;
             for (auto const& existing : candidates) {
                 if (existing.carryOver.sameValues(co)) return;
             }
@@ -1510,10 +1519,17 @@ namespace ap::sim {
 
         CarryOverState const initialCarry = captureCarryOver(start, false);
         std::vector<DeathSetupCandidate> candidates;
+        auto violatesMenu = [&](CarryOverState const& co) {
+            if (!start.world || (start.world->menus.empty() && start.world->ldmTouch.empty())) return false;
+            Game probe = start;
+            resetGameWithCarryOver(probe, co);
+            return menuViolation(probe);
+        };
         auto addCandidate = [&](std::vector<uint8_t> const& inp, Game const& deadGame) {
             if (!deadGame.died || !deadGame.trig.on || !deadGame.trig.h) return;
             CarryOverState co = captureCarryOver(deadGame, true);
             if (co.sameValues(initialCarry)) return;
+            if (violatesMenu(co)) return;
             for (auto const& existing : candidates)
                 if (existing.carryOver.sameValues(co)) return;
             DeathSetupCandidate cand;
@@ -1595,6 +1611,7 @@ namespace ap::sim {
             if (!verify.died) continue;
             CarryOverState const verified = captureCarryOver(verify, true);
             if (verified.sameValues(initialCarry)) continue;
+            if (violatesMenu(verified)) continue;
             ++tried;
 
             double const remNow = opt.timeLimit > 0.0 ? std::max(1.0, opt.timeLimit - elapsedSec()) : 30.0;

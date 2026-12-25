@@ -4465,6 +4465,48 @@ namespace {
             check(r.success, "wideprobe_backtrack : backtracks past local wideProbe window to clear wall");
         }
 
+        // 14. Post-death carry-over states violating settings-menu rules must be filtered out (no tick-0 kMenuKiller)
+        {
+            World w;
+            w.levelName = "death_gimmick_menu_filter";
+            w.length = 800.f;
+            w.maxGameplayY = 2400.f;
+            w.startX = 0.f;
+            w.startY = 105.f;
+            w.enable22 = true;
+            w.hasTriggerData = true;
+            int uid = 1;
+            addPersist(w, uid++, -100.f, 1);
+            addInstantCount(w, uid++, -50.f, 1, 2, 10, false); // opens only if item 1 == 2 (forbidden by menu)
+            // Touch-triggered 1268 -> 1817 sets persistent item 1 = 2 (forbidden menu value).
+            Obj sp = makeEffect(uid++, 1268, Modifier, 70.f, 165.f, 36.f, 36.f);
+            sp.trigger = true;
+            sp.touchTriggered = true;
+            sp.tflags |= Obj::TF_ActivateGroup;
+            w.trigMut(sp).targetGroup = 25;
+            w.objs.push_back(sp);
+            addPickup(w, uid++, 10.f, 1, 2, 25, true);
+            addBlockingWall(w, uid, 280.f, 10);
+            finishWorld(w);
+            World::MenuItem menu;
+            menu.item = 1;
+            menu.hasPrefer = true;
+            menu.prefer = 1;
+            menu.forbid.push_back(2);
+            w.menus.push_back(menu);
+            w.persistentItems.emplace_back(1, 1);
+
+            DeathGimmickInfo const info = detectDeathGimmick(w);
+            Game g;
+            setupGame(g, w);
+            SearchOptions opt;
+            opt.beamWidth = 64;
+            opt.timeLimit = 5.0;
+            opt.threads = 1;
+            std::vector<DeathSetupCandidate> const cands = findDeathSetupStates(g, info, opt, 4);
+            check(cands.empty(), "death_gimmick_menu_filter : skips setup carry-over states that violate menu rules");
+        }
+
         return check.failures;
     }
 

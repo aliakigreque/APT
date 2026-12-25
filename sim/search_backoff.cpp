@@ -1336,6 +1336,7 @@ namespace ap::sim {
                 break;
             }
         }
+        if (domKiller == kAwayKiller || domKiller == kEscapeKiller || domKiller == kRevisitKiller) return;
         if (commonSig == 0 || kTotal == 0) return;
         for (auto const& fs : failedCausalSigs)
             if (fs.deadXBucket == deadXBucket && fs.killerUid == domKiller && fs.choiceSig == commonSig) return;
@@ -1450,13 +1451,21 @@ namespace ap::sim {
         // and nothing new learned, only stop when genuinely exhausted (no earlier checkpoints remain, or we already
         // popped back repeatedly against the same killer). Otherwise let the normal ladder rewind/pop further back.
         if (spot->wideProbeQueued) {
+            int probeMinDebt = -1;
+            for (Node const* n : live)
+                if (n && (probeMinDebt < 0 || n->debt < probeMinDebt)) probeMinDebt = n->debt;
+            bool const anchorDebtRose = wideProbeStartDebt >= 0 && probeMinDebt > wideProbeStartDebt &&
+                                        popStreak == 0 && !soft.empty();
             wideProbeStartDebt = -1;
             spot->wideProbeQueued = false;
             if (tick > spot->maxTickSeen + progTol) {
                 spot->maxTickSeen = tick;
                 return Flow::Next;
             }
-            if (nothingEarlier || (popStreak >= 2 && domKiller != 0)) {
+            bool const saturatedRealKiller = domKiller > 0 && peakLayerSinceRestart >= wideTarget &&
+                                             total > 0 && domCount * 10 >= total * 7 &&
+                                             !tinyAnchor && !anchorDebtRose;
+            if (nothingEarlier || (popStreak >= 2 && domKiller != 0) || saturatedRealKiller) {
                 if (debugOptions().check)
                     std::fprintf(stderr,
                                  "[exhausted] tick %d (x~%.0f) : killer %d exhausted after single wide funnel probe (max tick %d, layer %zu, peak %d, popStreak %d) ; stopping\n",

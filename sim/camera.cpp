@@ -276,41 +276,72 @@ namespace ap::sim {
     // hash of the whole camera state, used to tell search states apart
     uint64_t cameraHash(CameraState const& camera) {
         auto mix = [](uint64_t h, uint64_t v) {
-            h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+            h ^= v;
             h *= 0xbf58476d1ce4e5b9ull;
-            return h ^ (h >> 29);
+            return h ^ (h >> 30);
         };
-        auto bits = [](float f) {
-            uint32_t u;
-            std::memcpy(&u, &f, 4);
-            return static_cast<uint64_t>(u);
+        auto pair = [](float a, float b) {
+            uint32_t ua, ub;
+            std::memcpy(&ua, &a, 4);
+            std::memcpy(&ub, &b, 4);
+            return static_cast<uint64_t>(ua) | (static_cast<uint64_t>(ub) << 32);
         };
-        uint64_t h = 0x6a09e667f3bcc909ull;
-        float const fields[] = {
-                camera.px,        camera.py,         camera.lx,         camera.ly,       camera.sdx,
-                camera.sdy,       camera.dpx,        camera.dpy,        camera.lastZoom, camera.prevOffX,
-                camera.prevOffY,  camera.prevTgt[0], camera.prevTgt[1], camera.s5[0],    camera.s5[1],
-                camera.s6[0],     camera.s6[1],      camera.s7[0],      camera.s7[1],    camera.s8[0],
-                camera.s8[1],     camera.s9[0],      camera.s9[1],      camera.s10[0],   camera.s10[1],
-                camera.s11[0],    camera.s11[1],     camera.s12[0],     camera.s12[1],   camera.s13[0],
-                camera.s13[1],    camera.s14[0],     camera.s14[1],     camera.s15[0],   camera.s15[1],
-                camera.s16[0],    camera.s16[1],     camera.st[0],      camera.st[1],    camera.p18[0],
-                camera.p18[1],    camera.p19[0],     camera.p19[1],     camera.p20[0],   camera.p20[1],
-                camera.p21[0],    camera.p21[1],     camera.p22[0],     camera.p22[1],   camera.p23[0],
-                camera.p23[1],    camera.p24[0],     camera.p24[1],     camera.gp26[0],  camera.gp26[1],
-                camera.gp27[0],   camera.gp27[1],    camera.gp28[0],    camera.gp28[1],  camera.u30[0],
-                camera.u30[1],    camera.ease32[0],  camera.ease32[1],  camera.exitTimer, camera.easing,
-                camera.padding,   camera.dualProg,   camera.centerY};
-        for (float f : fields) h = mix(h, bits(f));
-        h = mix(h, static_cast<uint64_t>(static_cast<uint32_t>(camera.gpX)) | (static_cast<uint64_t>(static_cast<uint32_t>(camera.gpY)) << 32));
-        h = mix(h, static_cast<uint64_t>(camera.gpLockX) | (static_cast<uint64_t>(camera.gpLockY) << 1) |
-                        (static_cast<uint64_t>(camera.staticYPortal) << 2) |
-                        (static_cast<uint64_t>(camera.lastSideways) << 3) |
-                        (static_cast<uint64_t>(camera.lastLeft) << 4) |
-                        (static_cast<uint64_t>(camera.instX) << 5) |
-                        (static_cast<uint64_t>(camera.instY) << 6));
-        for (int e : camera.edge) h = mix(h, static_cast<uint64_t>(static_cast<uint32_t>(e)));
-        return h;
+        uint64_t h0 = 0x6a09e667f3bcc909ull;
+        uint64_t h1 = 0xbb67ae8584caa73bull;
+        uint64_t h2 = 0x3c6ef372fe94f82bull;
+        uint64_t h3 = 0xa54ff53a5f1d36f1ull;
+        // Hash all 68 floats in 34 packed 64-bit pairs across 4 independent lanes.
+        h0 = mix(h0, pair(camera.px, camera.py));
+        h1 = mix(h1, pair(camera.lx, camera.ly));
+        h2 = mix(h2, pair(camera.sdx, camera.sdy));
+        h3 = mix(h3, pair(camera.dpx, camera.dpy));
+        h0 = mix(h0, pair(camera.lastZoom, camera.prevOffX));
+        h1 = mix(h1, pair(camera.prevOffY, camera.prevTgt[0]));
+        h2 = mix(h2, pair(camera.prevTgt[1], camera.s5[0]));
+        h3 = mix(h3, pair(camera.s5[1], camera.s6[0]));
+        h0 = mix(h0, pair(camera.s6[1], camera.s7[0]));
+        h1 = mix(h1, pair(camera.s7[1], camera.s8[0]));
+        h2 = mix(h2, pair(camera.s8[1], camera.s9[0]));
+        h3 = mix(h3, pair(camera.s9[1], camera.s10[0]));
+        h0 = mix(h0, pair(camera.s10[1], camera.s11[0]));
+        h1 = mix(h1, pair(camera.s11[1], camera.s12[0]));
+        h2 = mix(h2, pair(camera.s12[1], camera.s13[0]));
+        h3 = mix(h3, pair(camera.s13[1], camera.s14[0]));
+        h0 = mix(h0, pair(camera.s14[1], camera.s15[0]));
+        h1 = mix(h1, pair(camera.s15[1], camera.s16[0]));
+        h2 = mix(h2, pair(camera.s16[1], camera.st[0]));
+        h3 = mix(h3, pair(camera.st[1], camera.p18[0]));
+        h0 = mix(h0, pair(camera.p18[1], camera.p19[0]));
+        h1 = mix(h1, pair(camera.p19[1], camera.p20[0]));
+        h2 = mix(h2, pair(camera.p20[1], camera.p21[0]));
+        h3 = mix(h3, pair(camera.p21[1], camera.p22[0]));
+        h0 = mix(h0, pair(camera.p22[1], camera.p23[0]));
+        h1 = mix(h1, pair(camera.p23[1], camera.p24[0]));
+        h2 = mix(h2, pair(camera.p24[1], camera.gp26[0]));
+        h3 = mix(h3, pair(camera.gp26[1], camera.gp27[0]));
+        h0 = mix(h0, pair(camera.gp27[1], camera.gp28[0]));
+        h1 = mix(h1, pair(camera.gp28[1], camera.u30[0]));
+        h2 = mix(h2, pair(camera.u30[1], camera.ease32[0]));
+        h3 = mix(h3, pair(camera.ease32[1], camera.exitTimer));
+        h0 = mix(h0, pair(camera.easing, camera.padding));
+        h1 = mix(h1, pair(camera.dualProg, camera.centerY));
+        h2 = mix(h2, static_cast<uint64_t>(static_cast<uint32_t>(camera.gpX)) |
+                             (static_cast<uint64_t>(static_cast<uint32_t>(camera.gpY)) << 32));
+        h3 = mix(h3, static_cast<uint64_t>(camera.gpLockX) | (static_cast<uint64_t>(camera.gpLockY) << 1) |
+                             (static_cast<uint64_t>(camera.staticYPortal) << 2) |
+                             (static_cast<uint64_t>(camera.lastSideways) << 3) |
+                             (static_cast<uint64_t>(camera.lastLeft) << 4) |
+                             (static_cast<uint64_t>(camera.instX) << 5) |
+                             (static_cast<uint64_t>(camera.instY) << 6));
+        static_assert(sizeof(camera.edge) == 16);
+        uint64_t e0, e1;
+        std::memcpy(&e0, camera.edge, 8);
+        std::memcpy(&e1, reinterpret_cast<char const*>(camera.edge) + 8, 8);
+        h0 = mix(h0 ^ e0, h2);
+        h1 = mix(h1 ^ e1, h3);
+        uint64_t h = h0 ^ (h1 * 0x94d049bb133111ebull);
+        h ^= h >> 31;
+        return h * 0xbf58476d1ce4e5b9ull ^ (h >> 29);
     }
 
     // resets the camera at the start of an attempt (GJBaseGameLayer::resetCamera)

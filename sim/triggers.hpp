@@ -1069,7 +1069,7 @@ namespace ap::sim {
     void trigStateObjects(Game& g);
     void trigAfCommands(Game& g, bool half);
     void trigAfRecord(Game& g);
-    void trigPrune(Game& g, float behindX);
+    inline void trigPrune(Game&, float) {}
 
     void triggerObject(Game& g, int idx, int playerUid);
     void trigPlayerTouched(Game& g, Player& p, int idx);

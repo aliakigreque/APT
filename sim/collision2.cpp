@@ -44,21 +44,34 @@ namespace ap::sim {
                        stripSimple ? (ho.flags & ~HF_SimpleStatic) : ho.flags, 0u};
     }
 
-    static thread_local std::vector<CandObj> tl_solids;
-    static thread_local std::vector<CandObj> tl_hazards;
-    static thread_local std::vector<CandObj> tl_cellSolids;
-    static thread_local std::vector<CandObj> tl_cellHazards;
-    static thread_local std::vector<std::pair<unsigned, int>> tl_cellInteract;
-    static thread_local std::vector<int> tl_dyn;
-    static thread_local std::vector<int> tl_merged;
-    static thread_local std::vector<int> tl_filtered;
+    struct ColTls {
+        std::vector<CandObj> solids;
+        std::vector<CandObj> hazards;
+        std::vector<CandObj> cellSolids;
+        std::vector<CandObj> cellHazards;
+        std::vector<std::pair<unsigned, int>> cellInteract;
+        std::vector<int> dyn;
+        std::vector<int> merged;
+        std::vector<int> filtered;
+        std::vector<std::array<int, 5>> areaCells;
+        std::vector<uint32_t> amMark;
+        std::vector<CandObj> fullS;
+        std::vector<CandObj> fullH;
+        uint32_t amStamp = 0;
+        float winLo = -1e30f;
+        float winHi = 1e30f;
+        float winXLo = -1e30f;
+        float winXHi = 1e30f;
+        bool needFull = false;
+        long filtStatScanned = 0;
+        long filtStatMov = 0;
+        long filtStatCalls = 0;
+        long filtStatKept = 0;
+        long filtStatMovDeco = 0;
+    };
+    static thread_local ColTls tl_col;
     static constexpr float kFilterMargin = 24.f;
     static constexpr float kFilterMarginX = 24.f;
-    static thread_local float tl_winLo = -1e30f;
-    static thread_local float tl_winHi = 1e30f;
-    static thread_local float tl_winXLo = -1e30f;
-    static thread_local float tl_winXHi = 1e30f;
-    static thread_local bool tl_needFull = false;
 
     namespace {
         // mixes a value into a hash
@@ -673,36 +686,32 @@ namespace ap::sim {
     void collisionCheckObjects(Game& g, Player& player, std::vector<int> const& objects, float dt);
     static int collisionCheckObjectsWin(Game& g, Player& player, std::vector<int> const& objects, float dt, float winLo,
                                         float winHi, size_t from = 0, float winXLo = -1e30f, float winXHi = 1e30f);
-    thread_local long g_filtStatScanned = 0;
-    thread_local long g_filtStatMov = 0;
-    thread_local long g_filtStatCalls = 0;
-    thread_local long g_filtStatKept = 0;
-    thread_local long g_filtStatMovDeco = 0;
-
     // moving decoration entries seen by the filter
-    long filterStatMovDeco() { return g_filtStatMovDeco; }
+    long filterStatMovDeco() { return tl_col.filtStatMovDeco; }
 
     void filterStats(long& scanned, long& mov, long& calls, long& kept) {
-        scanned = g_filtStatScanned;
-        mov = g_filtStatMov;
-        calls = g_filtStatCalls;
-        kept = g_filtStatKept;
+        ColTls const& col = tl_col;
+        scanned = col.filtStatScanned;
+        mov = col.filtStatMov;
+        calls = col.filtStatCalls;
+        kept = col.filtStatKept;
     }
 
     // collisionCheckObjects on the objects close to the player on y (and x via BandHot) only
     static void collisionCheckObjectsFiltered(Game& g, Player& player, std::vector<int> const& objects, World::CellIndex const& index, float dt) {
+        ColTls& col = tl_col;
         World const& world = *g.world;
         Rect const playerBox = playerRect(player);
         float const lo = getMinY(playerBox) - kFilterMargin;
         float const hi = getMaxY(playerBox) + kFilterMargin;
         float const xLo = getMinX(playerBox) - kFilterMarginX;
         float const xHi = getMaxX(playerBox) + kFilterMarginX;
-        tl_winLo = std::max(tl_winLo, lo);
-        tl_winHi = std::min(tl_winHi, hi);
+        col.winLo = std::max(col.winLo, lo);
+        col.winHi = std::min(col.winHi, hi);
         bool const useXFilter = !g_trace && g.rotOvN == 0;
         if (useXFilter) {
-            tl_winXLo = std::max(tl_winXLo, xLo);
-            tl_winXHi = std::min(tl_winXHi, xHi);
+            col.winXLo = std::max(col.winXLo, xLo);
+            col.winXHi = std::min(col.winXHi, xHi);
         }
         bool const trigOn = g.trig.on;
         int firstBand = static_cast<int>(std::floor(lo / World::CellIndex::kBandH));
@@ -711,9 +720,12 @@ namespace ap::sim {
         bool const hasHotBands = !index.hotBands.empty() && index.hotBands.size() == index.bands.size();
         int const bandCount = static_cast<int>(hasHotBands ? index.hotBands.size() : index.bands.size());
         if (lastBand >= bandCount) lastBand = bandCount - 1;
-        tl_cellSolids.clear();
-        tl_cellHazards.clear();
-        tl_cellInteract.clear();
+        auto& cellSolids = col.cellSolids;
+        auto& cellHazards = col.cellHazards;
+        auto& cellInteract = col.cellInteract;
+        cellSolids.clear();
+        cellHazards.clear();
+        cellInteract.clear();
         uint32_t prevS = 0;
         uint32_t prevH = 0;
         uint32_t prevI = 0;
@@ -730,21 +742,21 @@ namespace ap::sim {
             if (type == Solid || type == Breakable) {
                 if (uid < prevS) sortS = true;
                 prevS = uid;
-                tl_cellSolids.push_back(CandObj{idx, uid, x0, y0, x1, y1, flags, 0u});
+                cellSolids.push_back(CandObj{idx, uid, x0, y0, x1, y1, flags, 0u});
             } else if (type == Hazard || type == AnimatedHazard) {
                 if (uid < prevH) sortH = true;
                 prevH = uid;
-                tl_cellHazards.push_back(CandObj{idx, uid, x0, y0, x1, y1, flags, 0u});
+                cellHazards.push_back(CandObj{idx, uid, x0, y0, x1, y1, flags, 0u});
             } else {
                 if (uid < prevI) sortI = true;
                 prevI = uid;
-                tl_cellInteract.emplace_back(uid, idx);
+                cellInteract.emplace_back(uid, idx);
             }
         };
         if (hasHotBands) {
             for (int band = firstBand; band <= lastBand; ++band) {
                 auto const& hb = index.hotBands[static_cast<size_t>(band)];
-                g_filtStatScanned += hb.size();
+                col.filtStatScanned += hb.size();
                 if (band == firstBand) {
                     for (auto const& entry : hb) {
                         if (entry.maxY < lo || entry.minY > hi) continue;
@@ -762,7 +774,7 @@ namespace ap::sim {
         } else {
             for (int band = firstBand; band <= lastBand; ++band) {
                 auto const& bb = index.bands[static_cast<size_t>(band)];
-                g_filtStatScanned += bb.size();
+                col.filtStatScanned += bb.size();
                 if (band == firstBand) {
                     for (auto const& entry : bb) {
                         if (entry.maxY < lo || entry.minY > hi) continue;
@@ -780,11 +792,11 @@ namespace ap::sim {
                 }
             }
         }
-        g_filtStatMov += index.mov.size();
-        ++g_filtStatCalls;
+        col.filtStatMov += index.mov.size();
+        ++col.filtStatCalls;
         if (debugOptions().stats) {
             for (auto const& entry : index.mov) {
-                if (world.decoLikeAt(entry.idx)) ++g_filtStatMovDeco;
+                if (world.decoLikeAt(entry.idx)) ++col.filtStatMovDeco;
             }
         }
         if (!index.mov.empty()) {
@@ -825,31 +837,33 @@ namespace ap::sim {
             }
         }
         if (keptCount == 0) return;
-        g_filtStatKept += keptCount;
+        col.filtStatKept += keptCount;
         if (sortS || !index.sortedRuns) {
-            std::sort(tl_cellSolids.begin(), tl_cellSolids.end(),
+            std::sort(cellSolids.begin(), cellSolids.end(),
                       [](CandObj const& a, CandObj const& b) { return a.uid < b.uid; });
         }
         if (sortH || !index.sortedRuns) {
-            std::sort(tl_cellHazards.begin(), tl_cellHazards.end(),
+            std::sort(cellHazards.begin(), cellHazards.end(),
                       [](CandObj const& a, CandObj const& b) { return a.uid < b.uid; });
         }
-        size_t const solidCount = tl_solids.size();
-        size_t const hazardCount = tl_hazards.size();
-        if (!tl_cellSolids.empty()) tl_solids.insert(tl_solids.end(), tl_cellSolids.begin(), tl_cellSolids.end());
-        if (!tl_cellHazards.empty()) tl_hazards.insert(tl_hazards.end(), tl_cellHazards.begin(), tl_cellHazards.end());
-        if (tl_cellInteract.empty()) return;
+        auto& solids = col.solids;
+        auto& hazards = col.hazards;
+        size_t const solidCount = solids.size();
+        size_t const hazardCount = hazards.size();
+        if (!cellSolids.empty()) solids.insert(solids.end(), cellSolids.begin(), cellSolids.end());
+        if (!cellHazards.empty()) hazards.insert(hazards.end(), cellHazards.begin(), cellHazards.end());
+        if (cellInteract.empty()) return;
         if (sortI || !index.sortedRuns) {
-            std::sort(tl_cellInteract.begin(), tl_cellInteract.end());
+            std::sort(cellInteract.begin(), cellInteract.end());
         }
-        tl_filtered.clear();
-        for (auto const& cand : tl_cellInteract) tl_filtered.push_back(cand.second);
-        int const stopIndex = collisionCheckObjectsWin(g, player, tl_filtered, dt, lo, hi, 0,
+        col.filtered.clear();
+        for (auto const& cand : cellInteract) col.filtered.push_back(cand.second);
+        int const stopIndex = collisionCheckObjectsWin(g, player, col.filtered, dt, lo, hi, 0,
                                                        useXFilter ? xLo : -1e30f, useXFilter ? xHi : 1e30f);
         if (stopIndex >= 0) {
-            unsigned const lastKey = tl_cellInteract[static_cast<size_t>(stopIndex)].first;
-            tl_solids.resize(solidCount);
-            tl_hazards.resize(hazardCount);
+            unsigned const lastKey = cellInteract[static_cast<size_t>(stopIndex)].first;
+            solids.resize(solidCount);
+            hazards.resize(hazardCount);
             size_t from = 0;
             for (; from < objects.size(); ++from) {
                 int const idx = objects[from];
@@ -861,16 +875,16 @@ namespace ap::sim {
                 if (object.disabled()) continue;
                 if (ho.type == Breakable && object.st().destroyed) continue;
                 if (ho.type == Solid || ho.type == Breakable)
-                    tl_solids.push_back(makeCand(world, idx, true));
+                    solids.push_back(makeCand(world, idx, true));
                 else if (ho.type == Hazard || ho.type == AnimatedHazard)
-                    tl_hazards.push_back(makeCand(world, idx, true));
+                    hazards.push_back(makeCand(world, idx, true));
             }
             collisionCheckObjectsWin(g, player, objects, dt, -1e30f, 1e30f, from);
         } else {
             Rect const newBox = playerRect(player);
             if (getMinY(newBox) < lo || getMaxY(newBox) > hi ||
                 (useXFilter && (getMinX(newBox) < xLo || getMaxX(newBox) > xHi))) {
-                tl_needFull = true;
+                col.needFull = true;
                 if (g_trace)
                     std::printf("      [trace] player left the filter window (%.2f..%.2f): full lists\n", lo, hi);
             }
@@ -885,6 +899,9 @@ namespace ap::sim {
     // applies portals, orbs, pads and items, keeps solids and hazards for later
     static int collisionCheckObjectsWin(Game& g, Player& player, std::vector<int> const& objects, float dt, float winLo,
                                         float winHi, size_t from, float winXLo, float winXHi) {
+        ColTls& col = tl_col;
+        auto& solids = col.solids;
+        auto& hazards = col.hazards;
         Rect playerBox = playerRect(player);
         float playerMaxX = getMaxX(playerBox);
         float playerMinX = getMinX(playerBox);
@@ -904,11 +921,11 @@ namespace ap::sim {
                 object.st().destroyed)
                 continue;
             if (type == Solid || type == Breakable) {
-                tl_solids.push_back(CandObj{idx, static_cast<unsigned>(ho.uid), ho.x0, ho.y0, ho.x1, ho.y1, ho.flags & ~HF_SimpleStatic, 0u});
+                solids.push_back(CandObj{idx, static_cast<unsigned>(ho.uid), ho.x0, ho.y0, ho.x1, ho.y1, ho.flags & ~HF_SimpleStatic, 0u});
                 continue;
             }
             if (type == Hazard || type == AnimatedHazard) {
-                tl_hazards.push_back(CandObj{idx, static_cast<unsigned>(ho.uid), ho.x0, ho.y0, ho.x1, ho.y1, ho.flags & ~HF_SimpleStatic, 0u});
+                hazards.push_back(CandObj{idx, static_cast<unsigned>(ho.uid), ho.x0, ho.y0, ho.x1, ho.y1, ho.flags & ~HF_SimpleStatic, 0u});
                 continue;
             }
             if (type == CollisionObject) continue;
@@ -1507,6 +1524,21 @@ namespace ap::sim {
 
         int const cellX = World::cellOfF(player.x);
         int const cellY = g.world->cellYOfF(player.y);
+        ColTls& col = tl_col;
+        auto& tl_solids = col.solids;
+        auto& tl_hazards = col.hazards;
+        auto& tl_dyn = col.dyn;
+        auto& tl_merged = col.merged;
+        auto& tl_areaCells = col.areaCells;
+        auto& tl_amMark = col.amMark;
+        auto& tl_amStamp = col.amStamp;
+        auto& tl_fullS = col.fullS;
+        auto& tl_fullH = col.fullH;
+        auto& tl_winLo = col.winLo;
+        auto& tl_winHi = col.winHi;
+        auto& tl_winXLo = col.winXLo;
+        auto& tl_winXHi = col.winXHi;
+        auto& tl_needFull = col.needFull;
         tl_solids.clear();
         tl_hazards.clear();
         tl_winLo = -1e30f;
@@ -1516,14 +1548,11 @@ namespace ap::sim {
         tl_needFull = false;
         auto const& cells = g.world->cells;
         Timeline const* timeline = g.trig.on ? nullptr : g.world->timeline;
-        static thread_local std::vector<std::array<int, 5>> tl_areaCells;
         tl_areaCells.clear();
         auto const& areaMoved = g.trig.areaMoved;
         if (g.trig.on && !areaMoved.empty()) {
             trigAreaCellsList(g, tl_areaCells, std::max(cellX - 1, 0), cellX + 1, std::max(cellY - 1, 0), cellY + 1);
         }
-        static thread_local std::vector<uint32_t> tl_amMark;
-        static thread_local uint32_t tl_amStamp = 0;
         bool amBuilt = false;
         auto isAreaMoved = [&](int idx) {
             if (!amBuilt) {
@@ -1719,8 +1748,6 @@ namespace ap::sim {
             }
             take(g.world->extended);
         };
-        static thread_local std::vector<CandObj> tl_fullS;
-        static thread_local std::vector<CandObj> tl_fullH;
         if (tl_needFull && timeline == nullptr) {
             gatherFull(tl_fullS, tl_fullH);
             tl_solids.swap(tl_fullS);

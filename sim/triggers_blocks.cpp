@@ -71,16 +71,19 @@ namespace ap::sim {
             std::vector<std::pair<int, int>> byCell;
         };
         constexpr size_t kBlkIdxCap = 16;
-        thread_local std::array<BlkIdx, kBlkIdxCap> bixCache;
-        thread_local size_t bixEvict = 0;
-        thread_local BlkIdx* bixP = nullptr;
-        bixP = nullptr;
+        struct BlkTls {
+            std::array<BlkIdx, kBlkIdxCap> cache;
+            size_t evict = 0;
+            std::vector<int> mvArea;
+        };
+        static thread_local BlkTls tls;
+        BlkIdx* bixP = nullptr;
         TrigMotion const* motion = g.trig.h ? &g.trig.r().M() : nullptr;
         bool const anyBlkMoved = motion && !motion->blkCell.items.empty();
         bool const blkSmall = anyBlkMoved && motion->blkCell.items.size() <= 24;
         if (anyBlkMoved && !blkSmall) {
             if (!(g_noShare & 2) && motion->ver != 0) {
-                for (auto& slot : bixCache) {
+                for (auto& slot : tls.cache) {
                     if (slot.mv == motion->ver && slot.w == &w) {
                         bixP = &slot;
                         break;
@@ -88,8 +91,8 @@ namespace ap::sim {
                 }
             }
             if (!bixP || bixP->mv != motion->ver || bixP->w != &w || (g_noShare & 2)) {
-                bixP = &bixCache[bixEvict & (kBlkIdxCap - 1)];
-                bixEvict = (bixEvict + 1) & (kBlkIdxCap - 1);
+                bixP = &tls.cache[tls.evict & (kBlkIdxCap - 1)];
+                tls.evict = (tls.evict + 1) & (kBlkIdxCap - 1);
                 bixP->mv = motion->ver;
                 bixP->w = &w;
                 bixP->byCell.clear();
@@ -100,9 +103,9 @@ namespace ap::sim {
                 if (bixP->byCell.size() > 1) std::sort(bixP->byCell.begin(), bixP->byCell.end());
             }
         }
-        BlkIdx const& bix = bixP ? *bixP : bixCache[0];
+        BlkIdx const& bix = bixP ? *bixP : tls.cache[0];
         auto const& areaMoved = g.trig.areaMoved;
-        thread_local std::vector<int> mvArea;
+        auto& mvArea = tls.mvArea;
         mvArea.clear();
         if (!w.blockMoving.empty()) {
             for (int idx : areaMoved)
@@ -895,12 +898,6 @@ namespace ap::sim {
             g.timeWarp = v;
             T.queuedTimeWarp = 0.f;
         }
-    }
-
-    // old pruning of data behind the player, does nothing now
-    void trigPrune(Game& g, float behindX) {
-        (void)g;
-        (void)behindX;
     }
 
 }
