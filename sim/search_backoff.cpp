@@ -1415,7 +1415,8 @@ namespace ap::sim {
         int const beam800 = std::min(opt.maxBeamWidth, std::max(800, opt.beamWidth * 4));
         bool const isWide = beam >= wideTarget;
         bool const isAtLeast800 = beam >= beam800;
-        bool const isFine = qY <= opt.quantY * 0.5f || layerQY <= opt.quantY * 0.5f || fineNow;
+        bool const isFine = qY <= opt.quantY * 0.5f * tpsFineScale + 1e-6f ||
+                            layerQY <= opt.quantY * 0.5f * tpsFineScale + 1e-6f || fineNow;
         bool const isGap1 = gapNow <= 1;
         bool const isWideProbeGap = isWide && gapNow <= std::max(1, basePressGap / 2);
         size_t const learnState = itemTargets.size() + needOff.size() + avoidUids.size() + avoidTouches.size() +
@@ -1726,8 +1727,8 @@ namespace ap::sim {
                 }
             }
             beam = std::min(opt.maxBeamWidth, 3200);
-            qY = opt.quantY * 0.5f;
-            qV = opt.quantV * 0.5f;
+            qY = opt.quantY * 0.5f * tpsFineScale;
+            qV = opt.quantV * 0.5f * tpsFineScale;
             gapNow = std::max(1, basePressGap / 2);
             currentRung = std::max(currentRung, 5);
             applyZone(lastLiveX);
@@ -1746,9 +1747,9 @@ namespace ap::sim {
             while (*rungOf < kNRungs) {
                 Rung const cand = kRungs[*rungOf];
                 int const candBeam = std::min(opt.maxBeamWidth, opt.beamWidth * cand.mul);
-                float const candQY = opt.quantY / static_cast<float>(1 << cand.q);
+                float const candQY = (cand.q > 0) ? (opt.quantY * tpsFineScale / static_cast<float>(1 << cand.q)) : opt.quantY;
                 bool const willBeFine = fineNow || (*rungOf >= 1);
-                float const effQY = willBeFine ? std::min(candQY, opt.quantY * 0.25f) : candQY;
+                float const effQY = willBeFine ? std::min(candQY, opt.quantY * 0.25f * tpsFineScale) : candQY;
                 int const candGap = gapForRung(*rungOf);
                 int candRoot = hard.back().tick;
                 if (cand.anchor && !live.empty() && !loopImpasse)
@@ -1827,8 +1828,8 @@ namespace ap::sim {
                 ++res.stats.softRestarts;
             }
             beam = std::min(opt.maxBeamWidth, opt.beamWidth * rung.mul);
-            qY = opt.quantY / static_cast<float>(1 << rung.q);
-            qV = opt.quantV / static_cast<float>(1 << rung.q);
+            qY = (rung.q > 0) ? (opt.quantY * tpsFineScale / static_cast<float>(1 << rung.q)) : opt.quantY;
+            qV = (rung.q > 0) ? (opt.quantV * tpsFineScale / static_cast<float>(1 << rung.q)) : opt.quantV;
             applyZone(lastLiveX);
             if (anchored && debugOptions().check)
                 std::fprintf(stderr,

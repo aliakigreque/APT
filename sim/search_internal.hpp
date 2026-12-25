@@ -2344,6 +2344,7 @@ namespace ap::sim::search_impl {
         };
         std::vector<GroupGoal> groupGoals;
         std::vector<std::pair<float, float>> fineZones;
+        float tpsFineScale = 1.f;
         float qY;
         float qV;
         struct Passed {

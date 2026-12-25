@@ -147,6 +147,7 @@ namespace ap::sim {
         bool hasDeathPersistentChain = false;
         bool hasGate = false;
         std::vector<int> onDeathUids;
+        std::vector<int> directPersistUids;
         std::vector<int> persistItemIds;
         std::vector<int> persistTimerIds;
         std::vector<int> deathWrittenItems;
@@ -161,6 +162,7 @@ namespace ap::sim {
         int deathTick = 0;
         int killerUid = 0;
         bool writesGated = false;
+        int extraPersistChanges = 0;
     };
 
     bool menuViolation(Game const& g);

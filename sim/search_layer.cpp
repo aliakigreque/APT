@@ -109,8 +109,8 @@ namespace ap::sim {
             if (!dynSpeedX.empty() && nLive) {
                 auto it = std::lower_bound(dynSpeedX.begin(), dynSpeedX.end(), lastLiveX - 60.f);
                 if (it != dynSpeedX.end() && *it <= lastLiveX + 900.f && qY >= opt.quantY) {
-                    layerQY = qY * 0.5f;
-                    layerQV = qV * 0.5f;
+                    layerQY = qY * 0.5f * tpsFineScale;
+                    layerQV = qV * 0.5f * tpsFineScale;
                 }
             }
         }
@@ -118,8 +118,8 @@ namespace ap::sim {
         if (!fineZones.empty() && nLive)
             for (auto const& z : fineZones)
                 if (lastLiveX >= z.first && lastLiveX <= z.second) {
-                    layerQY = std::min(layerQY, opt.quantY * 0.25f);
-                    layerQV = std::min(layerQV, opt.quantV * 0.25f);
+                    layerQY = std::min(layerQY, opt.quantY * 0.25f * tpsFineScale);
+                    layerQV = std::min(layerQV, opt.quantV * 0.25f * tpsFineScale);
                     fineNow = true;
                     break;
                 }

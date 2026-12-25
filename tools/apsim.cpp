@@ -1833,6 +1833,11 @@ namespace {
                     o.rect.x < deadEndX + 60.f) {
                     bool taken = false;
                     if (auto const* st = replay.osFind(static_cast<int>(i))) taken = st->activated;
+                    if (!taken) {
+                        int const pid = o.singlePTouch ? 0 : replay.p1.uniqueID;
+                        taken = replay.triggeredIDs.count(std::make_pair(o.uid, pid)) != 0 ||
+                                replay.triggeredIDs.count(std::make_pair(o.uid, replay.p2.uniqueID)) != 0;
+                    }
                     std::printf(
                             "touch trigger near the dead end : uid %d id %d x=%.0f y=%.0f (%s) -> --touch %d to aim at "
                             "it\n",
@@ -4318,6 +4323,112 @@ namespace {
             opt.scalePressGap = true;
             SearchResult const r = searchPath(g, opt);
             check(r.success, "tps_gap : 60 TPS search succeeds with scaled default minPressGap");
+        }
+
+        // 10. High-TPS quantization scaling (4000 TPS): rung 0 stays coarse (quantY=2.0), retries scale by tpsFineScale
+        {
+            World w;
+            w.levelName = "tps_quant_4000";
+            w.length = 260.f;
+            w.maxGameplayY = 2400.f;
+            w.startX = 0.f;
+            w.startY = 105.f;
+            w.hasTriggerData = true;
+            w.setTps(4000.0);
+            int uid = 1;
+            // Tight jump corridor requiring precise timing at 4000 TPS (dy/tick ~ 0.11 units << quantY=2.0).
+            // Place a low floor spike and a low overhead ceiling leaving a tiny jump window right after x=20.
+            w.objs.push_back(makeBlock(uid++, 42.f, 102.f, Hazard, 6.f, 18.f));
+            w.objs.push_back(makeBlock(uid++, 36.f, 142.f, Hazard, 6.f, 18.f));
+            finishWorld(w);
+
+            Game g;
+            setupGame(g, w);
+            // Verify there is at least one passing single-press timing at 4000 TPS.
+            bool solvable = false;
+            for (int jt = 0; jt < 600 && !solvable; jt += 2) {
+                Game probe = g;
+                for (int t = 0; t < 4000 && !probe.died && !probe.completed; ++t) {
+                    stepTick(probe, (t >= jt && t < jt + 40) ? 1 : 0);
+                }
+                if (probe.completed && !probe.died) solvable = true;
+            }
+            SearchOptions opt;
+            opt.tps = 4000.0;
+            opt.beamWidth = 100;
+            opt.quantY = 2.f;
+            opt.quantV = 0.5f;
+            opt.timeLimit = 10.0;
+            opt.threads = 1;
+            SearchResult const r = searchPath(g, opt);
+            check(solvable && r.success, "tps_quant : 4000 TPS tight corridor solves with scaled retry quantization");
+        }
+
+        // 11. Direct touch-triggered persistent-item chain (1268 touch -> 1817 persistent -> 1811 gate, no 1812 trigger)
+        {
+            World w;
+            w.levelName = "death_direct_persist_touch";
+            w.length = 1200.f;
+            w.maxGameplayY = 2400.f;
+            w.startX = 0.f;
+            w.startY = 105.f;
+            w.enable22 = true;
+            w.hasTriggerData = true;
+            int uid = 1;
+            addPersist(w, uid++, -100.f, 1);
+            addInstantCount(w, uid++, -50.f, 1, 1, 10, false); // opens group 10 wall on attempt 2
+            Obj sp = makeEffect(uid++, 1268, Modifier, 70.f, 165.f, 36.f, 36.f);
+            sp.trigger = true;
+            sp.touchTriggered = true;
+            sp.tflags |= Obj::TF_ActivateGroup;
+            w.trigMut(sp).targetGroup = 25;
+            w.objs.push_back(sp);
+            addPickup(w, uid++, 10.f, 1, 1, 25, true); // spawned by group 25, sets persistent item 1 = 1
+            addBlockingWall(w, uid, 280.f, 10);
+            finishWorld(w);
+
+            DeathGimmickInfo const info = detectDeathGimmick(w);
+            Game g;
+            setupGame(g, w);
+            SearchOptions opt;
+            opt.beamWidth = 120;
+            opt.timeLimit = 10.0;
+            opt.threads = 1;
+            SearchResult const r = solveWithDeathGimmick(g, opt);
+            bool replayOk = false;
+            if (r.success && r.hasSetup) {
+                Game rg;
+                setupGame(rg, w);
+                for (uint8_t b : r.setupInputs) {
+                    stepTick(rg, b);
+                    if (rg.died || rg.completed) break;
+                }
+                if (rg.died) {
+                    CarryOverState const co = captureCarryOver(rg, true);
+                    resetGameWithCarryOver(rg, co);
+                    for (uint8_t b : r.inputs) {
+                        stepTick(rg, b);
+                        if (rg.died || rg.completed) break;
+                    }
+                    replayOk = (!rg.died && rg.completed);
+                }
+            }
+            check(info.onDeathUids.empty() && !info.directPersistUids.empty() && info.hasDeathPersistentChain &&
+                          r.success && r.hasSetup && r.attempts == 2 && replayOk,
+                  "death_direct_persist : touch 1268 -> 1817 persistent chain solves two-phase without 1812");
+        }
+
+        // 12. Checkpoint 2.2 (2063) is treated as inert in classic mode and flagged only in platformer mode
+        {
+            World wClassic;
+            wClassic.platformer = false;
+            Obj cp = makeEffect(1, ObjId::Checkpoint, Modifier, 100.f, 105.f, 30.f, 30.f);
+            cp.trigger = true;
+            wClassic.objs.push_back(cp);
+            World wPlat = wClassic;
+            wPlat.platformer = true;
+            check(unsupportedReason(wClassic, cp) == nullptr && unsupportedReason(wPlat, cp) != nullptr,
+                  "checkpoint_2063 : inert in classic mode, reported in platformer mode");
         }
 
         return check.failures;

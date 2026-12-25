@@ -499,7 +499,7 @@ namespace ap::sim {
         case 2016:
             return nullptr;
         case 2063:
-            return "checkpoint (2.2)";
+            return w.platformer ? "checkpoint (2.2)" : nullptr;
         case 2899:
             return (ot.optFlags && ot.optValues < 0) ? "game options (old export: unknown values)" : nullptr;
         case 2067: {

@@ -477,8 +477,8 @@ namespace ap::sim {
                                                                                         : rung.mul));
             if (mtTry && portalOnly) beam = std::min(beam, opt.beamWidth * 2);
             if (!portalOnly) debtTried.push_back(DebtTry{tick, from, beam, rung.q, missBucket});
-            qY = opt.quantY / static_cast<float>(1 << rung.q);
-            qV = opt.quantV / static_cast<float>(1 << rung.q);
+            qY = (rung.q > 0) ? (opt.quantY * tpsFineScale / static_cast<float>(1 << rung.q)) : opt.quantY;
+            qV = (rung.q > 0) ? (opt.quantV * tpsFineScale / static_cast<float>(1 << rung.q)) : opt.quantV;
             applyZone(lastLiveX);
             widenedAtTick = tick;
             spotTick = tick;
