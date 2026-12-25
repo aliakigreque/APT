@@ -460,7 +460,14 @@ namespace ap::sim {
             spotX = -1e30f;
         }
         frontX = (!liveNext.empty() && liveNext[0]->g) ? liveNext[0]->g->p1.x : 0.f;
-        narrowAfter = opt.playedTicks ? scaleTicks(120) : scaleTicks(480);
+        if (passedNarrowX > -1e29f && widenedAtTick >= 0 && tick < widenedAtTick &&
+            frontX > passedNarrowX + 120.f && spotX > passedNarrowX + 600.f) {
+            int const restored = retryBeamSaved > 0 ? retryBeamSaved : opt.beamWidth;
+            beam = std::min(beam, restored);
+            passedNarrowX = -1e30f;
+            retryBeamSaved = 0;
+        }
+        narrowAfter = opt.playedTicks ? scaleTicks(120) : scaleTicks(180);
         if ((beam > opt.beamWidth || qY != opt.quantY || gapNow != basePressGap) && widenedAtTick >= 0 &&
             tick - widenedAtTick > narrowAfter && frontX > holdX + 60.f && spotTick < 0) {
             beam = opt.beamWidth;
@@ -495,8 +502,12 @@ namespace ap::sim {
             constexpr float adaptBack = 3000.f;
             if (res.stats.widenings != adaptWidenSeen) {
                 adaptWidenSeen = res.stats.widenings;
-                noAdaptZones.emplace_back(lastLiveX - adaptBack, lastLiveX + 1500.f);
-                calmTicks = 0;
+                // Only ban adaptive narrowing across a wide window when the failure happened at nominal/wide beam;
+                // scout-beam failures are handled tightly by scoutZones so narrowing resumes right past the spot.
+                if (lastBeamEff >= opt.beamWidth || beam > opt.beamWidth) {
+                    noAdaptZones.emplace_back(lastLiveX - adaptBack, lastLiveX + 1500.f);
+                    calmTicks = 0;
+                }
             }
             bool inNoAdapt = false;
             float const layerX = (!liveNext.empty() && liveNext[0]->g) ? liveNext[0]->g->p1.x : lastLiveX;
@@ -560,14 +571,59 @@ namespace ap::sim {
             else
                 calmTicks = 0;
 
-            bool const exactClickGoal = !clickZones.empty() || hasClickCountGoal;
+            bool const exactClickGoal = !clickZones.empty() || hasClickCountGoal || !monoGoals.empty();
+            bool const scoutEligible = !opt.playedTicks && adaptK > 0 && currentRung == 0 && beam == opt.beamWidth &&
+                                       !fineNow && !zoneHold && !choiceHeld && !inNoAdapt && tick >= noReduceUntil &&
+                                       !liveNext.empty() && liveNext[0]->g;
+            if (scoutEligible) {
+                int const zFloor = scoutZoneFloor(layerX);
+                int scoutMax = opt.beamWidth;
+                if (exactClickGoal && !monoGoals.empty()) {
+                    scoutMax = std::min(opt.beamWidth, corridorCalm ? 48 : 64);
+                } else if (!exactClickGoal) {
+                    Game const& fg = *liveNext[0]->g;
+                    Player const& front = fg.p1;
+                    float const lookS = (front.isDart ? 120.f : (flying ? 200.f : 260.f)) * std::max(0.7f, front.playerSpeed);
+                    auto pIt = std::lower_bound(cues.passX.begin(), cues.passX.end(),
+                                                std::make_pair(front.x - 30.f, -(1 << 30)));
+                    bool const objS = (pIt != cues.passX.end() && pIt->first <= front.x + lookS);
+                    bool chS = false;
+                    if (!objS && !choiceObjs.empty()) {
+                        auto cIt = std::lower_bound(choiceObjs.begin(), choiceObjs.end(),
+                                                    std::make_pair(front.x - 30.f, -1));
+                        chS = (cIt != choiceObjs.end() && cIt->first <= front.x + lookS);
+                    }
+                    bool orbS = false;
+                    if (!objS && !chS && !ringX.empty()) {
+                        auto rIt = std::lower_bound(ringX.begin(), ringX.end(), front.x - 20.f);
+                        orbS = (rIt != ringX.end() && *rIt <= front.x + (flying ? 200.f : 180.f));
+                    }
+                    bool const debtStableS = (liveNext[0]->debt == 0) || (tick - lastDebtRiseTick > scaleTicks(48));
+                    bool const heavyDeathS = lastTotalDeaths * 2 >= std::max(1, lastTotalExpanded);
+                    bool const mildDeathS = lastTotalDeaths * 4 < std::max(1, lastTotalExpanded);
+                    bool const calmS = corridorCalm || (!objS && !chS && !orbS && debtStableS && mildDeathS);
+                    if (heavyDeathS || !debtStableS)
+                        scoutMax = std::min(opt.beamWidth, 48);
+                    else if (calmS)
+                        scoutMax = std::min(opt.beamWidth, flying ? 24 : 20);
+                    else
+                        scoutMax = std::min(opt.beamWidth, flying ? 36 : 36);
+                }
+                scoutMax = std::max(scoutMax, zFloor);
+                if (scoutMax < beamEff) {
+                    beamEff = scoutMax;
+                    ++res.stats.adaptNarrow;
+                    lastReducedTick = tick;
+                }
+            }
             bool const canNarrowFlying = flying && !flyingObjNear && !fineNow && !zoneHold &&
                                          !choiceHeld && !inNoAdapt && beam == opt.beamWidth && tick >= noReduceUntil &&
                                          (tick - widenedAtTick > scaleTicks(48)) &&
                                          (!liveNext.empty() && liveNext[0]->g &&
                                           (liveNext[0]->g->p1.isDart || (exactClickGoal && !watchCountItems.empty())) &&
                                           liveNext[0]->g->p1.touchingRings.n == 0);
-            bool const activeAdapt = adaptK > 0 && !inNoAdapt && (!flying || canNarrowFlying) && !fineNow &&
+            bool const skipCellInflation = scoutEligible && !monoGoals.empty() && beamEff < opt.beamWidth;
+            bool const activeAdapt = adaptK > 0 && !skipCellInflation && !inNoAdapt && (!flying || canNarrowFlying) && !fineNow &&
                                      !zoneHold && !choiceHeld && beam == opt.beamWidth && tick >= noReduceUntil;
             int effK = adaptK;
             int effMin = adaptMin;
@@ -637,6 +693,7 @@ namespace ap::sim {
                 }
                 ++res.stats.adaptTicks;
             }
+            lastBeamEff = beamEff;
         }
     }
 
@@ -785,33 +842,68 @@ namespace ap::sim {
                     }
                 }
 
-                if ((!clickZones.empty() || hasClickCountGoal) && !watchCountItems.empty() && maxKeep >= 16 &&
-                    static_cast<int>(pickedList.size()) < maxKeep) {
+                if ((!clickZones.empty() || hasClickCountGoal || !monoGoals.empty()) && !watchCountItems.empty() &&
+                    maxKeep >= 16 && static_cast<int>(pickedList.size()) < maxKeep) {
+                    size_t const capFrac = monoGoals.empty() ? static_cast<size_t>(std::max(8, maxKeep / 3))
+                                                             : static_cast<size_t>(std::max(10, maxKeep / 2));
                     size_t const itemReserveMax =
-                            std::min(static_cast<size_t>(maxKeep),
-                                     pickedList.size() + static_cast<size_t>(std::max(8, maxKeep / 3)));
+                            std::min(static_cast<size_t>(maxKeep), pickedList.size() + capFrac);
+                    auto itemHashOf = [&](Node const* nd) -> uint64_t {
+                        uint64_t ih = 0x517cc1b727220a95ull;
+                        if (nd->g && nd->g->trig.on)
+                            for (int id : watchCountItems) {
+                                int val = trigItemValue(*nd->g, id);
+                                for (MonoGoal const& mg : monoGoals)
+                                    if (mg.item == id && val > mg.hardMax) val = mg.hardMax + 1;
+                                ih = KeyHash::splitmix(
+                                        ih ^ (static_cast<uint64_t>(static_cast<uint32_t>(id)) << 32) ^
+                                        static_cast<uint64_t>(static_cast<uint32_t>(val)));
+                            }
+                        return ih;
+                    };
                     coarseCount.clear();
                     for (size_t i = 0; i < nNodes; ++i) {
                         if (!pickMark[i]) continue;
-                        uint64_t ih = 0x517cc1b727220a95ull;
-                        if (liveNext[i]->g && liveNext[i]->g->trig.on)
-                            for (int id : watchCountItems)
-                                ih = KeyHash::splitmix(
-                                        ih ^ (static_cast<uint64_t>(static_cast<uint32_t>(id)) << 32) ^
-                                        static_cast<uint64_t>(static_cast<uint32_t>(trigItemValue(*liveNext[i]->g, id))));
-                        coarseCount[ih] = 1;
+                        coarseCount[itemHashOf(liveNext[i])] = 1;
                     }
-                    for (size_t i = 0; i < nNodes && pickedList.size() < itemReserveMax; ++i) {
-                        if (pickMark[i]) continue;
-                        uint64_t ih = 0x517cc1b727220a95ull;
-                        if (liveNext[i]->g && liveNext[i]->g->trig.on)
-                            for (int id : watchCountItems)
-                                ih = KeyHash::splitmix(
-                                        ih ^ (static_cast<uint64_t>(static_cast<uint32_t>(id)) << 32) ^
-                                        static_cast<uint64_t>(static_cast<uint32_t>(trigItemValue(*liveNext[i]->g, id))));
-                        if (coarseCount.contains(ih)) continue;
-                        coarseCount[ih] = 1;
-                        pick(i);
+                    // When click-budget pacing goals are active, first reserve 1 best state per distinct feasible
+                    // item count inside the pace band [expected - 18, min(hardMax, expected + 18)], then widen.
+                    if (!monoGoals.empty()) {
+                        for (int pass = 0; pass < 2 && pickedList.size() < itemReserveMax; ++pass) {
+                            for (size_t i = 0; i < nNodes && pickedList.size() < itemReserveMax; ++i) {
+                                if (pickMark[i] || !liveNext[i]->g || !liveNext[i]->g->trig.on) continue;
+                                bool ok = true;
+                                for (MonoGoal const& mg : monoGoals) {
+                                    int const val = trigItemValue(*liveNext[i]->g, mg.item);
+                                    if (val > mg.hardMax && liveNext[i]->g->p1.x <= mg.endX + 60.f) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    if (pass == 0 && mg.clickDriven && mg.endX > mg.startX + 100.f) {
+                                        float const frac = std::clamp(
+                                                (liveNext[i]->g->p1.x - mg.startX) / (mg.endX - mg.startX), 0.f, 1.f);
+                                        float const expected = static_cast<float>(mg.targetCount) * frac;
+                                        if (std::fabs(static_cast<float>(val) - expected) > 18.f) {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (!ok) continue;
+                                uint64_t const ih = itemHashOf(liveNext[i]);
+                                if (coarseCount.contains(ih)) continue;
+                                coarseCount[ih] = 1;
+                                pick(i);
+                            }
+                        }
+                    } else {
+                        for (size_t i = 0; i < nNodes && pickedList.size() < itemReserveMax; ++i) {
+                            if (pickMark[i]) continue;
+                            uint64_t const ih = itemHashOf(liveNext[i]);
+                            if (coarseCount.contains(ih)) continue;
+                            coarseCount[ih] = 1;
+                            pick(i);
+                        }
                     }
                 }
 
@@ -1048,7 +1140,8 @@ namespace ap::sim {
         if (opt.playedTicks || track.on || currentRung != 0 || fineNow || zoneHold || choiceHeld ||
             beam != opt.beamWidth || live.empty())
             return Flow::Next;
-        if (hasClickCountGoal || !clickZones.empty() || !itemTargets.empty() || !groupGoals.empty())
+        if (hasClickCountGoal || !clickZones.empty() || !monoGoals.empty() || !itemTargets.empty() ||
+            !groupGoals.empty())
             return Flow::Next;
         if (tick < nextRolloutTick || tick < noReduceUntil || tick >= endTick) return Flow::Next;
         bool const heavyDeaths = lastTotalDeaths > 0 && (lastTotalExpanded < 20 || lastTotalDeaths * 4 >= lastTotalExpanded);
@@ -1524,9 +1617,12 @@ namespace ap::sim {
         if (live.size() == 1 && static_cast<int>(history.size()) >= minSoftHist && tick - lastSoft >= minSoftHist &&
             tick >= noSoftBefore) {
             makeSoft();
-            beam = opt.beamWidth;
-            qY = opt.quantY;
-            qV = opt.quantV;
+            // Never reset an active widening/funnel retry before it reaches the dead end tick it is retrying.
+            if (spotTick < 0 && (widenedAtTick < 0 || tick > widenedAtTick)) {
+                beam = opt.beamWidth;
+                qY = opt.quantY;
+                qV = opt.quantV;
+            }
         } else if (softInterval > 0 && tick - lastSoft >= softInterval && live.size() > 1 && tick >= noSoftBefore) {
             makeSoft();
         }

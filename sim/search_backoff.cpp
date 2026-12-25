@@ -47,6 +47,26 @@ namespace ap::sim {
     // the layer died soon after some kills: lets the next try through the places of those kills
     auto SearchRun::allowKilledZones() -> void {
         ++res.stats.widenings;
+        if (monoPruneOn && !monoGoals.empty() && lastBeamEff >= opt.beamWidth &&
+            beam >= std::min(opt.maxBeamWidth, 800)) {
+            bool const allWallPair = std::all_of(monoGoals.begin(), monoGoals.end(),
+                                                 [](MonoGoal const& mg) { return mg.fromWallPair; });
+            if (!allWallPair) {
+                size_t nKills = 0;
+                size_t nMono = 0;
+                for (auto const& v : killersOf) {
+                    nKills += v.size();
+                    for (int u : v)
+                        if (u == kMonoOvershootKiller) ++nMono;
+                }
+                if (nMono > 0 && nMono * 2 >= nKills && ++monoOvershootDeadEnds >= 2) {
+                    monoPruneOn = false;
+                    if (debugOptions().check)
+                        std::fprintf(stderr, "[mono] tick %d (x~%.0f) : dead end after monotone overshoot kills ; pruning disabled\n",
+                                     tick, lastLiveX);
+                }
+            }
+        }
         if (backPortalsOn && !backPortals.empty()) {
             size_t nKills = 0;
             size_t nSeeded = 0;
@@ -422,10 +442,52 @@ namespace ap::sim {
         }
     }
 
-    // keeps the furthest path; a dead end just after the beam was reduced retries at the nominal beam first (live and offline)
+    // keeps the furthest path; a dead end just after the beam was reduced climbs smoothly (scoutMax -> 64 -> nominal)
     auto SearchRun::retryNominalBeam() -> Flow {
         if (static_cast<size_t>(tick - res.startTick) + 1 > furthest.size()) furthest = pathTo(bestOf(false));
         if (lastReducedTick >= tick - scaleTicks(240) && tick >= noReduceUntil && !trapImpasse) {
+            if (!opt.playedTicks) {
+                int const zFloor = scoutZoneFloor(lastLiveX);
+                int const targetMid = std::min(opt.beamWidth, 64);
+                int nextFloor = 0;
+                if (lastBeamEff < targetMid && targetMid > zFloor)
+                    nextFloor = targetMid;
+                else if (lastBeamEff < opt.beamWidth && opt.beamWidth > zFloor)
+                    nextFloor = opt.beamWidth;
+                if (nextFloor > 0) {
+                    if (nextFloor < opt.beamWidth) {
+                        raiseScoutZone(lastLiveX - 900.f, lastLiveX + 300.f, nextFloor);
+                    } else {
+                        raiseScoutZone(lastLiveX - 1200.f, lastLiveX + 450.f, opt.beamWidth);
+                        noAdaptZones.emplace_back(lastLiveX - 1200.f, lastLiveX + 600.f);
+                        noReduceUntil = tick + scaleTicks(120);
+                        calmTicks = 0;
+                    }
+                    if (debugOptions().check)
+                        std::fprintf(stderr,
+                                     "[adapt] tick %d (x~%.0f) : dead end under reduced beam %d ; local floor -> %d\n",
+                                     tick, lastLiveX, lastBeamEff, nextFloor);
+                    while (!soft.empty() && soft.back().tick > tick - scaleTicks(240)) {
+                        soft.pop_back();
+                        ++res.stats.softRestarts;
+                    }
+                    widenedAtTick = tick;
+                    spotTick = tick;
+                    spotX = std::max(spotX, lastLiveX);
+                    if (!soft.empty())
+                        restartFromSoft(soft.back());
+                    else
+                        restartFrom(hard.back().g, hard.back().tick, {}, hard.back().span);
+                    tick = rootTick;
+                    ladderRoot = rootTick;
+                    lastPublishCheck = tick;
+                    lastSoft = tick;
+                    prevMinDebt = -1;
+                    prevMinSDebt = -1;
+                    return Flow::Continue;
+                }
+                return Flow::Next;
+            }
             bool tried = false;
             for (int spot : nominalSpots)
                 if (std::abs(spot - tick) <= scaleTicks(48)) {
@@ -1327,6 +1389,7 @@ namespace ap::sim {
 
     // stops retrying a dead end once full-capability attempts (wide beam, fine quant, gap=1) repeat with zero progress
     auto SearchRun::checkExhaustedDeadEnd() -> Flow {
+        runWideProbeNow = false;
         if (trapImpasse || loopImpasse) return Flow::Next;
         if (opt.playedTicks) return Flow::Next;
         std::map<int, int> hist;
@@ -1348,11 +1411,13 @@ namespace ap::sim {
         bool const saturatedSinceRestart = peakLayerSinceRestart >= std::max(1, beam);
         bool const lowWidth = !saturatedSinceRestart && peakLayerSinceRestart * 4 <= std::max(1, beam) &&
                               live.size() * 20 <= static_cast<size_t>(std::max(1, beam));
-        int const wideTarget = lowWidth ? std::min(opt.maxBeamWidth, std::max(800, opt.beamWidth * 4))
-                                        : std::min(opt.maxBeamWidth, std::max(1600, opt.beamWidth * 16));
+        int const wideTarget = std::min(opt.maxBeamWidth, 3200);
+        int const beam800 = std::min(opt.maxBeamWidth, std::max(800, opt.beamWidth * 4));
         bool const isWide = beam >= wideTarget;
+        bool const isAtLeast800 = beam >= beam800;
         bool const isFine = qY <= opt.quantY * 0.5f || layerQY <= opt.quantY * 0.5f || fineNow;
         bool const isGap1 = gapNow <= 1;
+        bool const isWideProbeGap = isWide && gapNow <= std::max(1, basePressGap / 2);
         size_t const learnState = itemTargets.size() + needOff.size() + avoidUids.size() + avoidTouches.size() +
                                   deadChoices.size() + optionalOrbs.size() + cues.extra.size();
         ExhaustedSpot* spot = nullptr;
@@ -1362,22 +1427,89 @@ namespace ap::sim {
                 break;
             }
         if (!spot) {
-            exhaustedSpots.push_back(ExhaustedSpot{deadXBucket, domKiller});
+            exhaustedSpots.push_back(ExhaustedSpot{deadXBucket, domKiller, 0, -1, deadLearns, learnState});
             spot = &exhaustedSpots.back();
         }
         if (learnState != spot->lastLearnState || deadLearns != spot->lastDeadLearns) {
             // Something new was learned since the last death here — reset exhaustion tracking cleanly.
             spot->fullCapAttempts = 0;
+            spot->wideProbeQueued = false;
+            spot->wideProbeDone = false;
             spot->lastLearnState = learnState;
             spot->lastDeadLearns = deadLearns;
             spot->maxTickSeen = tick;
             return Flow::Next;
         }
         if (!lowWidth) spot->lowLayerWidth = false;
+        int const progTol = scaleTicks(6);
+        // If our single wide funnel probe just died at the exact same (deadXBucket, domKiller) with zero tick progress
+        // and nothing new learned, terminate exhausted cleanly instead of running full-level beam=3200 rewinds.
+        if (spot->wideProbeQueued) {
+            int probeMinDebt = -1;
+            for (Node const* n : live)
+                if (n && (probeMinDebt < 0 || n->debt < probeMinDebt)) probeMinDebt = n->debt;
+            bool const anchorDebtRose = wideProbeStartDebt >= 0 && probeMinDebt > wideProbeStartDebt &&
+                                        popStreak == 0 && !soft.empty();
+            bool const anchorIncomplete =
+                    (anchored || lastRestartRoots <= 4) && popStreak == 0 && (!soft.empty() || hard.size() > 1) &&
+                    (anchorDebtRose || live.size() >= 32 || live.size() == 1 || peakLayerSinceRestart <= 16);
+            wideProbeStartDebt = -1;
+            if (tick > spot->maxTickSeen + progTol || anchorIncomplete) {
+                spot->wideProbeQueued = false;
+                if (anchorIncomplete) {
+                    spot->wideProbeDone = false;
+                    return Flow::Next;
+                }
+                if (tick > spot->maxTickSeen + progTol) spot->maxTickSeen = tick;
+            } else {
+                if (debugOptions().check)
+                    std::fprintf(stderr,
+                                 "[exhausted] tick %d (x~%.0f) : killer %d exhausted after single wide funnel probe (max tick %d, layer %zu, peak %d) ; stopping\n",
+                                 tick, lastLiveX, domKiller, spot->maxTickSeen, live.size(), peakLayerSinceRestart);
+                finalResult = finish(-1, false, "no path found (tick " + std::to_string(tick) + ", exhausted)");
+                return Flow::Return;
+            }
+        }
+        // Smart single-wide-probe funnel exhaustion: once a spot already tried isFine && isGap1 at beam >= 800
+        // (either first time or with zero tick progress), run ONE tight wide funnel probe (beam <= 3200, back <= scaleTicks(180)).
+        if (isAtLeast800 && isFine && (isGap1 || isWideProbeGap)) {
+            bool const firstSeen = spot->maxTickSeen < 0;
+            bool const progressed = !firstSeen && tick > spot->maxTickSeen + progTol;
+            spot->triedFine = true;
+            spot->triedGap1 = true;
+            if (isWide) spot->triedWide = true;
+            if (progressed) {
+                spot->maxTickSeen = tick;
+                spot->fullCapAttempts = 1;
+                spot->wideProbeDone = false;
+            } else {
+                spot->maxTickSeen = std::max(spot->maxTickSeen, tick);
+                ++spot->fullCapAttempts;
+                if (!spot->wideProbeDone && !isWide && wideTarget > beam) {
+                    spot->wideProbeQueued = true;
+                    spot->wideProbeDone = true;
+                    runWideProbeNow = true;
+                    if (debugOptions().check)
+                        std::fprintf(stderr,
+                                     "[funnel] tick %d (x~%.0f) : killer %d failed beam=%d fine gap=1 ; running single wide probe (beam %d, back <= %d)\n",
+                                     tick, lastLiveX, domKiller, beam, wideTarget, scaleTicks(180));
+                    return Flow::Next;
+                }
+            }
+        }
+        // Also stop immediately if a wide probe already failed at this spot (even with a non-gap1 fallback).
+        if (isWide && isFine && spot->wideProbeDone && tick <= spot->maxTickSeen + progTol) {
+            if (debugOptions().check)
+                std::fprintf(stderr,
+                             "[exhausted] tick %d (x~%.0f) : killer %d exhausted (wide probe already failed, max tick %d, layer %zu, peak %d) ; stopping\n",
+                             tick, lastLiveX, domKiller, spot->maxTickSeen, live.size(), peakLayerSinceRestart);
+            finalResult = finish(-1, false, "no path found (tick " + std::to_string(tick) + ", exhausted)");
+            return Flow::Return;
+        }
         // If popStreak >= 1 already popped further back after a full-capability failure (wide+fine+gap=1)
         // and still hits the exact same dead end with no progress, stop instead of replaying streaks 1..4.
         if (spot->triedWide && spot->triedFine && spot->triedGap1 && popStreak >= 1 && isWide &&
-            tick <= spot->maxTickSeen) {
+            tick <= spot->maxTickSeen + progTol) {
             ++spot->fullCapAttempts;
             if (spot->fullCapAttempts >= 2) {
                 if (debugOptions().check)
@@ -1388,20 +1520,12 @@ namespace ap::sim {
                 return Flow::Return;
             }
         }
-        if (isWide && isFine && isGap1) {
-            spot->triedWide = true;
-            spot->triedFine = true;
-            spot->triedGap1 = true;
-            int const progTol = spot->lowLayerWidth ? scaleTicks(3) : 0;
-            if (tick > spot->maxTickSeen + progTol) {
-                spot->maxTickSeen = tick;
-                spot->fullCapAttempts = 1;
-            } else {
-                spot->maxTickSeen = std::max(spot->maxTickSeen, tick);
-                ++spot->fullCapAttempts;
-            }
+        if (isWide && isFine && (isGap1 || isWideProbeGap)) {
+            bool const tinyAnchor = lastRestartRoots <= 4 && peakLayerSinceRestart <= 16 &&
+                                    (!soft.empty() || hard.size() > 1);
             if ((spot->fullCapAttempts >= 2 || rootTick == res.startTick) && spot->triedWide && spot->triedFine &&
-                spot->triedGap1 && (spot->lowLayerWidth || popStreak >= 1 || (soft.empty() && hard.size() <= 1))) {
+                spot->triedGap1 &&
+                ((spot->lowLayerWidth && !tinyAnchor) || popStreak >= 1 || (soft.empty() && hard.size() <= 1))) {
                 if (debugOptions().check)
                     std::fprintf(stderr,
                                  "[exhausted] tick %d (x~%.0f) : killer %d exhausted (%d full-cap attempts, max tick %d, layer %zu, peak %d, lowWidth=%d, popStreak=%d) ; stopping\n",
@@ -1428,6 +1552,17 @@ namespace ap::sim {
             rungOf = &spotRungs.back().second;
         }
         if (loopImpasse) *rungOf = std::max(*rungOf, kNRungs);
+        // At a narrow funnel dead end (live*20 <= beam) after rung 0 (beam x4, back=240) fails, test the cheap
+        // local rung 3 (back=240, q/2, gap=1) BEFORE expensive long back=720 rewinds (rungs 1..2).
+        int const beam800 = std::min(opt.maxBeamWidth, std::max(800, opt.beamWidth * 4));
+        if ((*rungOf == 1 || *rungOf == 2) && beam >= beam800 &&
+            live.size() * 20 <= static_cast<size_t>(std::max(1, beam))) {
+            *rungOf = 3;
+        }
+        // Skip rung 4 (q/4, gap=1) at beam x4 after rung 3 (q/2, gap=1) already ran.
+        if (*rungOf == 4 && beam >= beam800 && live.size() * 20 <= static_cast<size_t>(std::max(1, beam))) {
+            *rungOf = 5;
+        }
         // After rung 5 (beam x16, q/1, gap/2) fails at a narrow funnel dead end (live*20 <= beam),
         // skip the weaker/redundant intermediate wide rungs (6: gap/1, 7: gap/4) and go straight to rung 8 (q/2, gap=1).
         if ((*rungOf == 6 || *rungOf == 7) && beam >= std::min(opt.maxBeamWidth, opt.beamWidth * 16) &&
@@ -1504,6 +1639,9 @@ namespace ap::sim {
         anchorGame = Game{};
         anchorTail = std::vector<uint8_t>{};
         anchorTick = 0;
+        anchorDebt = 0;
+        anchorPDebt = 0;
+        anchorAway = -1;
         anchorSpan = Span{};
         if (opt.playedTicks) {
             while (*rungOf < kNRungs) {
@@ -1551,7 +1689,91 @@ namespace ap::sim {
 
     // applies the rung (wider beam, finer grid, smaller press gap) and restarts from its restart point
     auto SearchRun::widenAndRestart() -> Flow {
+        if (runWideProbeNow) {
+            runWideProbeNow = false;
+            int const probeBack = scaleTicks(180);
+            while (!soft.empty() && soft.back().tick > tick - probeBack) {
+                soft.pop_back();
+                ++res.stats.softRestarts;
+            }
+            // Enforce tight local rewind window (<= probeBack) via ancestor anchor when nearest soft point is far back.
+            int const softTick = soft.empty() ? hard.back().tick : soft.back().tick;
+            wideProbeStartDebt = -1;
+            if (!live.empty() && !loopImpasse && softTick < tick - scaleTicks(200) && tick - probeBack > hard.back().tick) {
+                int const best = bestOf(false);
+                if (best >= 0) {
+                    std::vector<uint8_t> tail = tailTo(best);
+                    int const want = std::max(hard.back().tick, tick - probeBack);
+                    size_t const nSteps = static_cast<size_t>(want - hard.back().tick);
+                    if (nSteps <= tail.size()) {
+                        anchorGame = hard.back().g;
+                        anchorSpan = hard.back().span;
+                        for (size_t k = 0; k < nSteps && !anchorGame.died; ++k) {
+                            stepTick(anchorGame, tail[k]);
+                            spanReplay(anchorSpan, anchorGame);
+                        }
+                        if (!anchorGame.died && anchorGame.tick == want) {
+                            anchorTail.assign(tail.begin(), tail.begin() + static_cast<long>(nSteps));
+                            anchorTick = want;
+                            Node const& ref = *live[static_cast<size_t>(best)];
+                            anchorDebt = ref.debt;
+                            anchorPDebt = ref.pdebt;
+                            anchorAway = ref.away;
+                            wideProbeStartDebt = ref.debt;
+                            anchored = true;
+                        }
+                    }
+                }
+            }
+            beam = std::min(opt.maxBeamWidth, 3200);
+            qY = opt.quantY * 0.5f;
+            qV = opt.quantV * 0.5f;
+            gapNow = std::max(1, basePressGap / 2);
+            currentRung = std::max(currentRung, 5);
+            applyZone(lastLiveX);
+            return Flow::Next;
+        }
         if (*rungOf < kNRungs) {
+            size_t const retryStateSig = itemTargets.size() + needOff.size() + avoidUids.size() +
+                                         avoidTouches.size() + deadChoices.size() + optionalOrbs.size() +
+                                         cues.extra.size() + static_cast<size_t>(deadLearns) * 131u +
+                                         mustTakes.size() * 17u + trapCorr.size() * 31u + loopZones.size() * 47u;
+            if (retryStateSig != triedRetriesSig) {
+                triedRetries.clear();
+                triedRetriesSig = retryStateSig;
+            }
+            // Skip duplicate rungs that would restart from the exact same rootTick with identical (beam, effQY, gap).
+            while (*rungOf < kNRungs) {
+                Rung const cand = kRungs[*rungOf];
+                int const candBeam = std::min(opt.maxBeamWidth, opt.beamWidth * cand.mul);
+                float const candQY = opt.quantY / static_cast<float>(1 << cand.q);
+                bool const willBeFine = fineNow || (*rungOf >= 1);
+                float const effQY = willBeFine ? std::min(candQY, opt.quantY * 0.25f) : candQY;
+                int const candGap = gapForRung(*rungOf);
+                int candRoot = hard.back().tick;
+                if (cand.anchor && !live.empty() && !loopImpasse)
+                    candRoot = std::max(hard.back().tick, tick - cand.back);
+                else {
+                    for (auto it = soft.rbegin(); it != soft.rend(); ++it)
+                        if (it->tick <= tick - cand.back) {
+                            candRoot = it->tick;
+                            break;
+                        }
+                }
+                uint32_t qBits = 0;
+                std::memcpy(&qBits, &effQY, sizeof qBits);
+                uint64_t rsig = KeyHash::splitmix(static_cast<uint64_t>(static_cast<uint32_t>(candRoot)) ^
+                                                  (static_cast<uint64_t>(static_cast<uint32_t>(candBeam)) << 32));
+                rsig = KeyHash::splitmix(rsig ^ (static_cast<uint64_t>(qBits) << 16) ^
+                                         static_cast<uint64_t>(static_cast<uint32_t>(candGap)));
+                if (std::find(triedRetries.begin(), triedRetries.end(), rsig) != triedRetries.end() &&
+                    *rungOf + 1 < kNRungs) {
+                    ++*rungOf;
+                    continue;
+                }
+                triedRetries.push_back(rsig);
+                break;
+            }
             Rung const rung = kRungs[*rungOf];
             currentRung = *rungOf;
             gapNow = gapForRung(*rungOf);
@@ -1591,6 +1813,10 @@ namespace ap::sim {
                         if (!anchorGame.died && anchorGame.tick == want) {
                             anchorTail.assign(tail.begin(), tail.begin() + static_cast<long>(nSteps));
                             anchorTick = want;
+                            Node const& ref = *live[static_cast<size_t>(best)];
+                            anchorDebt = ref.debt;
+                            anchorPDebt = ref.pdebt;
+                            anchorAway = ref.away;
                             anchored = true;
                         }
                     }
@@ -1861,7 +2087,7 @@ namespace ap::sim {
         spotX = std::max(spotX, lastLiveX);
         capFar(anchored ? anchorTick : (soft.empty() ? hard.back().tick : soft.back().tick));
         if (anchored)
-            restartFrom(anchorGame, anchorTick, anchorTail, anchorSpan);
+            restartFromMany({Root{&anchorGame, &anchorTail, anchorDebt, anchorPDebt, anchorAway, anchorSpan}}, anchorTick);
         else if (!soft.empty())
             restartFromSoft(soft.back());
         else

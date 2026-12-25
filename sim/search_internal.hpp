@@ -2076,6 +2076,20 @@ namespace ap::sim::search_impl {
         std::vector<ClickZone> clickZones;
         bool hasClickCountGoal = false;
         std::vector<int> watchCountItems;
+        struct MonoGoal {
+            int item = 0;
+            int targetCount = 0;
+            int hardMax = 0;
+            float startX = 0.f;
+            float endX = 0.f;
+            bool clickDriven = false;
+            bool exactEq = false;
+            bool fromWallPair = false;
+        };
+        std::vector<MonoGoal> monoGoals;
+        bool monoPruneOn = true;
+        int monoOvershootDeadEnds = 0;
+        static constexpr int kMonoOvershootKiller = -22;
         float itemRewardUntilX;
         struct PaceItem {
             int item;
@@ -2142,6 +2156,29 @@ namespace ap::sim::search_impl {
         int lastReducedTick;
         int noReduceUntil;
         std::vector<int> nominalSpots;
+        struct ScoutZone {
+            float x0 = 0.f;
+            float x1 = 0.f;
+            int minBeam = 0;
+        };
+        std::vector<ScoutZone> scoutZones;
+        int lastBeamEff = 0;
+        int scoutZoneFloor(float x) const {
+            int best = 0;
+            for (auto const& z : scoutZones)
+                if (x >= z.x0 && x <= z.x1 && z.minBeam > best) best = z.minBeam;
+            return best;
+        }
+        void raiseScoutZone(float x0, float x1, int minBeam) {
+            for (auto& z : scoutZones) {
+                if (x0 <= z.x1 && x1 >= z.x0 && z.minBeam == minBeam) {
+                    z.x0 = std::min(z.x0, x0);
+                    z.x1 = std::max(z.x1, x1);
+                    return;
+                }
+            }
+            if (scoutZones.size() < 256) scoutZones.push_back(ScoutZone{x0, x1, minBeam});
+        }
         std::vector<int> liveRetrySpots;
         bool dbgHoldTrack;
         std::vector<std::vector<int>> killersOf;
@@ -2320,6 +2357,8 @@ namespace ap::sim::search_impl {
         float spotX;
         float holdX;
         int spotTick;
+        float passedNarrowX = -1e30f;
+        int retryBeamSaved = 0;
         static constexpr float kZoneGap = 2000.f;
         static constexpr float kZoneLen = 2000.f;
         float zoneX0;
@@ -2451,8 +2490,15 @@ namespace ap::sim::search_impl {
             bool triedGap1 = false;
             bool triedWide = false;
             bool lowLayerWidth = true;
+            bool wideProbeQueued = false;
+            bool wideProbeDone = false;
         };
         std::vector<ExhaustedSpot> exhaustedSpots;
+        bool runWideProbeNow = false;
+        int wideProbeStartDebt = -1;
+        int lastRestartRoots = 0;
+        std::vector<uint64_t> triedRetries;
+        size_t triedRetriesSig = 0;
         int peakLayerSinceRestart;
         int lastPopRestartTick;
         int lastLostSeen;
@@ -2531,6 +2577,7 @@ namespace ap::sim::search_impl {
             int const& prevTraps;
             int (&itemV0)[kMaxItemTargets];
             int (&paceV0)[8];
+            int (&monoV0)[8];
             std::vector<int>& countV0;
             uint32_t& needMask;
             bool const& prevObbFragile;
@@ -2717,6 +2764,9 @@ namespace ap::sim::search_impl {
         Game anchorGame;
         std::vector<uint8_t> anchorTail;
         int anchorTick;
+        int anchorDebt = 0;
+        int anchorPDebt = 0;
+        int anchorAway = -1;
         Span anchorSpan;
         // the layer died soon after some kills: lets the next try through the places of those kills (revisits, flying exits, escapes, away zones)
         void allowKilledZones();

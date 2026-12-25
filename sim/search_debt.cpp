@@ -110,11 +110,18 @@ namespace ap::sim {
         }
     }
 
-    // a miss right after a beam reduction is retried at the nominal beam (both live and offline)
+    // a miss right after a beam reduction climbs smoothly via scoutZones (live mode keeps nominal fallback)
     auto SearchRun::checkNominalBeam() -> void {
         nominal = false;
         if (!missed && lastReducedTick >= tick - scaleTicks(240) && tick >= noReduceUntil &&
             (!opt.playedTicks || liveTryAllowed(effFrom(scaleTicks(240))))) {
+            if (!opt.playedTicks) {
+                int const zFloor = scoutZoneFloor(lastLiveX);
+                int const targetMid = std::min(opt.beamWidth, 64);
+                nominal = (lastBeamEff < targetMid && targetMid > zFloor) ||
+                          (lastBeamEff < opt.beamWidth && opt.beamWidth > zFloor);
+                return;
+            }
             nominal = true;
             for (int spot : nominalSpots)
                 if (std::abs(spot - tick) <= scaleTicks(48)) {
@@ -127,12 +134,28 @@ namespace ap::sim {
     // restarts from before the missed portal, wider each time the same spot fails
     auto SearchRun::restartBeforeMiss() -> void {
         if (nominal) {
-            nominalSpots.push_back(tick);
-            noReduceUntil = tick + scaleTicks(480);
-            noAdaptZones.emplace_back(lastLiveX - 1200.f, lastLiveX + 600.f);
-            calmTicks = 0;
+            int nextFloor = opt.beamWidth;
+            if (!opt.playedTicks) {
+                int const zFloor = scoutZoneFloor(lastLiveX);
+                int const targetMid = std::min(opt.beamWidth, 64);
+                nextFloor = (lastBeamEff < targetMid && targetMid > zFloor) ? targetMid : opt.beamWidth;
+                if (nextFloor < opt.beamWidth) {
+                    raiseScoutZone(lastLiveX - 900.f, lastLiveX + 300.f, nextFloor);
+                } else {
+                    raiseScoutZone(lastLiveX - 1200.f, lastLiveX + 450.f, opt.beamWidth);
+                    noAdaptZones.emplace_back(lastLiveX - 1200.f, lastLiveX + 600.f);
+                    noReduceUntil = tick + scaleTicks(120);
+                    calmTicks = 0;
+                }
+            } else {
+                nominalSpots.push_back(tick);
+                noReduceUntil = tick + scaleTicks(480);
+                noAdaptZones.emplace_back(lastLiveX - 1200.f, lastLiveX + 600.f);
+                calmTicks = 0;
+            }
             if (debugOptions().check)
-                std::fprintf(stderr, "[debt] tick %d (x~%.0f) : wanted path lost under a reduced beam (debt %d -> %d) ; back to the normal beam\n", tick, lastLiveX, prevMinDebt, minDebt);
+                std::fprintf(stderr, "[debt] tick %d (x~%.0f) : wanted path lost under a reduced beam %d (debt %d -> %d) ; local floor -> %d\n",
+                             tick, lastLiveX, lastBeamEff, prevMinDebt, minDebt, nextFloor);
             while (!soft.empty() && soft.back().tick > tick - scaleTicks(240)) {
                 soft.pop_back();
                 ++res.stats.softRestarts;

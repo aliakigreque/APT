@@ -108,6 +108,9 @@ namespace ap::sim {
         int paceV0[8];
         for (size_t q = 0; q < paceItems.size() && q < 8; ++q)
             paceV0[q] = trigItemValue(*parentGame, paceItems[q].item);
+        int monoV0[8] = {};
+        for (size_t q = 0; q < monoGoals.size() && q < 8; ++q)
+            monoV0[q] = trigItemValue(*parentGame, monoGoals[q].item);
         static thread_local std::vector<int> countV0;
         countV0.resize(countTargets.size());
         for (size_t q = 0; q < countTargets.size(); ++q) countV0[q] = trigItemValue(*parentGame, countTargets[q].item);
@@ -143,7 +146,7 @@ namespace ap::sim {
         // coalesce branching decisions to stride ticks (instantly dropping to 1 near hazards/orbs/portals/pads/triggers).
         if (highTpsStride > 1 && currentRung == 0 && !twoButtons && !opt.playedTicks && nActs == 2 &&
             (tick % highTpsStride) != 0 && !fineNow && !zoneHold && !choiceHeld &&
-            !hasClickCountGoal && clickZones.empty() && !parentGame->p1.controlsDisabled &&
+            !hasClickCountGoal && clickZones.empty() && monoGoals.empty() && !parentGame->p1.controlsDisabled &&
             !parentGame->p1.isDashing && !parentGame->p1.isOnSlope && !parentGame->p1.wasOnSlope &&
             parentGame->p1.touchingRings.n == 0 && (!parentGame->isDualMode || parentGame->p2.touchingRings.n == 0) &&
             parentGame->hazGap > 18.f && parentGame->obbGap > 18.f) {
@@ -255,7 +258,7 @@ namespace ap::sim {
                     nBackX,        nBackSig,       nBackSigP,     nBackN,          nBackTick0,
                     nSpan,         parentOwner,    prevX,         prevTp1,         prevTp2,
                     prevItemChanges, persistWatch, prevPersist,   prevTraps,       itemV0,
-                    paceV0,        countV0,        needMask,      prevObbFragile,  prevHaz,
+                    paceV0,        monoV0,         countV0,        needMask,      prevObbFragile,  prevHaz,
                     prevSpeed,     openPortals,    prevRotAmb,    prevRings1,      prevRings2,
                     nRing,         nRing2,         acts,          nActs,           segMode,
                     minSeg,        relItemDelta,   deadTakenP,    deadChoiceP,     touchAvoidP};
@@ -492,6 +495,16 @@ namespace ap::sim {
             c.game->killerUid = kStuckKiller;
             stuckKillsOf[static_cast<size_t>(wk.worker)].push_back(c.game->p1.x);
         }
+        if (!c.game->died && monoPruneOn && !monoGoals.empty() && !c.game->isPlatformer && c.game->trig.on) {
+            for (MonoGoal const& mg : monoGoals) {
+                if (c.game->p1.x <= mg.endX + 60.f && trigItemValue(*c.game, mg.item) > mg.hardMax) {
+                    c.game->died = true;
+                    c.game->killerUid = kMonoOvershootKiller;
+                    break;
+                }
+            }
+        }
+
         if (!c.game->died && !mustTakes.empty() && !c.game->isPlatformer &&
             (c.game->p1.x > pn.prevX || (c.game->p1.isGoingLeft && c.game->p1.x < pn.prevX && pn.prevX - c.game->p1.x < 100.f)))
             for (auto const& mustTake : mustTakes) {
@@ -730,6 +743,9 @@ namespace ap::sim {
                     bool closer = false;
                     for (size_t q = 0; q < countTargets.size(); ++q) {
                         auto const& target = countTargets[q];
+                        if (std::any_of(monoGoals.begin(), monoGoals.end(),
+                                        [&](MonoGoal const& mg) { return mg.item == target.item; }))
+                            continue;
                         int const v1 = trigItemValue(*c.game, target.item);
                         int const v0 = pn.countV0[q];
                         if (v0 == v1) continue;
@@ -787,8 +803,48 @@ namespace ap::sim {
                         ++movedAway;
                     }
                 }
+                if (c.isPress && !monoGoals.empty() && !c.game->isPlatformer && c.game->trig.on) {
+                    for (size_t q = 0; q < monoGoals.size() && q < 8; ++q) {
+                        MonoGoal const& mg = monoGoals[q];
+                        if (!mg.clickDriven || !(mg.endX > mg.startX + 100.f) || c.game->p1.x < mg.startX ||
+                            c.game->p1.x > mg.endX)
+                            continue;
+                        int const v1 = trigItemValue(*c.game, mg.item);
+                        if (v1 > pn.monoV0[q]) {
+                            float const frac = std::clamp((c.game->p1.x - mg.startX) / (mg.endX - mg.startX), 0.f, 1.f);
+                            float const expected = static_cast<float>(mg.targetCount) * frac;
+                            if (v1 > mg.hardMax) {
+                                rewarded = false;
+                                ++movedAway;
+                            } else if (static_cast<float>(v1) < expected - 8.f) {
+                                // Neutralize pressCost only when clearly behind pace.
+                                c.child->cost -= opt.pressCost;
+                            } else if (frac < 0.97f && static_cast<float>(v1) > expected) {
+                                // Preserve click headroom before the final stretch (monotone counters cannot un-click).
+                                c.child->cost += opt.pressCost * 2;
+                            }
+                        }
+                    }
+                }
                 c.child->cost += rewarded ? -opt.pressCost : opt.pressCost;
                 if (movedAway) c.child->cost += opt.missedSpeedCost * movedAway;
+            }
+            if (!monoGoals.empty() && !c.game->isPlatformer && c.game->trig.on) {
+                for (size_t q = 0; q < monoGoals.size() && q < 8; ++q) {
+                    MonoGoal const& mg = monoGoals[q];
+                    if (!mg.clickDriven || !(mg.endX > mg.startX + 100.f) || c.game->p1.x < mg.startX ||
+                        c.game->p1.x > mg.endX)
+                        continue;
+                    int const val = trigItemValue(*c.game, mg.item);
+                    float const frac = std::clamp((c.game->p1.x - mg.startX) / (mg.endX - mg.startX), 0.f, 1.f);
+                    float const expected = static_cast<float>(mg.targetCount) * frac;
+                    if (val > mg.hardMax)
+                        c.child->cost += 200;
+                    else if (frac < 0.97f && static_cast<float>(val) > expected + 2.f)
+                        c.child->cost += 2;
+                    else if (static_cast<float>(val) < expected - 12.f)
+                        c.child->cost += 1;
+                }
             }
 
             if (c.game->tickGap < opt.fragileGap) c.child->frag += opt.fragileCost;
@@ -998,10 +1054,10 @@ namespace ap::sim {
     auto SearchRun::expandLayer() -> void {
         nNodes = live.size();
         expandStart = std::chrono::steady_clock::now();
-        perThread = 24;
-        if (nodeCostUs > 0.0) perThread = std::clamp(static_cast<int>(250.0 / nodeCostUs), 1, 24);
-        nWorkers = std::min(useThreads, std::max(1, static_cast<int>(nNodes / static_cast<size_t>(perThread))));
-        if (nNodes <= 24 && nodeCostUs < 80.0) nWorkers = 1;
+        perThread = 6;
+        if (nodeCostUs > 0.0) perThread = std::clamp(static_cast<int>(32.0 / nodeCostUs), 1, 8);
+        nWorkers = std::min(useThreads, std::max(1, static_cast<int>((nNodes + static_cast<size_t>(perThread) - 1) / static_cast<size_t>(perThread))));
+        if (nNodes <= 8 && nodeCostUs < 40.0) nWorkers = 1;
         if (nWorkers > 1 && nodeCostUs > 100.0 && nNodes < static_cast<size_t>(useThreads) * 16) chunk = 1;
         if (nWorkers == 1) {
             for (int w = 1; w < nThreads; ++w) nextBuckets[static_cast<size_t>(w)].clear();

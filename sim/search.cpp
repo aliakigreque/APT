@@ -289,9 +289,234 @@ namespace ap::sim {
                 for (auto const& z : clickZones)
                     std::fprintf(stderr, "[counter] clicks owed x %.0f .. %.0f (object %d -> %d)\n", z.x0, z.x1, z.item, z.count);
             watchCountItems.clear();
+            monoGoals.clear();
             for (auto const& z : clickZones) watchCountItems.push_back(z.item);
             if (hasClickCountGoal)
                 for (auto const& target : countTargets) watchCountItems.push_back(target.item);
+
+            // General monotone non-decreasing counter & click-budget analysis:
+            // inspect every writer to each referenced item across all trigger types.
+            {
+                std::set<int> nonMonoItems;
+                bool allNonMono = false;
+                std::map<int, std::vector<int>> pickupsByGroup;
+                std::map<int, std::vector<int>> countTrigByItem;
+                std::map<int, std::vector<int>> instCountByItem;
+                std::set<int> comparedItems;
+                std::map<int, std::vector<int>> targetsByGroup;
+                std::set<int> clickItems;
+                std::set<int> spawnedItems;
+
+                for (size_t i = 0; i < w.objs.size(); ++i) {
+                    Obj const& o = w.objs[i];
+                    if (o.cls == 1 && o.id == ObjId::PickupTrigger) {
+                        ObjTrig const& ot = w.trigOf(o);
+                        int const item = std::clamp(ot.itemID, 0, 9999);
+                        if (ot.compare != 0 || o.tf(Obj::TF_CountOverride) || ot.count < 0)
+                            nonMonoItems.insert(item);
+                        else if (ot.count > 0) {
+                            for (short gr : w.groupsOf(o))
+                                if (gr > 0) pickupsByGroup[gr].push_back(item);
+                        }
+                    } else if ((o.type == Collectible || o.type == UserCoin) && o.tf(Obj::TF_PickupItem)) {
+                        int const item = std::clamp(w.trigOf(o).itemID, 0, 9999);
+                        if (o.tf(Obj::TF_SubtractCount)) nonMonoItems.insert(item);
+                    } else if (o.cls == 1 && o.id == 3619 && o.ext >= 0) {
+                        int const targetMode0 = static_cast<int>(w.prop(o, 478));
+                        int const targetMode = targetMode0 < 1 ? 1 : targetMode0;
+                        if (targetMode == 1) nonMonoItems.insert(std::clamp(w.trigOf(o).targetGroup, 0, 9999));
+                    } else if (o.cls == 1 && o.id == ObjId::PersistentItemTrigger && o.ext >= 0) {
+                        if (w.prop(o, 494) == 0.0 && w.prop(o, 493) != 0.0) {
+                            if (w.prop(o, 492) != 0.0)
+                                allNonMono = true;
+                            else
+                                nonMonoItems.insert(std::clamp(w.trigOf(o).itemID, 0, 9999));
+                        }
+                    } else if (o.cls == 1 && o.id == ObjId::ItemCompareTrigger) {
+                        comparedItems.insert(std::clamp(w.trigOf(o).itemID, 0, 9999));
+                        comparedItems.insert(std::clamp(w.trigOf(o).itemID2, 0, 9999));
+                    } else if (o.cls == 1 && o.id == ObjId::CountTrigger) {
+                        if (o.spawnTriggered || o.touchTriggered)
+                            spawnedItems.insert(std::clamp(w.trigOf(o).itemID, 0, 9999));
+                        else
+                            countTrigByItem[std::clamp(w.trigOf(o).itemID, 0, 9999)].push_back(static_cast<int>(i));
+                    } else if (o.cls == 1 && o.id == ObjId::InstantCountTrigger) {
+                        if (o.spawnTriggered || o.touchTriggered)
+                            spawnedItems.insert(std::clamp(w.trigOf(o).itemID, 0, 9999));
+                        else
+                            instCountByItem[std::clamp(w.trigOf(o).itemID, 0, 9999)].push_back(static_cast<int>(i));
+                    }
+                    if (o.cls == 1 && (o.id == ObjId::ToggleTrigger || o.id == ObjId::SpawnTrigger)) {
+                        int const tg = w.trigOf(o).targetGroup;
+                        if (tg > 0) targetsByGroup[tg].push_back(static_cast<int>(i));
+                    }
+                }
+                // Identify click-driven items via TouchTrigger (1595) or EventTrigger (3604) -> PickupTrigger (1817).
+                std::map<int, float> clickStartX;
+                auto markClickGroup = [&](int group, float trigX, int depth, auto&& self) -> void {
+                    if (group <= 0 || depth > 2) return;
+                    if (auto it = pickupsByGroup.find(group); it != pickupsByGroup.end()) {
+                        for (int item : it->second) {
+                            clickItems.insert(item);
+                            auto sit = clickStartX.find(item);
+                            if (sit == clickStartX.end() || trigX < sit->second) clickStartX[item] = trigX;
+                        }
+                    }
+                    for (int idx : w.allOfGroup(group)) {
+                        Obj const& ch = w.objs[static_cast<size_t>(idx)];
+                        if (ch.cls == 1 && ch.id == ObjId::SpawnTrigger && w.trigOf(ch).targetGroup > 0)
+                            self(w.trigOf(ch).targetGroup, trigX, depth + 1, self);
+                    }
+                };
+                for (auto const& o : w.objs) {
+                    if (o.cls != 1 || (o.id != 1595 && o.id != ObjId::EventTrigger) || o.spawnTriggered ||
+                        o.touchTriggered)
+                        continue;
+                    markClickGroup(w.trigOf(o).targetGroup, o.x, 0, markClickGroup);
+                }
+
+                // Collect toggle effects reachable (<=2 hops) from a CountTrigger's target group.
+                auto collectToggles = [&](int group) {
+                    std::vector<std::pair<int, bool>> eff;
+                    if (group <= 0) return eff;
+                    std::vector<std::pair<int, int>> q{{group, 0}};
+                    std::set<int> seenG{group};
+                    for (size_t qi = 0; qi < q.size(); ++qi) {
+                        int const gr = q[qi].first;
+                        int const d = q[qi].second;
+                        for (int idx : w.allOfGroup(gr)) {
+                            Obj const& m = w.objs[static_cast<size_t>(idx)];
+                            if (m.cls != 1) continue;
+                            if (m.id == ObjId::ToggleTrigger) {
+                                int const tg = w.trigOf(m).targetGroup;
+                                if (tg > 0) eff.emplace_back(tg, m.tf(Obj::TF_ActivateGroup));
+                            } else if (m.id == ObjId::SpawnTrigger && d < 2) {
+                                int const tg = w.trigOf(m).targetGroup;
+                                if (tg > 0 && seenG.insert(tg).second) q.emplace_back(tg, d + 1);
+                            }
+                        }
+                    }
+                    return eff;
+                };
+                auto minGeoXOfGroup = [&](int group) -> float {
+                    float minX = 1e30f;
+                    for (int idx : w.allOfGroup(group)) {
+                        Obj const& m = w.objs[static_cast<size_t>(idx)];
+                        if (m.type == Solid || m.type == Hazard || m.type == AnimatedHazard || m.type == Slope)
+                            if (m.rect.x > start.p1.x) minX = std::min(minX, m.rect.x);
+                    }
+                    return minX;
+                };
+                auto isUniqueDeactivator = [&](int targetGrp, int okTrigIdx) {
+                    auto it = targetsByGroup.find(targetGrp);
+                    if (it == targetsByGroup.end()) return true;
+                    for (int idx : it->second) {
+                        Obj const& o = w.objs[static_cast<size_t>(idx)];
+                        if (o.id != ObjId::ToggleTrigger || o.tf(Obj::TF_ActivateGroup)) continue;
+                        if (o.spawnTriggered) {
+                            // Allow only toggles owned by okTrigIdx's direct target group.
+                            int const okGroup = w.trigOf(w.objs[static_cast<size_t>(okTrigIdx)]).targetGroup;
+                            bool owned = false;
+                            for (short gr : w.groupsOf(o))
+                                if (gr == okGroup) {
+                                    owned = true;
+                                    break;
+                                }
+                            if (!owned) return false;
+                        } else if (!o.touchTriggered) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+
+                if (!allNonMono) {
+                    // Case A: paired CountTrigger (1611) wall guard on a monotone non-decreasing item.
+                    for (auto const& kv : countTrigByItem) {
+                        int const item = kv.first;
+                        if (nonMonoItems.count(item) || comparedItems.count(item) || spawnedItems.count(item)) continue;
+                        int const initVal = menuStartValue(w, item);
+                        struct CtInfo {
+                            int idx;
+                            int count;
+                            std::vector<std::pair<int, bool>> toggles;
+                        };
+                        std::vector<CtInfo> cts;
+                        for (int idx : kv.second) {
+                            Obj const& o = w.objs[static_cast<size_t>(idx)];
+                            if (o.tf(Obj::TF_CountMulti)) continue;
+                            int const cnt = w.trigOf(o).count;
+                            if (cnt <= initVal) continue;
+                            cts.push_back(CtInfo{idx, cnt, collectToggles(w.trigOf(o).targetGroup)});
+                        }
+                        std::sort(cts.begin(), cts.end(), [](CtInfo const& a, CtInfo const& b) { return a.count < b.count; });
+                        bool added = false;
+                        for (size_t i = 0; i < cts.size() && !added; ++i) {
+                            for (auto const& effOk : cts[i].toggles) {
+                                if (effOk.second) continue; // need deactivation of wall group
+                                int const wallGrp = effOk.first;
+                                float const wallX = minGeoXOfGroup(wallGrp);
+                                if (!(wallX < 1e29f)) continue;
+                                if (!isUniqueDeactivator(wallGrp, cts[i].idx)) continue;
+                                int badCount = std::numeric_limits<int>::max();
+                                for (size_t j = i + 1; j < cts.size(); ++j) {
+                                    if (cts[j].count <= cts[i].count) continue;
+                                    for (auto const& effBad : cts[j].toggles) {
+                                        if (effBad.first == wallGrp && effBad.second) {
+                                            badCount = std::min(badCount, cts[j].count);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (badCount < std::numeric_limits<int>::max() && monoGoals.size() < 8) {
+                                    bool const isClick = clickItems.count(item) != 0;
+                                    float const sx = isClick ? std::max(start.p1.x, clickStartX[item]) : start.p1.x;
+                                    monoGoals.push_back(MonoGoal{item, cts[i].count, badCount - 1, sx, wallX, isClick,
+                                                                 true, true});
+                                    watchCountItems.push_back(item);
+                                    added = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // Case B: InstantCountTrigger (1811) exact-equality (compare==0) or smaller (compare==2).
+                    for (auto const& kv : instCountByItem) {
+                        int const item = kv.first;
+                        if (nonMonoItems.count(item) || comparedItems.count(item) || spawnedItems.count(item)) continue;
+                        if (std::any_of(monoGoals.begin(), monoGoals.end(),
+                                        [&](MonoGoal const& g) { return g.item == item; }))
+                            continue;
+                        if (kv.second.size() != 1) continue;
+                        Obj const& o = w.objs[static_cast<size_t>(kv.second[0])];
+                        ObjTrig const& ot = w.trigOf(o);
+                        if (!(o.x > start.p1.x)) continue;
+                        if (ot.compare != 0 && ot.compare != 2) continue;
+                        int const initVal = menuStartValue(w, item);
+                        int const targetCount = ot.compare == 0 ? ot.count : (ot.count - 1);
+                        if (targetCount <= initVal) continue;
+                        bool higherCountExists = false;
+                        if (auto cit = countTrigByItem.find(item); cit != countTrigByItem.end()) {
+                            for (int ci : cit->second)
+                                if (w.trigOf(w.objs[static_cast<size_t>(ci)]).count > targetCount)
+                                    higherCountExists = true;
+                        }
+                        if (higherCountExists || monoGoals.size() >= 8) continue;
+                        bool const isClick = clickItems.count(item) != 0;
+                        float const sx = isClick ? std::max(start.p1.x, clickStartX[item]) : start.p1.x;
+                        monoGoals.push_back(MonoGoal{item, targetCount, targetCount, sx, o.x, isClick,
+                                                     ot.compare == 0, false});
+                        watchCountItems.push_back(item);
+                    }
+                }
+                if (debugOptions().check)
+                    for (auto const& mg : monoGoals)
+                        std::fprintf(stderr,
+                                     "[mono] item %d : target %d, hardMax %d, x %.0f..%.0f, click=%d exact=%d wall=%d\n",
+                                     mg.item, mg.targetCount, mg.hardMax, mg.startX, mg.endX, mg.clickDriven ? 1 : 0,
+                                     mg.exactEq ? 1 : 0, mg.fromWallPair ? 1 : 0);
+            }
+
             std::sort(watchCountItems.begin(), watchCountItems.end());
             watchCountItems.erase(std::unique(watchCountItems.begin(), watchCountItems.end()), watchCountItems.end());
             if (watchCountItems.size() > 8) watchCountItems.resize(8);
@@ -335,6 +560,9 @@ namespace ap::sim {
                 }
             for (auto& e : byItem) {
                 if (unknownItems.count(e.first) || paceItems.size() >= 8) continue;
+                if (std::any_of(monoGoals.begin(), monoGoals.end(),
+                                [&](MonoGoal const& g) { return g.item == e.first; }))
+                    continue;
                 std::sort(e.second.th.begin(), e.second.th.end());
                 paceItems.push_back(std::move(e.second));
             }
@@ -588,6 +816,15 @@ namespace ap::sim {
         shardSort.assign(static_cast<size_t>(nThreads), {});
         missRectsOf.assign(static_cast<size_t>(nThreads), {});
         adaptWidenSeen = 0;
+        scoutZones.clear();
+        lastBeamEff = opt.beamWidth;
+        passedNarrowX = -1e30f;
+        retryBeamSaved = 0;
+        monoPruneOn = true;
+        monoOvershootDeadEnds = 0;
+        runWideProbeNow = false;
+        triedRetries.clear();
+        triedRetriesSig = 0;
         noRolloutZones.clear();
         rolloutSpans.clear();
         nextRolloutTick = start.tick;

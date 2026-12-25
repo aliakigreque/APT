@@ -94,13 +94,22 @@ namespace ap::sim {
     }
 
     auto SearchRun::applyPassed(float rootX) -> void {
+        passedNarrowX = -1e30f;
+        retryBeamSaved = 0;
+        int const beforeBeam = beam;
+        float maxNarrowX = -1e30f;
         for (auto const& pass : passed) {
             if (!(pass.x > rootX && pass.x - rootX <= 4000.f)) continue;
+            if (pass.beam > beam) maxNarrowX = std::max(maxNarrowX, pass.x);
             beam = std::max(beam, pass.beam);
             qY = std::min(qY, pass.qY);
             qV = std::min(qV, pass.qV);
             gapNow = std::min(gapNow, pass.gap);
             holdX = std::max(holdX, pass.x);
+        }
+        if (beam > beforeBeam && spotX > maxNarrowX + 600.f) {
+            passedNarrowX = maxNarrowX;
+            retryBeamSaved = beforeBeam;
         }
     }
 
@@ -150,6 +159,7 @@ namespace ap::sim {
         for (auto& node : curBuckets[0]) live.push_back(&node);
         history.clear();
         rootTick = atTick;
+        lastRestartRoots = static_cast<int>(roots.size());
         peakLayerSinceRestart = static_cast<int>(live.size());
         if (!roots.empty()) applyPassed(roots[0].g->p1.x);
         calmTicks = 0;
