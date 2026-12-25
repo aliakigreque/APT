@@ -4431,6 +4431,40 @@ namespace {
                   "checkpoint_2063 : inert in classic mode, reported in platformer mode");
         }
 
+        // 13. Dead-end wall well beyond wideProbe (back <= 180) must backtrack past the split instead of exhausting
+        {
+            World w;
+            w.levelName = "wideprobe_backtrack";
+            w.length = 1100.f;
+            w.maxGameplayY = 2400.f;
+            w.startX = 0.f;
+            w.startY = 105.f;
+            w.startMode = 1;  // Ship
+            w.hasTriggerData = true;
+            int uid = 1;
+            // Ship mode from start: staying in the low tunnel (y=90..180) flies smoothly for ~500 ticks then hits
+            // a solid wall at x=900. The only exit is climbing above the divider (y=210..330) before x=240.
+            for (float x = 240.f; x <= 900.f; x += 30.f)
+                w.objs.push_back(makeBlock(uid++, x, 195.f, Solid, 30.f, 30.f));
+            for (float y = 105.f; y <= 195.f; y += 30.f)
+                w.objs.push_back(makeBlock(uid++, 900.f, y, Solid, 30.f, 30.f));
+            // Upper tunnel ceiling well above the divider so the ship can fly over x=900 cleanly.
+            for (float x = 240.f; x <= 900.f; x += 30.f)
+                w.objs.push_back(makeBlock(uid++, x, 375.f, Solid, 30.f, 30.f));
+            finishWorld(w);
+
+            Game g;
+            setupGame(g, w);
+            SearchOptions opt;
+            opt.beamWidth = 200;
+            opt.maxBeamWidth = 3200;
+            opt.softInterval = 120;
+            opt.timeLimit = 10.0;
+            opt.threads = 1;
+            SearchResult const r = searchPath(g, opt);
+            check(r.success, "wideprobe_backtrack : backtracks past local wideProbe window to clear wall");
+        }
+
         return check.failures;
     }
 

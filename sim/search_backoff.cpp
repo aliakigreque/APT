@@ -1443,33 +1443,28 @@ namespace ap::sim {
         }
         if (!lowWidth) spot->lowLayerWidth = false;
         int const progTol = scaleTicks(6);
+        bool const tinyAnchor = lastRestartRoots <= 4 && peakLayerSinceRestart <= 16 &&
+                                (!soft.empty() || hard.size() > 1);
+        bool const nothingEarlier = (soft.empty() && hard.size() <= 1) || rootTick == res.startTick;
         // If our single wide funnel probe just died at the exact same (deadXBucket, domKiller) with zero tick progress
-        // and nothing new learned, terminate exhausted cleanly instead of running full-level beam=3200 rewinds.
+        // and nothing new learned, only stop when genuinely exhausted (no earlier checkpoints remain, or we already
+        // popped back repeatedly against the same killer). Otherwise let the normal ladder rewind/pop further back.
         if (spot->wideProbeQueued) {
-            int probeMinDebt = -1;
-            for (Node const* n : live)
-                if (n && (probeMinDebt < 0 || n->debt < probeMinDebt)) probeMinDebt = n->debt;
-            bool const anchorDebtRose = wideProbeStartDebt >= 0 && probeMinDebt > wideProbeStartDebt &&
-                                        popStreak == 0 && !soft.empty();
-            bool const anchorIncomplete =
-                    (anchored || lastRestartRoots <= 4) && popStreak == 0 && (!soft.empty() || hard.size() > 1) &&
-                    (anchorDebtRose || live.size() >= 32 || live.size() == 1 || peakLayerSinceRestart <= 16);
             wideProbeStartDebt = -1;
-            if (tick > spot->maxTickSeen + progTol || anchorIncomplete) {
-                spot->wideProbeQueued = false;
-                if (anchorIncomplete) {
-                    spot->wideProbeDone = false;
-                    return Flow::Next;
-                }
-                if (tick > spot->maxTickSeen + progTol) spot->maxTickSeen = tick;
-            } else {
+            spot->wideProbeQueued = false;
+            if (tick > spot->maxTickSeen + progTol) {
+                spot->maxTickSeen = tick;
+                return Flow::Next;
+            }
+            if (nothingEarlier || (popStreak >= 2 && domKiller != 0)) {
                 if (debugOptions().check)
                     std::fprintf(stderr,
-                                 "[exhausted] tick %d (x~%.0f) : killer %d exhausted after single wide funnel probe (max tick %d, layer %zu, peak %d) ; stopping\n",
-                                 tick, lastLiveX, domKiller, spot->maxTickSeen, live.size(), peakLayerSinceRestart);
+                                 "[exhausted] tick %d (x~%.0f) : killer %d exhausted after single wide funnel probe (max tick %d, layer %zu, peak %d, popStreak %d) ; stopping\n",
+                                 tick, lastLiveX, domKiller, spot->maxTickSeen, live.size(), peakLayerSinceRestart, popStreak);
                 finalResult = finish(-1, false, "no path found (tick " + std::to_string(tick) + ", exhausted)");
                 return Flow::Return;
             }
+            return Flow::Next;
         }
         // Smart single-wide-probe funnel exhaustion: once a spot already tried isFine && isGap1 at beam >= 800
         // (either first time or with zero tick progress), run ONE tight wide funnel probe (beam <= 3200, back <= scaleTicks(180)).
@@ -1498,35 +1493,10 @@ namespace ap::sim {
                 }
             }
         }
-        // Also stop immediately if a wide probe already failed at this spot (even with a non-gap1 fallback).
-        if (isWide && isFine && spot->wideProbeDone && tick <= spot->maxTickSeen + progTol) {
-            if (debugOptions().check)
-                std::fprintf(stderr,
-                             "[exhausted] tick %d (x~%.0f) : killer %d exhausted (wide probe already failed, max tick %d, layer %zu, peak %d) ; stopping\n",
-                             tick, lastLiveX, domKiller, spot->maxTickSeen, live.size(), peakLayerSinceRestart);
-            finalResult = finish(-1, false, "no path found (tick " + std::to_string(tick) + ", exhausted)");
-            return Flow::Return;
-        }
-        // If popStreak >= 1 already popped further back after a full-capability failure (wide+fine+gap=1)
-        // and still hits the exact same dead end with no progress, stop instead of replaying streaks 1..4.
-        if (spot->triedWide && spot->triedFine && spot->triedGap1 && popStreak >= 1 && isWide &&
-            tick <= spot->maxTickSeen + progTol) {
-            ++spot->fullCapAttempts;
-            if (spot->fullCapAttempts >= 2) {
-                if (debugOptions().check)
-                    std::fprintf(stderr,
-                                 "[exhausted] tick %d (x~%.0f) : killer %d exhausted on popStreak=%d (%d attempts, max tick %d) ; stopping\n",
-                                 tick, lastLiveX, domKiller, popStreak, spot->fullCapAttempts, spot->maxTickSeen);
-                finalResult = finish(-1, false, "no path found (tick " + std::to_string(tick) + ", exhausted)");
-                return Flow::Return;
-            }
-        }
         if (isWide && isFine && (isGap1 || isWideProbeGap)) {
-            bool const tinyAnchor = lastRestartRoots <= 4 && peakLayerSinceRestart <= 16 &&
-                                    (!soft.empty() || hard.size() > 1);
             if ((spot->fullCapAttempts >= 2 || rootTick == res.startTick) && spot->triedWide && spot->triedFine &&
                 spot->triedGap1 &&
-                ((spot->lowLayerWidth && !tinyAnchor) || popStreak >= 1 || (soft.empty() && hard.size() <= 1))) {
+                (nothingEarlier || popStreak >= 2 || (popStreak >= 1 && domKiller != 0 && !tinyAnchor))) {
                 if (debugOptions().check)
                     std::fprintf(stderr,
                                  "[exhausted] tick %d (x~%.0f) : killer %d exhausted (%d full-cap attempts, max tick %d, layer %zu, peak %d, lowWidth=%d, popStreak=%d) ; stopping\n",
