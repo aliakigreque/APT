@@ -38,7 +38,13 @@ namespace ap::sim {
                 }
             }
             if (H.offCount) {
-                for (uint64_t x : H.offBits) h = mix64(h, x);
+                if (!H.offHashValid) {
+                    uint64_t oh = mix64(0x5a827999ull, static_cast<uint64_t>(static_cast<uint32_t>(H.offCount)));
+                    for (uint64_t x : H.offBits) oh = mix64(oh, x);
+                    H.offHash = oh;
+                    H.offHashValid = true;
+                }
+                h = mix64(h, H.offHash);
             }
             return h;
         }
@@ -63,33 +69,43 @@ namespace ap::sim {
             uint64_t mv = ~0ull;
             WKey w;
             std::vector<std::pair<int, int>> byCell;
-            std::vector<uint32_t> outStamp;
-            uint32_t stamp = 0;
         };
-        thread_local BlkIdx bix;
+        constexpr size_t kBlkIdxCap = 16;
+        struct BlkTls {
+            std::array<BlkIdx, kBlkIdxCap> cache;
+            size_t evict = 0;
+            std::vector<int> mvArea;
+        };
+        static thread_local BlkTls tls;
+        BlkIdx* bixP = nullptr;
         TrigMotion const* motion = g.trig.h ? &g.trig.r().M() : nullptr;
         bool const anyBlkMoved = motion && !motion->blkCell.items.empty();
         bool const blkSmall = anyBlkMoved && motion->blkCell.items.size() <= 24;
-        if (anyBlkMoved && !blkSmall && (bix.mv != motion->ver || bix.w != &w || (g_noShare & 2))) {
-            if (bix.w != &w || bix.outStamp.size() != w.objs.size()) {
-                bix.outStamp.assign(w.objs.size(), 0);
-                bix.stamp = 0;
+        if (anyBlkMoved && !blkSmall) {
+            if (!(g_noShare & 2) && motion->ver != 0) {
+                for (auto& slot : tls.cache) {
+                    if (slot.mv == motion->ver && slot.w == &w) {
+                        bixP = &slot;
+                        break;
+                    }
+                }
             }
-            bix.mv = motion->ver;
-            bix.w = &w;
-            bix.byCell.clear();
-            if (++bix.stamp == 0) {
-                std::fill(bix.outStamp.begin(), bix.outStamp.end(), 0u);
-                bix.stamp = 1;
+            if (!bixP || bixP->mv != motion->ver || bixP->w != &w || (g_noShare & 2)) {
+                bixP = &tls.cache[tls.evict & (kBlkIdxCap - 1)];
+                tls.evict = (tls.evict + 1) & (kBlkIdxCap - 1);
+                bixP->mv = motion->ver;
+                bixP->w = &w;
+                bixP->byCell.clear();
+                bixP->byCell.reserve(motion->blkCell.items.size());
+                for (auto const& e : motion->blkCell.items) {
+                    bixP->byCell.emplace_back(e.second, e.first);
+                }
+                if (bixP->byCell.size() > 1) std::sort(bixP->byCell.begin(), bixP->byCell.end());
             }
-            for (auto const& e : motion->blkCell.items) {
-                bix.byCell.emplace_back(e.second, e.first);
-                bix.outStamp[static_cast<size_t>(e.first)] = bix.stamp;
-            }
-            if (bix.byCell.size() > 1) std::sort(bix.byCell.begin(), bix.byCell.end());
         }
+        BlkIdx const& bix = bixP ? *bixP : tls.cache[0];
         auto const& areaMoved = g.trig.areaMoved;
-        thread_local std::vector<int> mvArea;
+        auto& mvArea = tls.mvArea;
         mvArea.clear();
         if (!w.blockMoving.empty()) {
             for (int idx : areaMoved)
@@ -131,7 +147,7 @@ namespace ap::sim {
                     auto const& col = w.blockMovCells[static_cast<size_t>(cx)];
                     for (int cy = cellY0; cy <= cellY1 && static_cast<size_t>(cy) < col.size(); ++cy) {
                         for (int idx : col[static_cast<size_t>(cy)]) {
-                            if (anyBlkMoved && (blkSmall ? motion->blkCell.find(idx) != nullptr : bix.outStamp[static_cast<size_t>(idx)] == bix.stamp))
+                            if (anyBlkMoved && motion->blkCell.find(idx) != nullptr)
                                 continue;
                             take(idx);
                         }
@@ -167,42 +183,44 @@ namespace ap::sim {
             return a.x <= b.x + b.w && b.x <= a.x + a.w && a.y <= b.y + b.h && b.y <= a.y + a.h;
         };
 
-        thread_local int bpWin = 0;
-        thread_local int bpReuse = 0;
-        thread_local int bpBuild = 0;
-        thread_local int bpCool = 0;
+        constexpr size_t kBlkPassCap = 16;
+        thread_local std::array<BlkPass, kBlkPassCap> bpPool;
+        thread_local KeySlotTable<6> bpIdx;
+        thread_local size_t bpEvict = 0;
+        thread_local size_t bpIdxAdds = 0;
         thread_local WKey bpW;
         if (bpW != &w) {
             bpW = &w;
-            bpWin = bpReuse = bpBuild = bpCool = 0;
+            bpIdx.clear();
+            bpIdxAdds = 0;
+            for (auto& bp : bpPool) bp.valid = false;
+            bpEvict = 0;
         }
-        bool const cool = bpCool > 0;
-        if (cool) --bpCool;
-        bool const cacheOn = !cool && !(g_noShare & 2) && dynCount >= 30 && g.trig.h && g.trig.d && g.rotOvN == 0;
+        bool const cacheOn = !(g_noShare & 2) && dynCount >= 30 && g.trig.h && g.trig.d && g.rotOvN == 0;
         uint64_t const passKey = cacheOn ? blkPassKey(g) : 0;
-        bool const reuse = cacheOn && tl_blkPass.valid && tl_blkPass.w == &w && tl_blkPass.key == passKey;
-        bool const build = cacheOn && !reuse && tl_blkPassLast == passKey && tl_blkPassLastW == &w;
+        int bpSlot = -1;
         if (cacheOn) {
-            tl_blkPassLast = passKey;
-            tl_blkPassLastW = &w;
+            bpSlot = bpIdx.find(passKey, [&](int s) {
+                return bpPool[static_cast<size_t>(s)].valid && bpPool[static_cast<size_t>(s)].w == &w &&
+                       bpPool[static_cast<size_t>(s)].key == passKey;
+            });
         }
-        BlkPass& cache = (reuse || build) ? tl_blkPass : tl_blkScratch;
+        bool const reuse = cacheOn && bpSlot >= 0;
+        bool const build = cacheOn && !reuse;
+        if (build) {
+            bpSlot = static_cast<int>(bpEvict & (kBlkPassCap - 1));
+            bpEvict = (bpEvict + 1) & (kBlkPassCap - 1);
+            bpPool[static_cast<size_t>(bpSlot)].valid = false;
+        }
+        BlkPass& cache = (reuse || build) ? bpPool[static_cast<size_t>(bpSlot)] : tl_blkScratch;
         bool const shared = reuse || build;
-        if (cacheOn) {
-            bpReuse += reuse ? 1 : 0;
-            bpBuild += build ? 1 : 0;
-            if (++bpWin >= 512) {
-                if (bpReuse < 3 * std::max(bpBuild, 1)) bpCool = 4096;
-                bpWin = bpReuse = bpBuild = 0;
-            }
-        }
         if (!reuse) {
             cache.valid = false;
             cache.dRect.resize(dynCount);
             cache.dOff.resize(dynCount);
             for (size_t k = 0; k < dynCount; ++k) {
                 int const blockIdx = w.dynamicBlocks[k];
-                if (!w.collisionItem(objAt(g, blockIdx).itemID)) {
+                if (!w.collisionItem(trigAt(g, blockIdx).itemID)) {
                     cache.dOff[k] = 1;
                     continue;
                 }
@@ -226,7 +244,7 @@ namespace ap::sim {
                     if (r.w > cache.dMaxW) cache.dMaxW = r.w;
                 }
                 if (cache.dSweep) {
-                    auto itemOf = [&](uint32_t j) { return objAt(g, w.dynamicBlocks[j]).itemID; };
+                    auto itemOf = [&](uint32_t j) { return trigAt(g, w.dynamicBlocks[j]).itemID; };
                     auto const& rects = cache.dRect;
                     auto less = [&](uint32_t a, uint32_t b) {
                         int const itemA = itemOf(a);
@@ -341,11 +359,11 @@ namespace ap::sim {
             }
         };
         auto fullBlock = [&](size_t k, int mode, size_t pos) {
-            if (dOff[k] || !w.collisionItem(objAt(g, w.dynamicBlocks[k]).itemID)) return;
+            if (dOff[k] || !w.collisionItem(trigAt(g, w.dynamicBlocks[k]).itemID)) return;
             int const blockIdx = w.dynamicBlocks[k];
-            int const blockItem = objAt(g, blockIdx).itemID;
+            int const blockItem = trigAt(g, blockIdx).itemID;
             auto pairOk = [&](int other) {
-                int const otherItem = objAt(g, other).itemID;
+                int const otherItem = trigAt(g, other).itemID;
                 return w.collisionItem(otherItem) && otherItem < 10002 && blockItem < 10002 && w.collisionPairListened(blockItem, otherItem) && !alreadyCollided(g, blockItem, otherItem);
             };
             Rect const blockRect = dRect[k];
@@ -403,15 +421,15 @@ namespace ap::sim {
                 cache.a.clear();
                 cache.b.clear();
                 for (size_t k = 0; k < dynCount; ++k) {
-                    if (dOff[k] || !w.collisionItem(objAt(g, w.dynamicBlocks[k]).itemID)) continue;
+                    if (dOff[k] || !w.collisionItem(trigAt(g, w.dynamicBlocks[k]).itemID)) continue;
                     int const blockIdx = w.dynamicBlocks[k];
                     Obj const& blockObj = objAt(g, blockIdx);
-                    int const blockItem = blockObj.itemID;
+                    int const blockItem = trigOfObj(g, blockObj).itemID;
                     Rect const blockRect = dRect[k];
                     BlkPass::Blk entry{static_cast<uint32_t>(k), static_cast<uint32_t>(cache.a.size()), 0, 0, 0};
                     enumOthers(k, blockRect, [&](int other, int ord) {
                         Obj const& otherObj = objAt(g, other);
-                        int const otherItem = otherObj.itemID;
+                        int const otherItem = trigOfObj(g, otherObj).itemID;
                         if (!(w.collisionItem(otherItem) && otherItem < 10002 && blockItem < 10002 && w.collisionPairListened(blockItem, otherItem)))
                             return;
                         GObj otherG = g.obj(other);
@@ -446,7 +464,7 @@ namespace ap::sim {
                     } else {
                         for (size_t j = 0; j < dynCount; ++j) {
                             if (j == k || dOff[j] || !overlap(dRect[j], blockRect)) continue;
-                            int const otherItem = objAt(g, w.dynamicBlocks[j]).itemID;
+                            int const otherItem = trigAt(g, w.dynamicBlocks[j]).itemID;
                             if (!(w.collisionItem(otherItem) && otherItem < 10002 && blockItem < 10002 && w.collisionPairListened(blockItem, otherItem)))
                                 continue;
                             cache.b.push_back(BlkPass::EB{static_cast<uint32_t>(j), otherItem, 0, 0, 0});
@@ -459,7 +477,7 @@ namespace ap::sim {
                         OBB const& otherObb = cache.obb[pair.j];
                         pair.pass = (blockObb.overlaps1Way(otherObb) && otherObb.overlaps1Way(blockObb)) ? 1 : 0;
                         pair.uidEq = otherObj.uid == blockObj.uid ? 1 : 0;
-                        pair.ok = (blockItem < 10002 && otherObj.itemID < 10002 && w.collisionPairListened(blockItem, otherObj.itemID)) ? 1 : 0;
+                        pair.ok = (blockItem < 10002 && trigOfObj(g, otherObj).itemID < 10002 && w.collisionPairListened(blockItem, trigOfObj(g, otherObj).itemID)) ? 1 : 0;
                     }
                     entry.bE = static_cast<uint32_t>(cache.b.size());
                     if (entry.aE > entry.aB || entry.bE > entry.bB) cache.blocks.push_back(entry);
@@ -467,6 +485,16 @@ namespace ap::sim {
                 cache.key = passKey;
                 cache.w = &w;
                 cache.valid = true;
+                if (++bpIdxAdds >= 32) {
+                    bpIdx.clear();
+                    bpIdxAdds = 0;
+                    for (int s = 0; s < static_cast<int>(kBlkPassCap); ++s) {
+                        if (bpPool[static_cast<size_t>(s)].valid && bpPool[static_cast<size_t>(s)].w == &w)
+                            bpIdx.add(bpPool[static_cast<size_t>(s)].key, s);
+                    }
+                } else {
+                    bpIdx.add(passKey, bpSlot);
+                }
             }
 
             thread_local std::vector<uint32_t> usedSt;
@@ -496,7 +524,7 @@ namespace ap::sim {
             for (auto const& blk : cache.blocks) {
                 size_t const k = blk.k;
                 int const blockIdx = w.dynamicBlocks[k];
-                int const blockItem = objAt(g, blockIdx).itemID;
+                int const blockItem = trigAt(g, blockIdx).itemID;
                 bool stop = false;
                 for (uint32_t q = blk.aB; q < blk.aE; ++q) {
                     auto const& pair = cache.a[q];
@@ -532,7 +560,7 @@ namespace ap::sim {
                         auto const& pair = cache.b[q];
                         if (skipped(pair.item)) continue;
                         if (pair.ok && !pair.uidEq && pair.pass && !g.obj(w.dynamicBlocks[pair.j]).disabled() &&
-                            live(blockItem, objAt(g, w.dynamicBlocks[pair.j]).itemID)) {
+                            live(blockItem, trigAt(g, w.dynamicBlocks[pair.j]).itemID)) {
                             dCand.clear();
                             for (uint32_t r = blk.bB; r < blk.bE; ++r) {
                                 if (!skipped(cache.b[r].item)) dCand.push_back(cache.b[r].j);
@@ -548,7 +576,7 @@ namespace ap::sim {
                         ++candPos;
                         if (!pair.ok || pair.uidEq || !pair.pass) continue;
                         if (g.obj(w.dynamicBlocks[pair.j]).disabled()) continue;
-                        objectsCollided(g, blockItem, objAt(g, w.dynamicBlocks[pair.j]).itemID);
+                        objectsCollided(g, blockItem, trigAt(g, w.dynamicBlocks[pair.j]).itemID);
                     }
                 } else {
                     for (uint32_t q = blk.bB; q < blk.bE; ++q) {
@@ -593,8 +621,8 @@ namespace ap::sim {
                                           p.spriteHeightScale * 30.f * p.scaleY, -p.rotation * 0.017453292f);
             Rect const playerRect = playerObb.boundingRect();
             candidates(playerRect, w.blockMovPlayer[pIndex], [&](int other) {
-                if (!w.collisionPairListened(item, objAt(g, other).itemID) ||
-                    alreadyCollided(g, item, objAt(g, other).itemID))
+                if (!w.collisionPairListened(item, trigAt(g, other).itemID) ||
+                    alreadyCollided(g, item, trigAt(g, other).itemID))
                     return;
                 GObj otherG = g.obj(other);
                 if (otherG.disabled()) return;
@@ -603,7 +631,7 @@ namespace ap::sim {
                     return;
                 OBB const otherObb = objectObb(otherG);
                 if (!playerObb.overlaps1Way(otherObb) || !otherObb.overlaps1Way(playerObb)) return;
-                objectsCollided(g, item, objAt(g, other).itemID);
+                objectsCollided(g, item, trigAt(g, other).itemID);
             });
         }
         if (g.isDualMode && !g.p1.isDead && !g.p2.isDead && w.collisionPairListened(10000, 10001) &&
@@ -657,7 +685,7 @@ namespace ap::sim {
         bool const memoActive = memoOn();
         uint64_t key = 0;
         uint64_t keysBefore = 0;
-        std::shared_ptr<TrigDyn> fullBefore;
+        RefPtr<TrigDyn> fullBefore;
         if (memoActive) {
             key = mix64(mix64(mix64(trigHeavyHash(T.r()), bits64(side ? py : px)), static_cast<uint64_t>(static_cast<uint32_t>(startChannel)) | (side ? 1ull << 40 : 0) | (startReversed ? 1ull << 41 : 0)),
                         0x7707ull);
@@ -685,7 +713,7 @@ namespace ap::sim {
             if (!reached(o, g.reversedChannels.contains(ch))) break;
             ++cursor;
             if (ch == 0)
-                T.w().spawnCursor = cursor;
+                T.wCur().spawnCursor = cursor;
             else
                 T.w().spawnCursors[ch] = cursor;
             if (g_trace) {
@@ -704,11 +732,14 @@ namespace ap::sim {
     void trigAfCommands(Game& g, bool half) {
         if (!g.trig.on || !g.world->afRingFloats) return;
         TrigState& T = g.trig;
-        float const warp = std::round(g.timeWarp * 1000.f);
-        if (half) {
-            T.afU6 = static_cast<unsigned>(static_cast<long long>(static_cast<float>(static_cast<int>(warp)) * 0.5f + static_cast<float>(T.afU6)));
-        } else
-            T.afU6 = T.afU6 + static_cast<unsigned>(static_cast<int>(warp));
+        bool const defaultTps = !g.world || g.world->tps == 240.0;
+        int const warp = defaultTps
+                                 ? static_cast<int>(std::round(g.timeWarp * 1000.f))
+                                 : static_cast<int>(std::round(static_cast<double>(g.timeWarp) * 1000.0 * (240.0 / g.world->tps)));
+        if (half)
+            T.afU6 += static_cast<unsigned>(warp / 2);
+        else
+            T.afU6 += static_cast<unsigned>(warp);
     }
 
     // end of step: records the last position of each advanced follow key in its ring, when it's time
@@ -766,7 +797,7 @@ namespace ap::sim {
         }
         for (int idx : outs) {
             Obj const& o = g.world->objs[static_cast<size_t>(idx)];
-            if (o.centerGroup > 0) spawnGroupLayer(g, o.centerGroup, false, 0.0, o.uid, o.controlID, nullptr);
+            if (trigOfObj(g, o).centerGroup > 0) spawnGroupLayer(g, trigOfObj(g, o).centerGroup, false, 0.0, o.uid, trigOfObj(g, o).controlID, nullptr);
         }
     }
 
@@ -789,9 +820,10 @@ namespace ap::sim {
         if (!yHistory) {
         } else if (g.world && (g.world->fyDelayAlways || !g.world->fyDelayX.empty())) {
             T.yHistAcc += static_cast<float>(dtSec);
-            if (0.01f <= T.yHistAcc) {
+            while (0.01f <= T.yHistAcc) {
                 T.yHistAcc -= 0.01f;
                 ++T.yHistIdx;
+                if (!T.yHist.empty()) T.yHist[static_cast<size_t>(T.yHistIdx % 200)] = g.p1.y;
             }
             World const& w = *g.world;
             bool need = w.fyDelayAlways;
@@ -816,9 +848,10 @@ namespace ap::sim {
             if (!T.yHist.empty()) T.yHist[static_cast<size_t>(T.yHistIdx % 200)] = g.p1.y;
         } else if (!T.yHist.empty()) {
             T.yHistAcc += static_cast<float>(dtSec);
-            if (0.01f <= T.yHistAcc) {
+            while (0.01f <= T.yHistAcc) {
                 T.yHistAcc -= 0.01f;
                 ++T.yHistIdx;
+                T.yHist[static_cast<size_t>(T.yHistIdx % 200)] = g.p1.y;
             }
             T.yHist[static_cast<size_t>(T.yHistIdx % 200)] = g.p1.y;
         }
@@ -865,12 +898,6 @@ namespace ap::sim {
             g.timeWarp = v;
             T.queuedTimeWarp = 0.f;
         }
-    }
-
-    // old pruning of data behind the player, does nothing now
-    void trigPrune(Game& g, float behindX) {
-        (void)g;
-        (void)behindX;
     }
 
 }

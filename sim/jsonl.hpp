@@ -1,13 +1,186 @@
 // Minimal json parser for the jsonl files (levels and recordings).
 
 #pragma once
+#include <cctype>
+#include <charconv>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace ap::jsonl {
+
+    // skips ASCII JSON whitespace in [p, end)
+    inline void skipWs(char const*& p, char const* end) noexcept {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
+    }
+
+    // parses a JSON number token into double without heap allocation; exact IEEE-754 via std::from_chars
+    inline bool parseNumberDouble(char const*& p, char const* end, double& out) noexcept {
+        char const* start = p;
+        if (start >= end) return false;
+        // Fast path for plain decimal integers up to 15 digits (covers >70% of JSONL fields).
+        bool neg = false;
+        char const* q = start;
+        if (*q == '-') {
+            neg = true;
+            ++q;
+        } else if (*q == '+') {
+            ++q;
+        }
+        if (q < end && static_cast<unsigned char>(*q - '0') <= 9u) {
+            uint64_t acc = 0;
+            char const* d0 = q;
+            while (q < end && static_cast<unsigned char>(*q - '0') <= 9u && (q - d0) < 15) {
+                acc = acc * 10u + static_cast<uint64_t>(*q - '0');
+                ++q;
+            }
+            if (q == end || (*q != '.' && *q != 'e' && *q != 'E' && static_cast<unsigned char>(*q - '0') > 9u &&
+                             *q != 'i' && *q != 'n' && *q != 'f' && *q != 'a')) {
+                p = q;
+                out = neg ? (acc == 0 ? -0.0 : -static_cast<double>(acc)) : static_cast<double>(acc);
+                return true;
+            }
+        }
+        while (p < end) {
+            unsigned char const c = static_cast<unsigned char>(*p);
+            if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E' || c == 'i' ||
+                c == 'n' || c == 'f' || c == 'a')
+                ++p;
+            else
+                break;
+        }
+        if (p == start) return false;
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+        char const* numStart = (*start == '+') ? (start + 1) : start;
+        // std::from_chars handles finite floats/doubles with exact IEEE-754 rounding (matching strtod in C locale).
+        // Fall back to strtod for leading '+' edge cases, NaN/Inf, or out-of-range overflow/underflow.
+        if (numStart < p) {
+            double val = 0.0;
+            auto const res = std::from_chars(numStart, p, val);
+            if (res.ec == std::errc{} && res.ptr == p) {
+                out = val;
+                return true;
+            }
+        }
+#endif
+        size_t const len = static_cast<size_t>(p - start);
+        if (len < 128) {
+            char buf[128];
+            std::memcpy(buf, start, len);
+            buf[len] = '\0';
+            out = std::strtod(buf, nullptr);
+        } else {
+            std::string t(start, len);
+            out = std::strtod(t.c_str(), nullptr);
+        }
+        return true;
+    }
+
+    // scans a JSON string starting at '"', returning raw contents between quotes without allocating
+    inline bool parseRawStringView(char const*& p, char const* end, std::string_view& out, bool& hasEscape) noexcept {
+        if (p >= end || *p != '"') return false;
+        ++p;
+        char const* s0 = p;
+        hasEscape = false;
+        while (p < end && *p != '"') {
+            if (*p == '\\' && p + 1 < end) {
+                hasEscape = true;
+                p += 2;
+            } else {
+                ++p;
+            }
+        }
+        if (p >= end) return false;
+        out = std::string_view(s0, static_cast<size_t>(p - s0));
+        ++p;
+        return true;
+    }
+
+    // decodes a raw JSON string slice using the same rules as Parser::string (\n and \t decoded, else literal)
+    inline void decodeJsonString(std::string_view raw, std::string& out) {
+        out.clear();
+        if (raw.find('\\') == std::string_view::npos) {
+            out.assign(raw.data(), raw.size());
+            return;
+        }
+        out.reserve(raw.size());
+        for (size_t i = 0; i < raw.size(); ++i) {
+            if (raw[i] == '\\' && i + 1 < raw.size()) {
+                ++i;
+                char const e = raw[i];
+                out.push_back(e == 'n' ? '\n' : e == 't' ? '\t' : e);
+            } else {
+                out.push_back(raw[i]);
+            }
+        }
+    }
+
+    // skips any valid JSON value iteratively (zero allocation)
+    inline bool skipJsonValue(char const*& p, char const* end) noexcept {
+        skipWs(p, end);
+        if (p >= end) return false;
+        int depth = 0;
+        do {
+            skipWs(p, end);
+            if (p >= end) return false;
+            char const c = *p;
+            if (c == '"' ) {
+                std::string_view raw;
+                bool esc = false;
+                if (!parseRawStringView(p, end, raw, esc)) return false;
+            } else if (c == '{' || c == '[') {
+                ++depth;
+                ++p;
+                skipWs(p, end);
+                if (p < end && (*p == '}' || *p == ']')) {
+                    if ((*p == '}' && c != '{') || (*p == ']' && c != '[')) return false;
+                    ++p;
+                    --depth;
+                }
+                continue;
+            } else if (c == '}' || c == ']') {
+                if (depth == 0) return false;
+                ++p;
+                --depth;
+            } else if (c == 't' && end - p >= 4 && std::memcmp(p, "true", 4) == 0) {
+                p += 4;
+            } else if (c == 'f' && end - p >= 5 && std::memcmp(p, "false", 5) == 0) {
+                p += 5;
+            } else if (c == 'n' && end - p >= 4 && std::memcmp(p, "null", 4) == 0) {
+                p += 4;
+            } else {
+                char const* start = p;
+                while (p < end) {
+                    unsigned char const ch = static_cast<unsigned char>(*p);
+                    if ((ch >= '0' && ch <= '9') || ch == '-' || ch == '+' || ch == '.' || ch == 'e' || ch == 'E' ||
+                        ch == 'i' || ch == 'n' || ch == 'f' || ch == 'a')
+                        ++p;
+                    else
+                        break;
+                }
+                if (p == start) return false;
+            }
+            while (depth > 0) {
+                skipWs(p, end);
+                if (p >= end) return false;
+                if (*p == ',' || *p == ':') {
+                    ++p;
+                    break;
+                }
+                if (*p == '}' || *p == ']') {
+                    ++p;
+                    --depth;
+                    continue;
+                }
+                return false;
+            }
+        } while (depth > 0);
+        return true;
+    }
 
     struct Value {
         enum Kind { Null, Bool, Number, String, Array, Object } kind = Null;
@@ -97,34 +270,28 @@ namespace ap::jsonl {
                 m_i += 4;
                 return true;
             }
-            size_t start = m_i;
-            while (m_i < m_s.size() && (std::isdigit(static_cast<unsigned char>(m_s[m_i])) || m_s[m_i] == '-' ||
-                                        m_s[m_i] == '+' || m_s[m_i] == '.' || m_s[m_i] == 'e' || m_s[m_i] == 'E' ||
-                                        m_s[m_i] == 'i' || m_s[m_i] == 'n' || m_s[m_i] == 'f' || m_s[m_i] == 'a'))
-                ++m_i;
-            if (m_i == start) return false;
-            std::string t(m_s.substr(start, m_i - start));
+            char const* p = m_s.data() + m_i;
+            char const* end = m_s.data() + m_s.size();
+            double num = 0.0;
+            if (!parseNumberDouble(p, end, num)) return false;
+            m_i = static_cast<size_t>(p - m_s.data());
             out.kind = Value::Number;
-            out.num = std::strtod(t.c_str(), nullptr);
+            out.num = num;
             return true;
         }
 
         // reads a json string, only \n and \t are decoded
         bool string(std::string& out) {
-            if (m_s[m_i] != '"') return false;
-            ++m_i;
-            out.clear();
-            while (m_i < m_s.size() && m_s[m_i] != '"') {
-                if (m_s[m_i] == '\\' && m_i + 1 < m_s.size()) {
-                    ++m_i;
-                    char e = m_s[m_i];
-                    out += e == 'n' ? '\n' : e == 't' ? '\t' : e;
-                } else
-                    out += m_s[m_i];
-                ++m_i;
-            }
-            if (m_i >= m_s.size()) return false;
-            ++m_i;
+            char const* p = m_s.data() + m_i;
+            char const* end = m_s.data() + m_s.size();
+            std::string_view raw;
+            bool hasEscape = false;
+            if (!parseRawStringView(p, end, raw, hasEscape)) return false;
+            m_i = static_cast<size_t>(p - m_s.data());
+            if (!hasEscape)
+                out.assign(raw.data(), raw.size());
+            else
+                decodeJsonString(raw, out);
             return true;
         }
 
@@ -173,7 +340,7 @@ namespace ap::jsonl {
                 ++m_i;
                 Value e;
                 if (!value(e)) return false;
-                out.obj[k] = std::move(e);
+                out.obj[std::move(k)] = std::move(e);
                 skip();
                 if (m_i >= m_s.size()) return false;
                 if (m_s[m_i] == ',') {

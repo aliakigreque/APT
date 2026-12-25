@@ -200,10 +200,14 @@ namespace ap::sim {
             if (cues.passX.empty()) return 0;
             if (g.p1.isSideways) return 0;
             float const nowX = g.p1.x;
-            if (!(prevX < nowX)) return 0;
-            auto it = std::upper_bound(cues.passX.begin(), cues.passX.end(), std::make_pair(prevX, 1 << 30));
+            bool const rev = g.p1.isGoingLeft && nowX < prevX && (prevX - nowX) < 100.f;
+            if (!(prevX < nowX) && !rev) return 0;
+            float const xLo = rev ? nowX : prevX;
+            float const xHi = rev ? prevX : nowX;
+            auto it = rev ? std::lower_bound(cues.passX.begin(), cues.passX.end(), std::make_pair(xLo, -(1 << 30)))
+                          : std::upper_bound(cues.passX.begin(), cues.passX.end(), std::make_pair(xLo, 1 << 30));
             int cost = 0;
-            for (; it != cues.passX.end() && it->first <= nowX; ++it) {
+            for (; it != cues.passX.end() && (rev ? it->first < xHi : it->first <= xHi); ++it) {
                 int const k = it->second;
                 World::PortalCluster const& c =
                         k >= 0 ? (*cues.clusters)[static_cast<size_t>(k)] : cues.extra[static_cast<size_t>(-k - 1)];
@@ -256,16 +260,16 @@ namespace ap::sim {
                 float const y = g.p1.y;
                 float const dy = y < yLo ? yLo - y : (y > yHi ? y - yHi : 0.f);
                 auto recordMiss = [&]() {
-                    if (!c.dyn || rects.n <= 0) return;
+                    if (!c.dyn || rects.n <= 0 || !g_missRectOut) return;
                     rects.cluster = it->second;
                     rects.playerY = g.p1.y;
-                    std::lock_guard<std::mutex> lock(g_missRectMx);
-                    for (auto& e : g_missRects)
+                    auto& out = *g_missRectOut;
+                    for (auto& e : out)
                         if (e.cluster == it->second) {
                             e = rects;
                             return;
                         }
-                    if (g_missRects.size() < 256) g_missRects.push_back(rects);
+                    if (out.size() < 256) out.push_back(rects);
                 };
                 if (c.learned)
                     cost += opt.missedSpeedCost;
@@ -286,7 +290,8 @@ namespace ap::sim {
                     }
                     if (sameSpeed) continue;
                     bool const ground = !(g.p1.isShip || g.p1.isBird || g.p1.isDart || g.p1.isSwing);
-                    bool otherFloor = opt.speedSepGround && ground && dy > 0.f && cues.structure.separated(it->first, y, yLo, yHi);
+                    bool otherFloor = opt.speedSepGround && ground && dy > 0.f && !(g.world->twoPlayer && g.isDualMode) &&
+                                      cues.structure.separated(it->first, y, yLo, yHi);
                     if (otherFloor && y < yLo && cues.structure.freeAt(it->first, y).first < -1e29f) otherFloor = false;
                     if (otherFloor)
                         for (int m : c.members) {
@@ -309,7 +314,7 @@ namespace ap::sim {
                     }
                 } else if (isPrepaid) {
                     bool reach = dy <= portalReach(g.p1, c) || outside;
-                    if (!reach && !cues.structure.empty() && dy > 0.f) {
+                    if (!reach && !cues.structure.empty() && dy > 0.f && !(g.world->twoPlayer && g.isDualMode)) {
                         Player const& player = g.p1;
                         if (player.isShip || player.isBird || player.isDart || player.isSwing) {
                             bool hasExitPortal = false;
@@ -351,10 +356,14 @@ namespace ap::sim {
             if (!(p.isShip || p.isBird || p.isDart || p.isSwing)) return 0;
             if (waveOnly && !p.isDart) return 0;
             float const nowX = p.x;
-            if (!(prevX < nowX)) return 0;
+            bool const rev = p.isGoingLeft && nowX < prevX && (prevX - nowX) < 100.f;
+            if (!(prevX < nowX) && !rev) return 0;
+            float const xLo = rev ? nowX : prevX;
+            float const xHi = rev ? prevX : nowX;
             int n = 0;
-            auto it = std::upper_bound(cues.passX.begin(), cues.passX.end(), std::make_pair(prevX, 1 << 30));
-            for (; it != cues.passX.end() && it->first <= nowX; ++it) {
+            auto it = rev ? std::lower_bound(cues.passX.begin(), cues.passX.end(), std::make_pair(xLo, -(1 << 30)))
+                          : std::upper_bound(cues.passX.begin(), cues.passX.end(), std::make_pair(xLo, 1 << 30));
+            for (; it != cues.passX.end() && (rev ? it->first < xHi : it->first <= xHi); ++it) {
                 World::PortalCluster const& c = clusterOf(cues, it->second);
                 if (c.speed || c.learned) continue;
                 bool exit = false;
@@ -405,6 +414,69 @@ namespace ap::sim {
             check(prevRings1, g.p1);
             if (g.isDualMode) check(prevRings2, g.p2);
             return std::min(cost, opt.missedOrbCost);
+        }
+
+        // extra penalty for bypassing an aligned active portal/speed portal over a roof or far out of corridor
+        int antiSecretBypassCost(Game const& g, float prevX, Cues const& cues, SearchOptions const& opt) {
+            if (cues.passX.empty() || g.p1.isSideways || g.isPlatformer || (g.world->twoPlayer && g.isDualMode))
+                return 0;
+            float const nowX = g.p1.x;
+            bool const rev = g.p1.isGoingLeft && nowX < prevX && (prevX - nowX) < 100.f;
+            if (!(prevX < nowX) && !rev) return 0;
+            float const xLo = rev ? nowX : prevX;
+            float const xHi = rev ? prevX : nowX;
+            auto it = rev ? std::lower_bound(cues.passX.begin(), cues.passX.end(), std::make_pair(xLo, -(1 << 30)))
+                          : std::upper_bound(cues.passX.begin(), cues.passX.end(), std::make_pair(xLo, 1 << 30));
+            if (it == cues.passX.end() || !(rev ? it->first < xHi : it->first <= xHi)) return 0;
+            int cost = 0;
+            for (; it != cues.passX.end() && (rev ? it->first < xHi : it->first <= xHi); ++it) {
+                World::PortalCluster const& c = clusterOf(cues, it->second);
+                if (c.learned || c.dyn) continue;
+                bool taken = false;
+                bool anyActive = false;
+                bool anyEffect = false;
+                for (int m : c.members) {
+                    if (portalTakenBy(g, m)) {
+                        taken = true;
+                        break;
+                    }
+                    if (!const_cast<Game&>(g).obj(m).disabled()) {
+                        anyActive = true;
+                        Obj const& o = g.world->objs[static_cast<size_t>(m)];
+                        if (c.speed) {
+                            int const id = o.id;
+                            float const speed = id == ObjId::SpeedSlow      ? 0.7f
+                                                : id == ObjId::SpeedFast    ? 1.1f
+                                                : id == ObjId::SpeedFaster  ? 1.3f
+                                                : id == ObjId::SpeedFastest ? 1.6f
+                                                : id == ObjId::SpeedNormal  ? 0.9f
+                                                                            : -1.f;
+                            if (std::fabs(speed - g.p1.playerSpeed) > 0.01f) anyEffect = true;
+                        } else if (!portalNoOp(g, o)) {
+                            anyEffect = true;
+                        }
+                    }
+                }
+                if (taken || !anyActive || !anyEffect) continue;
+                // Only penalize when separated by geometry or beyond normal portal reach (not already caught).
+                float const y = g.p1.y;
+                float const dy = y < c.yLo ? c.yLo - y : (y > c.yHi ? y - c.yHi : 0.f);
+                bool const sep = dy > 0.f && cues.structure.separated(it->first, y, c.yLo, c.yHi);
+                if (sep || dy > portalReach(g.p1, c)) {
+                    // Skip if another portal cluster at virtually the same X was taken.
+                    bool siblingTaken = false;
+                    auto sib = std::lower_bound(cues.passX.begin(), cues.passX.end(),
+                                                std::make_pair(it->first - 30.f, -(1 << 30)));
+                    for (; sib != cues.passX.end() && sib->first <= it->first + 30.f; ++sib) {
+                        if (clusterTaken(g, clusterOf(cues, sib->second))) {
+                            siblingTaken = true;
+                            break;
+                        }
+                    }
+                    if (!siblingTaken) cost += std::max(200, opt.missedPortalCost * 2);
+                }
+            }
+            return cost;
         }
 
     }

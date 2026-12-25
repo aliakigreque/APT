@@ -1,4 +1,4 @@
-// Simulates the GD 2.2081 triggers, transcribed from GJBaseGameLayer, GJEffectManager and GroupCommandObject2.
+// Simulates the GD 2.2091 triggers, transcribed from GJBaseGameLayer, GJEffectManager and GroupCommandObject2.
 // This file has the easing curves, the constructors of the trigger state and the list of supported triggers; the
 // other triggers_*.cpp files each handle one family of triggers or one stage of a step.
 
@@ -175,6 +175,9 @@ namespace ap::sim {
     // zeroed touch action
     TouchAction::TouchAction() { std::memset(static_cast<void*>(this), 0, sizeof *this); }
 
+    // zeroed on-death trigger action (1812)
+    DeathAction::DeathAction() { std::memset(static_cast<void*>(this), 0, sizeof *this); }
+
     // zeroed tween
     Tween::Tween() { std::memset(static_cast<void*>(this), 0, sizeof *this); }
 
@@ -213,6 +216,7 @@ namespace ap::sim {
         case 1616:
         case 1611:
         case 1811:
+        case 1812:
         case 1817:
         case 1913:
         case 1916:
@@ -434,7 +438,8 @@ namespace ap::sim {
     }
 
     // why the simulator can't replay this object, nullptr if it can
-    char const* unsupportedReason(Obj const& o) {
+    char const* unsupportedReason(World const& w, Obj const& o) {
+        ObjTrig const& ot = w.trigOf(o);
         if (o.cls != 1) return nullptr;
         if (o.type == Collectible || o.type == UserCoin) return nullptr;
         if (!isSpawnableTrigger(o.id) && !o.trigger) return nullptr;
@@ -463,7 +468,7 @@ namespace ap::sim {
         case 1585:
             return nullptr;
         case 1268:
-            if (o.tf(Obj::TF_HasRemap) && o.remapIdx <= 0)
+            if (o.tf(Obj::TF_HasRemap) && ot.remapIdx <= 0)
                 return "spawn with remap (old export: export the level again)";
             return nullptr;
         case 1346:
@@ -486,7 +491,7 @@ namespace ap::sim {
         case 1914:
             return o.ext >= 0 ? nullptr : "static camera (old export: export the level again)";
         case 1932:
-            return (o.optFlags & 16) ? nullptr : "player control (old export)";
+            return (ot.optFlags & 16) ? nullptr : "player control (old export)";
         case 2015:
             return nullptr;
         case 2062:
@@ -494,9 +499,9 @@ namespace ap::sim {
         case 2016:
             return nullptr;
         case 2063:
-            return "checkpoint (2.2)";
+            return w.platformer ? "checkpoint (2.2)" : nullptr;
         case 2899:
-            return (o.optFlags && o.optValues < 0) ? "game options (old export: unknown values)" : nullptr;
+            return (ot.optFlags && ot.optValues < 0) ? "game options (old export: unknown values)" : nullptr;
         case 2067: {
             if (o.ext < 0) return "scale (old export: export the level again)";
             return nullptr;
@@ -504,7 +509,7 @@ namespace ap::sim {
         case 2068:
             return o.ext >= 0 ? nullptr : "advanced random (old export: export the level again)";
         case 2925:
-            return (o.camFlags & 4) ? nullptr : "camera mode (old export)";
+            return (ot.camFlags & 4) ? nullptr : "camera mode (old export)";
         case 3607:
         case 3614:
         case 3615:
@@ -569,12 +574,11 @@ namespace ap::sim {
         case 3016:
             return o.ext >= 0 ? nullptr : "advanced follow (old export: export the level again)";
         case 3022:
-            if (o.tpRedirectDash) return "teleport with dash redirection";
             return nullptr;
         case 3033:
             return o.ext >= 0 ? nullptr : "keyframe (old export: export the level again)";
         case 2900:
-            return (o.rgFlags & 64) ? nullptr : "rotate gameplay (old export: export the level again)";
+            return (ot.rgFlags & 64) ? nullptr : "rotate gameplay (old export: export the level again)";
         case 3645:
             return nullptr;
         case 2902:

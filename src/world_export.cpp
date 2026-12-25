@@ -360,10 +360,11 @@ namespace ap {
                     }
                 }
             }
+            std::vector<int> localRemaps;
             if (o->m_classType == GameObjectClassType::Effect) {
                 auto* effect = static_cast<EffectGameObject*>(o);
-                data.targetGroup = effect->m_targetGroupID;
-                data.duration = effect->m_duration;
+                w.trigMut(data).targetGroup = effect->m_targetGroupID;
+                w.trigMut(data).duration = effect->m_duration;
                 data.touchTriggered = effect->m_isTouchTriggered;
                 data.spawnTriggered = effect->m_isSpawnTriggered;
                 data.multiTriggered = effect->m_isMultiTriggered;
@@ -371,45 +372,45 @@ namespace ap {
                 data.reverse = effect->m_isReverse;
                 data.channel = effect->m_channelValue;
                 data.singlePTouch = effect->m_isSinglePTouch;
-                data.centerGroup = effect->m_centerGroupID;
-                data.mvX = effect->m_moveOffset.x;
-                data.mvY = effect->m_moveOffset.y;
-                data.camFlags = (effect->m_cameraIsFreeMode ? 1 : 0) | (effect->m_cameraDisableGridSnap ? 2 : 0) | 4;
-                data.easing = static_cast<int>(effect->m_easingType);
-                data.easingRate = effect->m_easingRate;
-                data.moveTargetMode = static_cast<int>(effect->m_moveTargetMode);
-                data.targetModCenter = effect->m_targetModCenterID;
-                data.moveModX = effect->m_moveModX;
-                data.moveModY = effect->m_moveModY;
-                data.dirDistance = effect->m_directionModeDistance;
-                data.rotDeg = effect->m_rotationDegrees;
-                data.times360 = effect->m_times360;
-                data.rotTarget = effect->m_rotationTargetID;
-                data.rotOffset = effect->m_rotationOffset;
+                w.trigMut(data).centerGroup = effect->m_centerGroupID;
+                w.trigMut(data).mvX = effect->m_moveOffset.x;
+                w.trigMut(data).mvY = effect->m_moveOffset.y;
+                w.trigMut(data).camFlags = (effect->m_cameraIsFreeMode ? 1 : 0) | (effect->m_cameraDisableGridSnap ? 2 : 0) | 4;
+                w.trigMut(data).easing = static_cast<int>(effect->m_easingType);
+                w.trigMut(data).easingRate = effect->m_easingRate;
+                w.trigMut(data).moveTargetMode = static_cast<int>(effect->m_moveTargetMode);
+                w.trigMut(data).targetModCenter = effect->m_targetModCenterID;
+                w.trigMut(data).moveModX = effect->m_moveModX;
+                w.trigMut(data).moveModY = effect->m_moveModY;
+                w.trigMut(data).dirDistance = effect->m_directionModeDistance;
+                w.trigMut(data).rotDeg = effect->m_rotationDegrees;
+                w.trigMut(data).times360 = effect->m_times360;
+                w.trigMut(data).rotTarget = effect->m_rotationTargetID;
+                w.trigMut(data).rotOffset = effect->m_rotationOffset;
                 if (o->m_objectID == 1346) {
                     auto* enhanced = static_cast<EnhancedTriggerObject*>(o);
-                    data.rotMinX = enhanced->m_minXID;
-                    data.rotMinY = enhanced->m_minYID;
-                    data.rotMaxX = enhanced->m_maxXID;
-                    data.rotMaxY = enhanced->m_maxYID;
-                    data.dynEasing = effect->m_dynamicModeEasing;
+                    w.trigMut(data).rotMinX = enhanced->m_minXID;
+                    w.trigMut(data).rotMinY = enhanced->m_minYID;
+                    w.trigMut(data).rotMaxX = enhanced->m_maxXID;
+                    w.trigMut(data).rotMaxY = enhanced->m_maxYID;
+                    w.trigMut(data).dynEasing = effect->m_dynamicModeEasing;
                     data.aimExt = true;
                 }
-                data.followXMod = effect->m_followXMod;
-                data.followYMod = effect->m_followYMod;
-                data.fySpeed = effect->m_followYSpeed;
-                data.fyDelay = effect->m_followYDelay;
-                data.fyOffset = effect->m_followYOffset;
-                data.fyMaxSpeed = effect->m_followYMaxSpeed;
-                data.touchToggleMode = static_cast<int>(effect->m_touchToggleMode);
-                data.touchPlayerMode = static_cast<int>(effect->m_touchPlayerMode);
-                data.itemID = effect->m_itemID;
-                data.itemID2 = effect->m_itemID2;
-                data.controlID = effect->m_controlID;
-                data.collectPoints = effect->m_collectiblePoints;
-                data.zoom = effect->m_zoomValue;
-                data.timeWarpMod = effect->m_timeWarpTimeMod;
-                data.gravityValue = effect->m_gravityValue;
+                w.trigMut(data).followXMod = effect->m_followXMod;
+                w.trigMut(data).followYMod = effect->m_followYMod;
+                w.trigMut(data).fySpeed = effect->m_followYSpeed;
+                w.trigMut(data).fyDelay = effect->m_followYDelay;
+                w.trigMut(data).fyOffset = effect->m_followYOffset;
+                w.trigMut(data).fyMaxSpeed = effect->m_followYMaxSpeed;
+                w.trigMut(data).touchToggleMode = static_cast<int>(effect->m_touchToggleMode);
+                w.trigMut(data).touchPlayerMode = static_cast<int>(effect->m_touchPlayerMode);
+                w.trigMut(data).itemID = effect->m_itemID;
+                w.trigMut(data).itemID2 = effect->m_itemID2;
+                w.trigMut(data).controlID = effect->m_controlID;
+                w.trigMut(data).collectPoints = effect->m_collectiblePoints;
+                w.trigMut(data).zoom = effect->m_zoomValue;
+                w.trigMut(data).timeWarpMod = effect->m_timeWarpTimeMod;
+                w.trigMut(data).gravityValue = effect->m_gravityValue;
                 data.ord = effect->m_ordValue;
                 auto flag = [&](bool value, uint32_t bit) {
                     if (value) data.tflags |= bit;
@@ -439,49 +440,49 @@ namespace ap {
                 flag(effect->m_followCPP, sim::Obj::TF_FollowCPP);
                 if (o->m_objectID == 1268) {
                     auto* spawn = static_cast<SpawnTriggerGameObject*>(o);
-                    data.spawnDelay = spawn->m_spawnDelay;
-                    data.spawnDelayRange = spawn->m_delayRange;
+                    w.trigMut(data).spawnDelay = spawn->m_spawnDelay;
+                    w.trigMut(data).spawnDelayRange = spawn->m_delayRange;
                     flag(spawn->m_resetRemap, sim::Obj::TF_ResetRemap);
                     flag(!spawn->m_remapObjects.empty(), sim::Obj::TF_HasRemap);
                     for (auto const& remap : spawn->m_remapObjects) {
-                        data.remapPairs.push_back(remap.m_groupID);
-                        data.remapPairs.push_back(remap.m_chance);
+                        localRemaps.push_back(remap.m_groupID);
+                        localRemaps.push_back(remap.m_chance);
                     }
                 }
                 if (o->m_objectID == 1611 || o->m_objectID == 1811 || o->m_objectID == 1817) {
                     auto* counter = static_cast<CountTriggerGameObject*>(o);
-                    data.count = counter->m_pickupCount;
-                    data.compare = counter->m_pickupTriggerMode;
-                    data.countMult = counter->m_pickupTriggerMultiplier;
+                    w.trigMut(data).count = counter->m_pickupCount;
+                    w.trigMut(data).compare = counter->m_pickupTriggerMode;
+                    w.trigMut(data).countMult = counter->m_pickupTriggerMultiplier;
                     flag(counter->m_multiActivate, sim::Obj::TF_CountMulti);
                     flag(counter->m_isOverride, sim::Obj::TF_CountOverride);
                 }
                 if (o->m_objectID == 1616) {
                     auto* control = static_cast<TriggerControlGameObject*>(o);
-                    data.stopCmd = static_cast<int>(control->m_customTriggerValue);
+                    w.trigMut(data).stopCmd = static_cast<int>(control->m_customTriggerValue);
                 }
                 if (o->m_objectID == 1932) {
                     auto* playerControl = static_cast<PlayerControlGameObject*>(o);
-                    data.optFlags = (playerControl->m_stopJump ? 1 : 0) | (playerControl->m_stopMove ? 2 : 0) |
+                    w.trigMut(data).optFlags = (playerControl->m_stopJump ? 1 : 0) | (playerControl->m_stopMove ? 2 : 0) |
                                     (playerControl->m_stopRotation ? 4 : 0) | (playerControl->m_stopSlide ? 8 : 0);
-                    data.optValues = 0;
-                    data.optFlags |= 16;
+                    w.trigMut(data).optValues = 0;
+                    w.trigMut(data).optFlags |= 16;
                 }
                 if (o->m_objectID == 2900) {
                     auto* rotate = static_cast<RotateGameplayGameObject*>(o);
-                    data.rgMove = rotate->m_moveDirection;
-                    data.rgGround = rotate->m_groundDirection;
-                    data.rgChannel = rotate->m_targetChannelID;
-                    data.rgModX = rotate->m_velocityModX;
-                    data.rgModY = rotate->m_velocityModY;
-                    data.rgFlags = (rotate->m_editVelocity ? 1 : 0) | (rotate->m_overrideVelocity ? 2 : 0) | (rotate->m_changeChannel ? 4 : 0) | (rotate->m_channelOnly ? 8 : 0) | (rotate->m_instantOffset ? 16 : 0) | (rotate->m_dontSlide ? 32 : 0) | 64;
+                    w.trigMut(data).rgMove = rotate->m_moveDirection;
+                    w.trigMut(data).rgGround = rotate->m_groundDirection;
+                    w.trigMut(data).rgChannel = rotate->m_targetChannelID;
+                    w.trigMut(data).rgModX = rotate->m_velocityModX;
+                    w.trigMut(data).rgModY = rotate->m_velocityModY;
+                    w.trigMut(data).rgFlags = (rotate->m_editVelocity ? 1 : 0) | (rotate->m_overrideVelocity ? 2 : 0) | (rotate->m_changeChannel ? 4 : 0) | (rotate->m_channelOnly ? 8 : 0) | (rotate->m_instantOffset ? 16 : 0) | (rotate->m_dontSlide ? 32 : 0) | 64;
                 }
                 if (o->m_objectID == 2899) {
                     auto* options = static_cast<GameOptionsTrigger*>(o);
                     auto put = [&](GameOptionsSetting setting, int bit) {
                         if (setting == GameOptionsSetting::Disabled) return;
-                        data.optFlags |= bit;
-                        if (setting == GameOptionsSetting::On) data.optValues |= bit;
+                        w.trigMut(data).optFlags |= bit;
+                        if (setting == GameOptionsSetting::On) w.trigMut(data).optValues |= bit;
                     };
                     put(options->m_unlinkDualGravity, 1);
                     put(options->m_disableP1Controls, 2);
@@ -495,7 +496,7 @@ namespace ap {
             data.shs = o->m_spriteHeightScale;
             if (o->m_hasGroupParent) data.tflags |= sim::Obj::TF_GroupParent;
             if (o->m_hasAreaParent) data.tflags |= sim::Obj::TF_AreaParent;
-            data.linkedGroup = o->m_linkedGroup;
+            w.trigMut(data).linkedGroup = o->m_linkedGroup;
 #ifdef GEODE_IS_WINDOWS
             data.moveOpt = *reinterpret_cast<bool const*>(reinterpret_cast<uintptr_t>(o) + offsets::kObjOptimized);
 #endif
@@ -505,47 +506,47 @@ namespace ap {
                     teleport = static_cast<TeleportPortalObject*>(o);
                 }
                 if (teleport) {
-                    data.tpOrange = teleport->m_orangePortal ? teleport->m_orangePortal->m_uniqueID : 0;
-                    data.tpYOffset = teleport->m_teleportYOffset;
+                    w.trigMut(data).tpOrange = teleport->m_orangePortal ? teleport->m_orangePortal->m_uniqueID : 0;
+                    w.trigMut(data).tpYOffset = teleport->m_teleportYOffset;
                     data.tpYellow = teleport->m_isYellowPortal;
-                    data.tpGravity = teleport->m_gravityMode;
+                    w.trigMut(data).tpGravity = teleport->m_gravityMode;
                     data.tpSaveOffset = teleport->m_saveOffset;
                     data.tpIgnoreX = teleport->m_ignoreX;
                     data.tpIgnoreY = teleport->m_ignoreY;
                     data.tpStaticForce = teleport->m_staticForceEnabled;
-                    data.tpStaticForceV = teleport->m_staticForce;
+                    w.trigMut(data).tpStaticForceV = teleport->m_staticForce;
                     data.tpStaticForceAdd = teleport->m_staticForceAdditive;
                     data.tpRedirectDash = teleport->m_redirectDash;
                     data.tpRedirectForce = teleport->m_redirectForceEnabled;
                     data.tpSnapGround = teleport->m_snapGround;
                     data.tpEase = teleport->m_teleportEase;
                     data.tpInstantCam = teleport->m_instantCamera;
-                    data.tpRedirectMod = teleport->m_redirectForceMod;
-                    data.tpRedirectMin = teleport->m_redirectForceMin;
-                    data.tpRedirectMax = teleport->m_redirectForceMax;
+                    w.trigMut(data).tpRedirectMod = teleport->m_redirectForceMod;
+                    w.trigMut(data).tpRedirectMin = teleport->m_redirectForceMin;
+                    w.trigMut(data).tpRedirectMax = teleport->m_redirectForceMax;
                 }
             }
             if (o->m_objectID == 2069 || o->m_objectID == 3645) {
                 auto* forceBlock = static_cast<ForceBlockGameObject*>(o);
-                data.force = forceBlock->m_force;
-                data.forceMin = forceBlock->m_minForce;
-                data.forceMax = forceBlock->m_maxForce;
+                w.trigMut(data).force = forceBlock->m_force;
+                w.trigMut(data).forceMin = forceBlock->m_minForce;
+                w.trigMut(data).forceMax = forceBlock->m_maxForce;
                 data.forceRelative = forceBlock->m_relativeForce;
                 data.forceRange = forceBlock->m_forceRange;
-                data.forceKey = forceBlock->m_forceID;
+                w.trigMut(data).forceKey = forceBlock->m_forceID;
             }
             {
                 bool const dashType = o->m_objectType == GameObjectType::DashRing || o->m_objectType == GameObjectType::GravityDashRing;
                 auto* dashRing = typeinfo_cast<DashRingObject*>(o);
                 if (!dashRing && dashType) dashRing = static_cast<DashRingObject*>(o);
                 if (dashRing) {
-                    data.dashSpeed = dashRing->m_dashSpeed;
-                    data.endBoost = dashRing->m_endBoost;
-                    data.maxDuration = dashRing->m_maxDuration;
+                    w.trigMut(data).dashSpeed = dashRing->m_dashSpeed;
+                    w.trigMut(data).endBoost = dashRing->m_endBoost;
+                    w.trigMut(data).maxDuration = dashRing->m_maxDuration;
                     data.allowCollide = dashRing->m_allowCollide;
                     data.stopSlide = dashRing->m_stopSlide;
                 }
-                if (dashType && !(data.dashSpeed > 0.f)) data.dashSpeed = 1.f;
+                if (dashType && !(w.trigMut(data).dashSpeed > 0.f)) w.trigMut(data).dashSpeed = 1.f;
             }
             {
                 auto startPos = o->getStartPos();
@@ -558,7 +559,8 @@ namespace ap {
                 data.hasStartRS = data.startRotX != data.rotX || data.startRotY != data.rotY || data.startScaleX != data.scaleX || data.startScaleY != data.scaleY;
             }
             if (o->m_groups && o->m_groupCount > 0)
-                for (int i = 0; i < o->m_groupCount && i < 10; ++i) data.groups.push_back((*o->m_groups)[i]);
+                for (int i = 0; i < o->m_groupCount && i < 10; ++i) w.addGroup(data, (*o->m_groups)[i]);
+            if (!localRemaps.empty()) w.exportRemaps[w.objs.size()] = std::move(localRemaps);
             data.secOuter = o->m_outerSectionIndex;
             data.secMiddle = o->m_middleSectionIndex;
             data.secInner = o->m_innerSectionIndex;
@@ -580,9 +582,7 @@ namespace ap {
 #endif
         if (pl->m_parentGroupsDict) {
             int maxGroup = 0;
-            for (auto const& o : w.objs) {
-                for (short group : o.groups) maxGroup = std::max(maxGroup, static_cast<int>(group));
-            }
+            for (short group : w.objGroups) maxGroup = std::max(maxGroup, static_cast<int>(group));
             w.exportParents.assign(static_cast<size_t>(maxGroup) + 1, -1);
             std::unordered_map<int, int> byUid;
             for (size_t i = 0; i < w.objs.size(); ++i) byUid[w.objs[i].uid] = static_cast<int>(i);
@@ -594,15 +594,15 @@ namespace ap {
                 if (it != byUid.end()) w.exportParents[static_cast<size_t>(key)] = it->second;
             }
         }
-        for (auto& o : w.objs) {
-            if (o.remapPairs.size() < 2) continue;
+        for (auto const& [idx, rmp] : w.exportRemaps) {
+            if (idx >= w.objs.size() || rmp.size() < 2) continue;
             if (w.spawnRemaps.empty()) w.spawnRemaps.emplace_back();
             std::vector<std::pair<int, int>> pairs;
-            for (size_t k = 0; k + 1 < o.remapPairs.size(); k += 2) {
-                pairs.emplace_back(o.remapPairs[k], o.remapPairs[k + 1]);
+            for (size_t k = 0; k + 1 < rmp.size(); k += 2) {
+                pairs.emplace_back(rmp[k], rmp[k + 1]);
             }
             w.spawnRemaps.push_back(std::move(pairs));
-            o.remapIdx = static_cast<int>(w.spawnRemaps.size()) - 1;
+            w.trigMut(w.objs[idx]).remapIdx = static_cast<int>(w.spawnRemaps.size()) - 1;
         }
         w.areaRand.resize(2000);
         std::memcpy(w.areaRand.data(),
@@ -730,11 +730,12 @@ namespace ap {
             setBit(o.hasNoEffects, 30);
             setBit(o.claimTouch, 31);
             std::string extra;
+            sim::ObjTrig const& ot = w.trigOf(o);
             if (o.cls == 1) {
                 extra += fmt::format(
                         R"(,"tgt":{},"dur":{},"touch":{},"spawn":{},"multi":{},"multiAct":{},"rev":{},"ch":{})"
                         R"(,"single":{})",
-                        o.targetGroup, f32(o.duration), o.touchTriggered, o.spawnTriggered, o.multiTriggered,
+                        ot.targetGroup, f32(ot.duration), o.touchTriggered, o.spawnTriggered, o.multiTriggered,
                         o.multiActivate, o.reverse, o.channel, o.singlePTouch);
                 auto addInt = [&](char const* key, int value) {
                     if (value) extra += fmt::format(R"(,"{}":{})", key, value);
@@ -742,60 +743,61 @@ namespace ap {
                 auto addFloat = [&](char const* key, float value) {
                     if (value != 0.f) extra += fmt::format(R"(,"{}":{})", key, f32(value));
                 };
-                addInt("ctr", o.centerGroup);
-                if (o.mvX != 0.f || o.mvY != 0.f) extra += fmt::format(R"(,"mv":[{},{}])", f32(o.mvX), f32(o.mvY));
-                addInt("ease", o.easing);
-                addFloat("rate", o.easingRate);
-                addInt("mtm", o.moveTargetMode);
-                addInt("tmc", o.targetModCenter);
-                addFloat("mmx", o.moveModX);
-                addFloat("mmy", o.moveModY);
-                addFloat("dmd", o.dirDistance);
-                addFloat("rdeg", o.rotDeg);
-                addInt("t360", o.times360);
-                addInt("rtid", o.rotTarget);
-                addFloat("roff", o.rotOffset);
+                addInt("ctr", ot.centerGroup);
+                if (ot.mvX != 0.f || ot.mvY != 0.f) extra += fmt::format(R"(,"mv":[{},{}])", f32(ot.mvX), f32(ot.mvY));
+                addInt("ease", ot.easing);
+                addFloat("rate", ot.easingRate);
+                addInt("mtm", ot.moveTargetMode);
+                addInt("tmc", ot.targetModCenter);
+                addFloat("mmx", ot.moveModX);
+                addFloat("mmy", ot.moveModY);
+                addFloat("dmd", ot.dirDistance);
+                addFloat("rdeg", ot.rotDeg);
+                addInt("t360", ot.times360);
+                addInt("rtid", ot.rotTarget);
+                addFloat("roff", ot.rotOffset);
                 if (o.aimExt && (o.tflags & (sim::Obj::TF_UseMoveTarget | sim::Obj::TF_DirSnap))) {
-                    extra += fmt::format(R"(,"aim":[{},{},{},{},{}])", o.rotMinX, o.rotMinY, o.rotMaxX, o.rotMaxY, o.dynEasing);
+                    extra += fmt::format(R"(,"aim":[{},{},{},{},{}])", ot.rotMinX, ot.rotMinY, ot.rotMaxX, ot.rotMaxY, ot.dynEasing);
                 }
-                addFloat("fxm", o.followXMod);
-                addFloat("fym", o.followYMod);
-                addFloat("fys", o.fySpeed);
-                addFloat("fyd", o.fyDelay);
-                addInt("fyo", o.fyOffset);
-                addFloat("fymax", o.fyMaxSpeed);
-                addInt("ttm", o.touchToggleMode);
-                addInt("tpm", o.touchPlayerMode);
-                addInt("item", o.itemID);
-                addInt("item2", o.itemID2);
-                addInt("ctl", o.controlID);
-                addFloat("zoom", o.zoom);
-                addFloat("tw", o.timeWarpMod);
-                addFloat("sdel", o.spawnDelay);
-                addFloat("sdr", o.spawnDelayRange);
-                addInt("cnt", o.count);
-                addInt("cmp", o.compare);
-                addFloat("cmul", o.countMult);
-                addInt("stop", o.stopCmd);
-                addInt("opt", o.optFlags);
-                if (o.optFlags) extra += fmt::format(R"(,"optv":{})", o.optValues);
+                addFloat("fxm", ot.followXMod);
+                addFloat("fym", ot.followYMod);
+                addFloat("fys", ot.fySpeed);
+                addFloat("fyd", ot.fyDelay);
+                addInt("fyo", ot.fyOffset);
+                addFloat("fymax", ot.fyMaxSpeed);
+                addInt("ttm", ot.touchToggleMode);
+                addInt("tpm", ot.touchPlayerMode);
+                addInt("item", ot.itemID);
+                addInt("item2", ot.itemID2);
+                addInt("ctl", ot.controlID);
+                addFloat("zoom", ot.zoom);
+                addFloat("tw", ot.timeWarpMod);
+                addFloat("sdel", ot.spawnDelay);
+                addFloat("sdr", ot.spawnDelayRange);
+                addInt("cnt", ot.count);
+                addInt("cmp", ot.compare);
+                addFloat("cmul", ot.countMult);
+                addInt("stop", ot.stopCmd);
+                addInt("opt", ot.optFlags);
+                if (ot.optFlags) extra += fmt::format(R"(,"optv":{})", ot.optValues);
                 if (o.ringSpawnOnly) extra += ",\"rso\":true";
-                addFloat("grav", o.gravityValue);
+                addFloat("grav", ot.gravityValue);
                 addInt("ord", o.ord);
-                addInt("cam", o.camFlags);
-                if (!o.remapPairs.empty()) {
+                addInt("cam", ot.camFlags);
+                if (auto it = w.exportRemaps.find(static_cast<size_t>(&o - w.objs.data()));
+                    it != w.exportRemaps.end() && !it->second.empty()) {
                     extra += ",\"remap\":[";
-                    for (size_t k = 0; k < o.remapPairs.size(); ++k) {
-                        extra += fmt::format("{}{}", k ? "," : "", o.remapPairs[k]);
+                    for (size_t k = 0; k < it->second.size(); ++k) {
+                        extra += fmt::format("{}{}", k ? "," : "", it->second[k]);
                     }
                     extra += "]";
                 }
-                addInt("rgm", o.rgMove);
-                addInt("rgg", o.rgGround);
-                addInt("rgf", o.rgFlags);
-                addInt("rgc", o.rgChannel);
-                addFloat("rgx", o.rgModX);
-                addFloat("rgy", o.rgModY);
+                addInt("rgm", ot.rgMove);
+                addInt("rgg", ot.rgGround);
+                addInt("rgf", ot.rgFlags);
+                addInt("rgc", ot.rgChannel);
+                addFloat("rgx", ot.rgModX);
+                addFloat("rgy", ot.rgModY);
             }
             if (auto const* ext = w.extOf(o)) extra += fmt::format(R"(,"kv":"{}")", sim::formatExtProps(*ext));
             if (o.id == sim::ObjId::Text) {
@@ -817,31 +819,31 @@ namespace ap {
                 }
             }
             if (o.tflags) extra += fmt::format(R"(,"tf":{})", o.tflags);
-            if (o.collectPoints) extra += fmt::format(R"(,"cpts":{})", o.collectPoints);
+            if (ot.collectPoints) extra += fmt::format(R"(,"cpts":{})", ot.collectPoints);
             if (o.animOnTrigger) extra += R"(,"aot":true)";
-            if (o.linkedGroup) extra += fmt::format(R"(,"lnk":{})", o.linkedGroup);
+            if (ot.linkedGroup) extra += fmt::format(R"(,"lnk":{})", ot.linkedGroup);
             if (o.moveOpt) extra += R"(,"mopt":true)";
             if (o.posOffX != 0.f || o.posOffY != 0.f) {
                 extra += fmt::format(R"(,"po":[{},{}])", f32(o.posOffX), f32(o.posOffY));
             }
             if (o.sws != 0.f || o.shs != 0.f) extra += fmt::format(R"(,"sws":{},"shs":{})", f32(o.sws), f32(o.shs));
-            if (o.tpOrange || o.tpGravity || o.tpYellow || o.id == sim::ObjId::TeleportTrigger || o.tpSaveOffset ||
+            if (ot.tpOrange || ot.tpGravity || o.tpYellow || o.id == sim::ObjId::TeleportTrigger || o.tpSaveOffset ||
                 o.tpIgnoreX || o.tpIgnoreY || o.tpStaticForce || o.tpRedirectDash || o.tpRedirectForce ||
                 o.tpSnapGround || o.tpEase || o.tpInstantCam)
                 extra += fmt::format(
                         R"(,"tp":{},"tpy":{},"tpyellow":{},"tpgrav":{},"tpsave":{},"tpix":{},"tpiy":{},"tpsf":{})"
                         R"(,"tpsfv":{},"tpsfa":{},"tprd":{},"tprf":{},"tpsg":{},"tprfm":{},"tprfmin":{})"
                         R"(,"tprfmax":{},"tpease":{},"tpic":{})",
-                        o.tpOrange, f32(o.tpYOffset), o.tpYellow, o.tpGravity, o.tpSaveOffset, o.tpIgnoreX, o.tpIgnoreY,
-                        o.tpStaticForce, f32(o.tpStaticForceV), o.tpStaticForceAdd, o.tpRedirectDash, o.tpRedirectForce,
-                        o.tpSnapGround, f32(o.tpRedirectMod), f32(o.tpRedirectMin), f32(o.tpRedirectMax), o.tpEase,
+                        ot.tpOrange, f32(ot.tpYOffset), o.tpYellow, ot.tpGravity, o.tpSaveOffset, o.tpIgnoreX, o.tpIgnoreY,
+                        o.tpStaticForce, f32(ot.tpStaticForceV), o.tpStaticForceAdd, o.tpRedirectDash, o.tpRedirectForce,
+                        o.tpSnapGround, f32(ot.tpRedirectMod), f32(ot.tpRedirectMin), f32(ot.tpRedirectMax), o.tpEase,
                         o.tpInstantCam);
             if (o.id == sim::ObjId::ForceBlock || o.id == sim::ObjId::ForceCircle)
-                extra += fmt::format(R"(,"fb":[{},{},{},{},{},{}])", f32(o.force), f32(o.forceMin), f32(o.forceMax), o.forceRelative ? 1 : 0, o.forceRange ? 1 : 0, o.forceKey);
-            if (o.dashSpeed != 0.f || o.maxDuration != 0.f)
+                extra += fmt::format(R"(,"fb":[{},{},{},{},{},{}])", f32(ot.force), f32(ot.forceMin), f32(ot.forceMax), o.forceRelative ? 1 : 0, o.forceRange ? 1 : 0, ot.forceKey);
+            if (ot.dashSpeed != 0.f || ot.maxDuration != 0.f)
                 extra +=
                         fmt::format(R"(,"dashSpeed":{},"endBoost":{},"maxDur":{},"allowCollide":{},"stopSlide":{})",
-                                    f32(o.dashSpeed), f32(o.endBoost), f32(o.maxDuration), o.allowCollide, o.stopSlide);
+                                    f32(ot.dashSpeed), f32(ot.endBoost), f32(ot.maxDuration), o.allowCollide, o.stopSlide);
             extra += fmt::format(R"(,"sp":[{},{}])", f32(o.startX), f32(o.startY));
             if (size_t const index = static_cast<size_t>(&o - w.objs.data());
                 o.areaRi >= 0 && index < w.areaTarget.size() && w.areaTarget[index])
@@ -850,7 +852,8 @@ namespace ap {
             if (o.hasStartRS)
                 extra += fmt::format(R"(,"srs":[{},{},{},{}])", f32(o.startRotX), f32(o.startRotY), f32(o.startScaleX), f32(o.startScaleY));
             std::string groups;
-            for (size_t i = 0; i < o.groups.size(); ++i) groups += fmt::format("{}{}", i ? "," : "", o.groups[i]);
+            auto const oGrps = w.groupsOf(o);
+            for (size_t i = 0; i < oGrps.size(); ++i) groups += fmt::format("{}{}", i ? "," : "", oGrps[i]);
             std::string obb;
             if (o.hasObb) {
                 obb = ",\"obb\":[";

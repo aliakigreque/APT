@@ -195,11 +195,39 @@ namespace ap::sim {
         World const* world = nullptr;
 
         FlatMap<int, ObjState> objState;
+        mutable uint64_t objStateHashVal = 0;
+        mutable bool objStateHashValid = false;
         std::shared_ptr<FlatMap<int, ObjState> const> objCold;
         float objColdX = -1e30f;
         int objColdShadow = 0;
         ObjState const* osFind(int index) const;
         ObjState& osMut(int index);
+
+        // O(1) cached order-independent hash of objState matching search_maps.cpp.
+        uint64_t objStateHash() const noexcept {
+            if (!objStateHashValid) {
+                uint64_t h = 0;
+                for (auto const& e : objState.items) {
+                    ObjState const& s = e.second;
+                    uint64_t const bits = static_cast<uint64_t>(s.activated ? 1u : 0u) |
+                                          static_cast<uint64_t>(s.activatedByPlayer1 ? 2u : 0u) |
+                                          static_cast<uint64_t>(s.activatedByPlayer2 ? 4u : 0u) |
+                                          static_cast<uint64_t>(s.destroyed ? 8u : 0u);
+                    uint64_t const key = (world && e.first >= 0 && static_cast<size_t>(e.first) < world->hotObjs.size())
+                                                 ? static_cast<uint64_t>(static_cast<uint32_t>(world->hotObjs[static_cast<size_t>(e.first)].uid))
+                                                 : (world && e.first >= 0 && static_cast<size_t>(e.first) < world->objs.size())
+                                                           ? static_cast<uint64_t>(static_cast<uint32_t>(world->objs[static_cast<size_t>(e.first)].uid))
+                                                           : static_cast<uint64_t>(static_cast<uint32_t>(e.first));
+                    h ^= (key | (bits << 32)) * 0x9e3779b97f4a7c15ull;
+                }
+                objStateHashVal = h;
+                objStateHashValid = true;
+            }
+            return objStateHashVal;
+        }
+
+        // O(1) incremental order-independent hash of triggeredIDs matching search_maps.cpp.
+        uint64_t triggeredIDsHash() const noexcept { return triggeredIDs.hash(); }
 
         // number of objects with a state
         size_t osSize() const {
@@ -298,7 +326,7 @@ namespace ap::sim {
         bool unlinkDualGravity = false;
         bool hasModeGround = false;
         float portalY = 0;
-        FlatSet<std::pair<int, int>> triggeredIDs;
+        PairFlatSet triggeredIDs;
         bool isPracticeMode = false;
         bool isEditor = false;
         bool twoPlayerMode = false;
@@ -379,6 +407,7 @@ namespace ap::sim {
         bool died = false;
         int killerUid = 0;
         int deadPlayer = 0;
+        int attempts = 0;
         bool completed = false;
 
         // object by index
@@ -391,6 +420,160 @@ namespace ap::sim {
         }
 
         void reset();
+
+        Game() = default;
+        Game(Game&&) noexcept = default;
+        Game& operator=(Game&&) noexcept = default;
+        Game(Game const& o) { copyFrom(o); }
+        Game& operator=(Game const& o) {
+            if (this != &o) copyFrom(o);
+            return *this;
+        }
+
+        // Slim copy: skips inactive p2, cam, trig payloads and empty containers.
+        void copyFrom(Game const& src) {
+            world = src.world;
+            if (!src.objState.items.empty()) {
+                objState = src.objState;
+                objStateHashVal = src.objStateHashVal;
+                objStateHashValid = src.objStateHashValid;
+            } else {
+                if (!objState.items.empty()) objState.clear();
+                objStateHashVal = 0;
+                objStateHashValid = true;
+            }
+            if (objCold.get() != src.objCold.get()) objCold = src.objCold;
+            objColdX = src.objColdX;
+            objColdShadow = src.objColdShadow;
+
+            p1 = src.p1;
+            bool const wasDual = isDualMode;
+            isDualMode = src.isDualMode;
+            if (src.isDualMode || wasDual) {
+                p2 = src.p2;
+            } else {
+                // Only persistent config/pre-dual fields can be written or read while !isDualMode.
+                p2.gravityMod = src.p2.gravityMod;
+                p2.decreaseBoostSlide = src.p2.decreaseBoostSlide;
+                p2.fixGravityBug = src.p2.fixGravityBug;
+                p2.fixRobotJump = src.p2.fixRobotJump;
+                p2.enable22Changes = src.p2.enable22Changes;
+                p2.enableImpulseFix = src.p2.enableImpulseFix;
+                p2.disablePlayerSqueeze = src.p2.disablePlayerSqueeze;
+                p2.ignoreDamage = src.p2.ignoreDamage;
+                p2.reverseSync = src.p2.reverseSync;
+                p2.isPlatformer = src.p2.isPlatformer;
+                p2.touchedPad = src.p2.touchedPad;
+                p2.isGoingLeft = src.p2.isGoingLeft;
+                p2.isHidden = src.p2.isHidden;
+                p2.isSecondPlayer = src.p2.isSecondPlayer;
+                p2.uniqueID = src.p2.uniqueID;
+                p2.unkA99 = src.p2.unkA99;
+                p2.x = src.p2.x;
+                p2.y = src.p2.y;
+                p2.rotation = src.p2.rotation;
+            }
+
+            p2Origin = src.p2Origin;
+            isFreeMode = src.isFreeMode;
+            timeWarp = src.timeWarp;
+            cameraZoom = src.cameraZoom;
+            targetCameraZoom = src.targetCameraZoom;
+            mirrorOn = src.mirrorOn;
+            mirrorBack = src.mirrorBack;
+            mirrorT = src.mirrorT;
+            mirrorDir = src.mirrorDir;
+            camKey = src.camKey;
+            tickGap = src.tickGap;
+            obbGap = src.obbGap;
+            rotAmb = src.rotAmb;
+            hazGap = src.hazGap;
+            levelTime = src.levelTime;
+            p2Btn = src.p2Btn;
+            p1Btn = src.p1Btn;
+            dualTouchTrigger = src.dualTouchTrigger;
+            itemChanges = src.itemChanges;
+            time2 = src.time2;
+            commandIndex = src.commandIndex;
+            ringPrevCI = src.ringPrevCI;
+            rng = src.rng;
+            tpRng = src.tpRng;
+            rngSeed = src.rngSeed;
+            currentProgress = src.currentProgress;
+            parkedSpeed = src.parkedSpeed;
+            parkedSpeedNoEffects = src.parkedSpeedNoEffects;
+            lastMaxPortalY = src.lastMaxPortalY;
+            maxGameplayY = src.maxGameplayY;
+            enable22Changes = src.enable22Changes;
+            fixGravityBug = src.fixGravityBug;
+            ignoreDamage = src.ignoreDamage;
+            spikeOn = src.spikeOn;
+            spikeVerified = src.spikeVerified;
+            spikeX = src.spikeX;
+            spikeY = src.spikeY;
+            timingMargin = src.timingMargin;
+            noclip = src.noclip;
+            playerDied = src.playerDied;
+            startX = src.startX;
+            startY = src.startY;
+            disableCameraGridSnap = src.disableCameraGridSnap;
+            lastActivatedPortal1 = src.lastActivatedPortal1;
+            lastActivatedPortal2 = src.lastActivatedPortal2;
+            unlinkDualGravity = src.unlinkDualGravity;
+            hasModeGround = src.hasModeGround;
+            portalY = src.portalY;
+
+            if (!src.triggeredIDs.items.empty()) {
+                triggeredIDs = src.triggeredIDs;
+            } else if (!triggeredIDs.items.empty()) {
+                triggeredIDs.clear();
+            }
+
+            isPracticeMode = src.isPracticeMode;
+            isEditor = src.isEditor;
+            twoPlayerMode = src.twoPlayerMode;
+            circleOption = src.circleOption;
+            currentChannel = src.currentChannel;
+            reversedChannels = src.reversedChannels;
+            rotOv = src.rotOv;
+            rotOvN = src.rotOvN;
+            isPlatformer = src.isPlatformer;
+            lastModeHeight = src.lastModeHeight;
+            portalCenterY = src.portalCenterY;
+            cameraOffsetY = src.cameraOffsetY;
+            staticCamera = src.staticCamera;
+            lastPortalMode = src.lastPortalMode;
+            tick = src.tick;
+            tlTick = src.tlTick;
+            halfTicks = src.halfTicks;
+            isBetweenSteps = src.isBetweenSteps;
+            splitHalf = src.splitHalf;
+            preDone = src.preDone;
+
+            if (!src.activatedObjectIDs.items.empty()) {
+                activatedObjectIDs = src.activatedObjectIDs;
+            } else if (!activatedObjectIDs.items.empty()) {
+                activatedObjectIDs.clear();
+            }
+
+            trig.copyFrom(src.trig);
+            if (src.cam.on) {
+                cam = src.cam;
+            } else if (cam.on) {
+                cam = src.cam;
+            } else {
+                cam.on = false;
+                cam.easing = src.cam.easing;
+                cam.padding = src.cam.padding;
+            }
+
+            startLoading = src.startLoading;
+            died = src.died;
+            killerUid = src.killerUid;
+            deadPlayer = src.deadPlayer;
+            attempts = src.attempts;
+            completed = src.completed;
+        }
     };
 
     // hot table first, then the cold one
@@ -405,6 +588,7 @@ namespace ap::sim {
 
     // always writes to the hot table
     inline ObjState& Game::osMut(int index) {
+        objStateHashValid = false;
         if (ObjState* s = objState.find(index)) return *s;
         if (objCold) {
             Obj const& o = world->objs[static_cast<size_t>(index)];

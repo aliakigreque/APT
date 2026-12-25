@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <chrono>
 #include <cmath>
@@ -34,7 +35,7 @@ namespace ap::sim::search_impl {
         int32_t y;
         int32_t v;
         uint32_t flags;
-        uint32_t extra;
+        uint64_t extra;
         // true if both search keys are equal
         bool operator==(Key const& other) const {
             return x == other.x && y == other.y && v == other.v && flags == other.flags && extra == other.extra;
@@ -73,36 +74,44 @@ namespace ap::sim::search_impl {
             m_count = 0;
         }
 
-        // finds the key or inserts it with value, returns (value pointer, was already there)
-        std::pair<V*, bool> findOrInsert(Key const& k, V value) {
+        // finds (key, trigH) or inserts it with value, returns (value pointer, was already there)
+        std::pair<V*, bool> findOrInsert(Key const& k, uint32_t trigH, uint64_t hash, V value) {
             if ((m_count + 1) * 2 > m_slots.size()) grow();
             size_t const mask = m_slots.size() - 1;
-            size_t i = KeyHash{}(k)&mask;
+            size_t i = static_cast<size_t>(hash) & mask;
             for (;;) {
                 Slot& s = m_slots[i];
                 if (s.gen != m_gen) {
                     s.gen = m_gen;
                     s.key = k;
+                    s.hash = hash;
                     s.value = value;
+                    s.trigH = trigH;
                     ++m_count;
                     return {&s.value, false};
                 }
-                if (s.key == k) return {&s.value, true};
+                if (s.hash == hash && s.trigH == trigH && s.key == k) return {&s.value, true};
                 i = (i + 1) & mask;
             }
+        }
+
+        std::pair<V*, bool> findOrInsert(Key const& k, V value) {
+            return findOrInsert(k, 0u, static_cast<uint64_t>(KeyHash{}(k)), value);
         }
 
     private:
         struct Slot {
             Key key;
+            uint64_t hash = 0;
             V value;
+            uint32_t trigH = 0;
             uint32_t gen = 0;
         };
         std::vector<Slot> m_slots = std::vector<Slot>(1024);
         uint32_t m_gen = 1;
         size_t m_count = 0;
 
-        // doubles the size and puts back the current keys
+        // doubles the size and puts back the current keys without re-hashing
         void grow() {
             std::vector<Slot> old = std::move(m_slots);
             m_slots.assign(old.size() * 2, Slot{});
@@ -110,7 +119,7 @@ namespace ap::sim::search_impl {
             size_t const mask = m_slots.size() - 1;
             for (auto const& e : old) {
                 if (e.gen != m_gen) continue;
-                size_t i = KeyHash{}(e.key) & mask;
+                size_t i = static_cast<size_t>(e.hash) & mask;
                 while (m_slots[i].gen == m_gen) i = (i + 1) & mask;
                 m_slots[i] = e;
                 ++m_count;
@@ -314,42 +323,84 @@ namespace ap::sim::search_impl {
             return !(o.rect.w > 3000.f || o.rect.h > 3000.f);
         }
 
-        // height bins used by the objects of a moved cell at their current position, cached per tick
+        // height bins used by the objects of a moved cell at their current position, cached per tick in a flat slab
         uint64_t const* dynBits(Game const& g, std::vector<int> const& cellObjs) const {
             struct E {
                 void const* lst;
                 uint64_t mv;
                 uint64_t dv;
-                std::vector<uint64_t> bits;
             };
-            static thread_local std::vector<E> cache;
+            struct Slot {
+                uint64_t h;
+                uint32_t idx;
+                uint32_t gen;
+            };
+            static thread_local std::vector<E> entries;
+            static thread_local std::vector<uint64_t> flatBits;
+            static thread_local std::vector<Slot> table(1024);
+            static thread_local uint32_t gen = 1;
             static thread_local int cacheTick = -1;
+            static thread_local int cacheWords = 0;
             static thread_local WKey cacheWorld;
-            if (cacheTick != g.tick || cacheWorld != g.world || cache.size() > 4096) {
-                cache.clear();
+            if (cacheTick != g.tick || cacheWorld != g.world || cacheWords != nWords || entries.size() >= 4096) {
+                entries.clear();
+                ++gen;
+                if (gen == 0) {
+                    for (auto& s : table) s.gen = 0;
+                    gen = 1;
+                }
                 cacheTick = g.tick;
                 cacheWorld = g.world;
+                cacheWords = nWords;
             }
             uint64_t const motionVer = g.trig.r().M().ver;
             uint64_t const dynVer = g.trig.d ? g.trig.rd().ver : 0;
-            for (auto const& e : cache) {
-                if (e.lst == &cellObjs && e.mv == motionVer && e.dv == dynVer) return e.bits.data();
+            uint64_t const ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&cellObjs));
+            uint64_t const h = KeyHash::splitmix(ptr ^ KeyHash::splitmix(motionVer ^ (dynVer * 0x9e3779b97f4a7c15ull)));
+            if ((entries.size() + 1) * 2 > table.size()) {
+                std::vector<Slot> old = std::move(table);
+                table.assign(old.size() * 2, Slot{});
+                size_t const mask = table.size() - 1;
+                for (auto const& s : old) {
+                    if (s.gen != gen) continue;
+                    size_t j = static_cast<size_t>(s.h) & mask;
+                    while (table[j].gen == gen) j = (j + 1) & mask;
+                    table[j] = s;
+                }
             }
-            E e{&cellObjs, motionVer, dynVer, std::vector<uint64_t>(static_cast<size_t>(nWords), 0ull)};
+            size_t const mask = table.size() - 1;
+            size_t pos = static_cast<size_t>(h) & mask;
+            for (;;) {
+                Slot const& s = table[pos];
+                if (s.gen != gen) break;
+                if (s.h == h) {
+                    E const& e = entries[s.idx];
+                    if (e.lst == &cellObjs && e.mv == motionVer && e.dv == dynVer)
+                        return flatBits.data() + static_cast<size_t>(s.idx) * static_cast<size_t>(nWords);
+                }
+                pos = (pos + 1) & mask;
+            }
+            uint32_t const idx = static_cast<uint32_t>(entries.size());
+            size_t const off = static_cast<size_t>(idx) * static_cast<size_t>(nWords);
+            size_t const need = off + static_cast<size_t>(nWords);
+            if (flatBits.size() < need) flatBits.resize(std::max(need, flatBits.size() * 2));
+            uint64_t* bits = flatBits.data() + off;
+            std::memset(bits, 0, static_cast<size_t>(nWords) * sizeof(uint64_t));
             World const& w = *g.world;
-            for (int idx : cellObjs) {
-                if (idx < 0 || static_cast<size_t>(idx) >= game.size() || !game[static_cast<size_t>(idx)]) continue;
-                Obj const& o = w.objs[static_cast<size_t>(idx)];
+            for (int objIdx : cellObjs) {
+                if (objIdx < 0 || static_cast<size_t>(objIdx) >= game.size() || !game[static_cast<size_t>(objIdx)]) continue;
+                Obj const& o = w.objs[static_cast<size_t>(objIdx)];
                 double x;
                 double y;
-                trigSharedPos(g, idx, x, y);
+                trigSharedPos(g, objIdx, x, y);
                 float const dy = static_cast<float>(y - o.posY);
                 int const b0 = std::clamp(binOf(o.rect.y + dy), 0, nBins - 1);
                 int const b1 = std::clamp(binOf(o.rect.maxY() + dy), 0, nBins - 1);
-                setRange(e.bits.data(), b0, b1);
+                setRange(bits, b0, b1);
             }
-            cache.push_back(std::move(e));
-            return cache.back().bits.data();
+            entries.push_back(E{&cellObjs, motionVer, dynVer});
+            table[pos] = Slot{h, idx, gen};
+            return bits;
         }
 
         // gameplay object in the box x +- rx, y +- ry ? 0 no, 1 yes, 2 no and the stretch has no geometry at all
@@ -387,7 +438,7 @@ namespace ap::sim::search_impl {
                         float const cellY = static_cast<float>(it->first - World::cellKey(c, 0)) * 100.f;
                         if (cellY + 300.f < y - ry || cellY - 200.f > y + ry) continue;
                     }
-                    if (anyRange(dynBits(g, *it->second.v), b0, b1)) {
+                    if (anyRange(dynBits(g, it->second.v->v), b0, b1)) {
                         return 1;
                     }
                 }
@@ -411,7 +462,7 @@ namespace ap::sim::search_impl {
                 auto it = overrides.lower(World::cellKey(c0, 0));
                 for (; it != overrides.items.end() && it->first < World::cellKey(c1 + 1, 0); ++it)
                     if (it->second.v)
-                        for (int idx : *it->second.v)
+                        for (int idx : it->second.v->v)
                             if (idx >= 0 && static_cast<size_t>(idx) < w.objs.size() &&
                                 isGeometry(w.objs[static_cast<size_t>(idx)]))
                                 return false;
@@ -437,12 +488,47 @@ namespace ap::sim::search_impl {
 
     struct StructureMap {
         float x0 = 0;
-        std::vector<std::vector<std::pair<float, float>>> cols;
+        size_t numCols = 0;
+        std::vector<uint32_t> colOff;
+        std::vector<std::pair<float, float>> colData;
+        std::vector<float> colMinSec;
+        std::vector<float> colMaxFirst;
+        std::vector<uint32_t> triOff;
+        std::vector<std::pair<float, float>> triData;
+        std::vector<float> triMaxSec;
+        std::vector<uint8_t> triAllTwoLayers;
+        std::vector<float> intentLo;
+        std::vector<float> intentHi;
+        std::vector<uint8_t> intentFromGuide;
 
         // true if the structure map has no column
-        bool empty() const { return cols.empty(); }
+        bool empty() const { return numCols == 0; }
 
-        // fills the map from the level geometry
+        void buildIntent(World const& w);
+
+        // Penalty when player 1 escapes the intended corridor envelope (0 when inside or unconstrained).
+        int intentPenalty(Player const& p) const {
+            if (intentLo.empty() || numCols == 0 || p.isSideways) return 0;
+            long const c = static_cast<long>(std::floor((p.x - x0) / 30.f));
+            if (c < 0 || c >= static_cast<long>(numCols)) return 0;
+            size_t const cu = static_cast<size_t>(c);
+            float const lo = intentLo[cu];
+            float const hi = intentHi[cu];
+            if (!(lo <= hi)) return 0;
+            bool const fly = p.isShip || p.isBird || p.isDart || p.isSwing;
+            float const margin = fly ? 90.f : 120.f;
+            bool const sep = separated(p.x, p.y, lo, hi);
+            float excess = 0.f;
+            if (p.y > hi + margin)
+                excess = p.y - (hi + margin);
+            else if (p.y < lo - margin)
+                excess = (lo - margin) - p.y;
+            if (!sep && excess <= 0.f) return 0;
+            int const dist = static_cast<int>(std::min(200.f, excess / 15.f));
+            return (sep ? 18 : 10) + dist;
+        }
+
+        // fills the map from the level geometry, flattening columns and pre-sorting 3-column escaped windows
         void build(World const& w) {
             float minX = 1e30f;
             float maxX = -1e30f;
@@ -467,27 +553,108 @@ namespace ap::sim::search_impl {
             if (!(minX < maxX) || maxX - minX > 3.0e6f) return;
             x0 = std::floor(minX / 30.f) * 30.f;
             size_t const n = static_cast<size_t>((maxX - x0) / 30.f) + 2;
-            cols.assign(n, {});
+            numCols = n;
+            std::vector<uint32_t> counts(n, 0);
             for (auto const& o : w.objs) {
                 if (!geo(o)) continue;
                 size_t const firstCol = static_cast<size_t>(std::max(0.f, (o.rect.x - x0) / 30.f));
                 size_t const lastCol =
                         std::min(n - 1, static_cast<size_t>(std::max(0.f, (o.rect.x + o.rect.w - x0) / 30.f)));
-                for (size_t c = firstCol; c <= lastCol; ++c) cols[c].emplace_back(o.rect.y, o.rect.y + o.rect.h);
+                for (size_t c = firstCol; c <= lastCol; ++c) ++counts[c];
             }
-            for (auto& v : cols) {
-                std::sort(v.begin(), v.end());
-                v.erase(std::unique(v.begin(), v.end()), v.end());
+            colOff.assign(n + 1, 0);
+            for (size_t c = 0; c < n; ++c) colOff[c + 1] = colOff[c] + counts[c];
+            std::vector<std::pair<float, float>> raw(colOff[n]);
+            std::vector<uint32_t> cursor = colOff;
+            for (auto const& o : w.objs) {
+                if (!geo(o)) continue;
+                size_t const firstCol = static_cast<size_t>(std::max(0.f, (o.rect.x - x0) / 30.f));
+                size_t const lastCol =
+                        std::min(n - 1, static_cast<size_t>(std::max(0.f, (o.rect.x + o.rect.w - x0) / 30.f)));
+                std::pair<float, float> const iv{o.rect.y, o.rect.y + o.rect.h};
+                for (size_t c = firstCol; c <= lastCol; ++c) raw[cursor[c]++] = iv;
+            }
+            // Sort & unique each column, compact into colData.
+            colData.clear();
+            colData.reserve(raw.size());
+            colMinSec.assign(n, 1e30f);
+            colMaxFirst.assign(n, -1e30f);
+            std::vector<uint32_t> newOff(n + 1, 0);
+            for (size_t c = 0; c < n; ++c) {
+                auto b = raw.begin() + colOff[c];
+                auto e = raw.begin() + colOff[c + 1];
+                std::sort(b, e);
+                e = std::unique(b, e);
+                float mnS = 1e30f;
+                float mxF = -1e30f;
+                for (auto it = b; it != e; ++it) {
+                    if (it->second < mnS) mnS = it->second;
+                    if (it->first > mxF) mxF = it->first;
+                    colData.push_back(*it);
+                }
+                colMinSec[c] = mnS;
+                colMaxFirst[c] = mxF;
+                newOff[c + 1] = static_cast<uint32_t>(colData.size());
+            }
+            colOff.swap(newOff);
+            // Build pre-sorted, deduplicated 3-column windows for zero-alloc O(1)/O(log K) escaped().
+            size_t totalTri = 0;
+            for (size_t c = 1; c + 1 < n; ++c) totalTri += (colOff[c + 2] - colOff[c - 1]);
+            triOff.clear();
+            triData.clear();
+            triMaxSec.clear();
+            triAllTwoLayers.clear();
+            if (totalTri <= 8000000u) {
+                triOff.assign(n + 1, 0);
+                triMaxSec.assign(n, -1e30f);
+                triAllTwoLayers.assign(n, 0);
+                triData.reserve(totalTri);
+                std::vector<std::pair<float, float>> tmp12;
+                std::vector<std::pair<float, float>> tmp123;
+                for (size_t c = 1; c + 1 < n; ++c) {
+                    triOff[c] = static_cast<uint32_t>(triData.size());
+                    auto const b0 = colData.begin() + colOff[c - 1];
+                    auto const e0 = colData.begin() + colOff[c];
+                    auto const b1 = e0;
+                    auto const e1 = colData.begin() + colOff[c + 1];
+                    auto const b2 = e1;
+                    auto const e2 = colData.begin() + colOff[c + 2];
+                    if (b0 == e2) continue;
+                    tmp12.clear();
+                    std::merge(b0, e0, b1, e1, std::back_inserter(tmp12));
+                    tmp123.clear();
+                    std::merge(tmp12.begin(), tmp12.end(), b2, e2, std::back_inserter(tmp123));
+                    tmp123.erase(std::unique(tmp123.begin(), tmp123.end()), tmp123.end());
+                    int nl = 0;
+                    float top = -1e30f;
+                    float mxSec = -1e30f;
+                    for (auto const& iv : tmp123) {
+                        if (iv.second > mxSec) mxSec = iv.second;
+                        if (nl == 0 || iv.first > top + 60.f) {
+                            ++nl;
+                            top = iv.second;
+                        } else if (iv.second > top) {
+                            top = iv.second;
+                        }
+                        triData.push_back(iv);
+                    }
+                    triMaxSec[c] = mxSec;
+                    triAllTwoLayers[c] = nl >= 2 ? 1 : 0;
+                }
+                if (n > 0) triOff[n] = static_cast<uint32_t>(triData.size());
+                if (n > 1) triOff[n - 1] = static_cast<uint32_t>(triData.size());
             }
         }
 
         // returns true if geometry separates height y from [lo, hi] in the column of x (another floor)
         bool separated(float x, float y, float lo, float hi) const {
             long const c = static_cast<long>(std::floor((x - x0) / 30.f));
-            if (c < 0 || c >= static_cast<long>(cols.size())) return false;
-            for (auto const& e : cols[static_cast<size_t>(c)]) {
-                if (y > hi && e.first >= hi && e.second <= y - 15.f) return true;
-                if (y < lo && e.second <= lo && e.first >= y + 15.f) return true;
+            if (c < 0 || c >= static_cast<long>(numCols)) return false;
+            size_t const cu = static_cast<size_t>(c);
+            for (uint32_t i = colOff[cu], e = colOff[cu + 1]; i < e; ++i) {
+                auto const& iv = colData[i];
+                if (y > hi && iv.first >= hi && iv.second <= y - 15.f) return true;
+                if (y < lo && iv.second <= lo && iv.first >= y + 15.f) return true;
             }
             return false;
         }
@@ -497,44 +664,121 @@ namespace ap::sim::search_impl {
             float lo = -1e30f;
             float hi = 1e30f;
             long const c = static_cast<long>(std::floor((x - x0) / 30.f));
-            if (c < 0 || c >= static_cast<long>(cols.size())) return {lo, hi};
-            for (auto const& e : cols[static_cast<size_t>(c)]) {
-                if (e.second <= y + 1.f)
-                    lo = std::max(lo, e.second);
-                else if (e.first >= y - 1.f)
-                    hi = std::min(hi, e.first);
+            if (c < 0 || c >= static_cast<long>(numCols)) return {lo, hi};
+            size_t const cu = static_cast<size_t>(c);
+            for (uint32_t i = colOff[cu], e = colOff[cu + 1]; i < e; ++i) {
+                auto const& iv = colData[i];
+                if (iv.second <= y + 1.f)
+                    lo = std::max(lo, iv.second);
+                else if (iv.first >= y - 1.f)
+                    hi = std::min(hi, iv.first);
             }
             return {lo, hi};
         }
 
-        // 1 on the roof of the structure, 2 under its bottom, 0 inside (or nothing around)
+        // true if any geometry interval in columns [x, x + ahead] overlaps vertical band [yLo, yHi]
+        bool anyAhead(float x, float ahead, float yLo, float yHi) const {
+            long const c0 = std::max<long>(0, static_cast<long>(std::floor((x - x0) / 30.f)));
+            long const c1 = std::min<long>(static_cast<long>(numCols) - 1,
+                                           static_cast<long>(std::floor((x + ahead - x0) / 30.f)));
+            if (c0 > c1 || numCols == 0) return false;
+            for (long c = c0; c <= c1; ++c) {
+                size_t const cu = static_cast<size_t>(c);
+                for (uint32_t i = colOff[cu], e = colOff[cu + 1]; i < e; ++i) {
+                    auto const& iv = colData[i];
+                    if (iv.second > yLo && iv.first < yHi) return true;
+                }
+            }
+            return false;
+        }
+
+        // true if supporting floor is missing directly below [x, x + ahead] (a pit/drop ahead)
+        bool dropAhead(float x, float ahead, float groundY, float footY) const {
+            if (footY <= groundY + 1.f) return false;
+            long const c0 = std::max<long>(0, static_cast<long>(std::floor((x - x0) / 30.f)));
+            long const c1 = std::min<long>(static_cast<long>(numCols) - 1,
+                                           static_cast<long>(std::floor((x + ahead - x0) / 30.f)));
+            if (c0 > c1 || numCols == 0) return true;
+            for (long c = c0; c <= c1; ++c) {
+                size_t const cu = static_cast<size_t>(c);
+                bool supported = false;
+                for (uint32_t i = colOff[cu], e = colOff[cu + 1]; i < e; ++i) {
+                    auto const& iv = colData[i];
+                    if (iv.second >= footY - 2.f && iv.second <= footY + 2.f) {
+                        supported = true;
+                        break;
+                    }
+                }
+                if (!supported) return true;
+            }
+            return false;
+        }
+
+        // 1 on the roof of the structure, 2 under its bottom, 0 inside (or nothing around); zero-alloc O(1)/O(log K)
         int escaped(float x, float y, float groundY) const {
             long const c = static_cast<long>(std::floor((x - x0) / 30.f));
-            if (c < 1 || c + 1 >= static_cast<long>(cols.size())) return 0;
-            static thread_local std::vector<std::pair<float, float>> intervals;
-            intervals.clear();
-            for (long k = c - 1; k <= c + 1; ++k)
-                intervals.insert(intervals.end(), cols[static_cast<size_t>(k)].begin(), cols[static_cast<size_t>(k)].end());
-            if (intervals.empty()) return 0;
-            bool above = false;
-            bool below = false;
-            for (auto const& e : intervals) {
-                if (e.first > y + 15.f) above = true;
-                if (e.second < y - 15.f) below = true;
-            }
+            if (c < 1 || c + 1 >= static_cast<long>(numCols)) return 0;
+            size_t const cu = static_cast<size_t>(c);
+            bool const above = std::max({colMaxFirst[cu - 1], colMaxFirst[cu], colMaxFirst[cu + 1]}) > y + 15.f;
+            bool const below = std::min({colMinSec[cu - 1], colMinSec[cu], colMinSec[cu + 1]}) < y - 15.f;
             if (above == below) return 0;
-            std::sort(intervals.begin(), intervals.end());
             int numLayers = 0;
-            float top = -1e30f;
-            for (auto const& e : intervals) {
-                bool const side = above ? e.first > y + 15.f : e.second < y - 15.f;
-                if (!side) continue;
-                if (numLayers == 0 || e.first > top + 60.f) {
-                    ++numLayers;
-                    top = e.second;
-                } else
-                    top = std::max(top, e.second);
-                if (numLayers >= 2) break;
+            if (!triOff.empty()) {
+                auto const* begin = triData.data() + triOff[cu];
+                auto const* end = triData.data() + triOff[cu + 1];
+                if (begin == end) return 0;
+                if (above) {
+                    float const thresh = y + 15.f;
+                    if (begin->first > thresh) {
+                        numLayers = triAllTwoLayers[cu] ? 2 : 1;
+                    } else {
+                        auto it = std::upper_bound(begin, end, thresh, [](float val, auto const& e) { return val < e.first; });
+                        float top = -1e30f;
+                        for (; it != end; ++it) {
+                            if (numLayers == 0 || it->first > top + 60.f) {
+                                ++numLayers;
+                                top = it->second;
+                            } else if (it->second > top) {
+                                top = it->second;
+                            }
+                            if (numLayers >= 2) break;
+                        }
+                    }
+                } else {
+                    float const thresh = y - 15.f;
+                    if (triMaxSec[cu] < thresh) {
+                        numLayers = triAllTwoLayers[cu] ? 2 : 1;
+                    } else {
+                        float top = -1e30f;
+                        for (auto it = begin; it != end; ++it) {
+                            if (!(it->second < thresh)) continue;
+                            if (numLayers == 0 || it->first > top + 60.f) {
+                                ++numLayers;
+                                top = it->second;
+                            } else if (it->second > top) {
+                                top = it->second;
+                            }
+                            if (numLayers >= 2) break;
+                        }
+                    }
+                }
+            } else {
+                static thread_local std::vector<std::pair<float, float>> intervals;
+                intervals.clear();
+                intervals.insert(intervals.end(), colData.begin() + colOff[cu - 1], colData.begin() + colOff[cu + 2]);
+                std::sort(intervals.begin(), intervals.end());
+                float top = -1e30f;
+                for (auto const& e : intervals) {
+                    bool const side = above ? e.first > y + 15.f : e.second < y - 15.f;
+                    if (!side) continue;
+                    if (numLayers == 0 || e.first > top + 60.f) {
+                        ++numLayers;
+                        top = e.second;
+                    } else {
+                        top = std::max(top, e.second);
+                    }
+                    if (numLayers >= 2) break;
+                }
             }
             if (numLayers < 2) return 0;
             if (below) return 1;
@@ -577,18 +821,51 @@ namespace ap::sim::search_impl {
 
     // lowest x of an end trigger that fires by position, infinity if none
     inline float endActivationX(World const& w) {
-        std::unordered_map<int, std::vector<int>> spawners;
+        std::unordered_map<int, std::vector<int>> activators;
+        auto addTarget = [&](int group, int idx) {
+            if (group > 0) activators[group].push_back(idx);
+        };
         for (size_t i = 0; i < w.objs.size(); ++i) {
             Obj const& o = w.objs[i];
-            if (o.cls == 1 && o.id == ObjId::SpawnTrigger && o.targetGroup > 0)
-                spawners[o.targetGroup].push_back(static_cast<int>(i));
+            if (o.cls != 1) continue;
+            switch (o.id) {
+            case ObjId::SpawnTrigger:
+            case 1595: // Touch
+            case ObjId::EventTrigger:
+            case ObjId::CountTrigger:
+            case ObjId::InstantCountTrigger:
+            case ObjId::TimeEventTrigger:
+            case ObjId::CollisionTrigger:
+                addTarget(w.trigOf(o).targetGroup, static_cast<int>(i));
+                break;
+            case ObjId::ItemCompareTrigger:
+            case ObjId::InstantCollisionTrigger:
+            case ObjId::RandomTrigger:
+                addTarget(w.trigOf(o).targetGroup, static_cast<int>(i));
+                addTarget(w.trigOf(o).centerGroup, static_cast<int>(i));
+                break;
+            case 3607: // Sequence
+                if (ExtProps const* ex = w.extOf(o))
+                    if (std::vector<double> const* list = ex->list(435))
+                        for (size_t k = 0; k + 1 < list->size(); k += 2)
+                            addTarget(static_cast<int>((*list)[k]), static_cast<int>(i));
+                break;
+            case ObjId::AdvancedRandomTrigger:
+                if (ExtProps const* ex = w.extOf(o))
+                    if (std::vector<double> const* list = ex->list(152))
+                        for (size_t k = 0; k + 1 < list->size(); k += 2)
+                            addTarget(static_cast<int>((*list)[k]), static_cast<int>(i));
+                break;
+            default:
+                break;
+            }
         }
         float best = std::numeric_limits<float>::infinity();
         for (size_t i = 0; i < w.objs.size(); ++i) {
             if (!(w.objs[i].cls == 1 && w.objs[i].id == ObjId::EndTrigger)) continue;
             std::vector<int> frontier{static_cast<int>(i)};
             std::vector<int> seen;
-            for (int depth = 0; depth < 6 && !frontier.empty(); ++depth) {
+            for (int depth = 0; depth < 8 && !frontier.empty(); ++depth) {
                 std::vector<int> next;
                 for (int k : frontier) {
                     if (std::find(seen.begin(), seen.end(), k) != seen.end()) continue;
@@ -599,9 +876,9 @@ namespace ap::sim::search_impl {
                         continue;
                     }
                     if (o.spawnTriggered)
-                        for (short group : o.groups) {
-                            auto it = spawners.find(group);
-                            if (it != spawners.end()) next.insert(next.end(), it->second.begin(), it->second.end());
+                        for (short group : w.groupsOf(o)) {
+                            auto it = activators.find(group);
+                            if (it != activators.end()) next.insert(next.end(), it->second.begin(), it->second.end());
                         }
                 }
                 frontier.swap(next);
@@ -617,7 +894,7 @@ namespace ap::sim::search_impl {
         bool any = false;
         bool coneMiss = false;
         for (auto const& a : cues.attract) {
-            float const ahead = a.x - p.x;
+            float const ahead = p.isGoingLeft ? (p.x - a.x) : (a.x - p.x);
             if (!(ahead > 0.f && ahead < kAttractAhead)) continue;
             float const dy = p.y < a.yLo ? a.yLo - p.y : (p.y > a.yHi ? p.y - a.yHi : 0.f);
             if (dy <= kAttractTol + (a.cone ? ahead * kAttractCone : 0.f)) return 0;
@@ -652,6 +929,8 @@ namespace ap::sim::search_impl {
     }
 
     int lateSpeedCost(Game const& g, float prevX, Cues const& cues, SearchOptions const& opt);
+
+    int antiSecretBypassCost(Game const& g, float prevX, Cues const& cues, SearchOptions const& opt);
 
     char modeCharOf(Player const& p);
 
@@ -743,8 +1022,8 @@ namespace ap::sim::search_impl {
         float yLo[4];
         float yHi[4];
     };
-    inline std::mutex g_missRectMx;
-    inline std::vector<MissRect> g_missRects;
+    // Per-worker sink for dynamic portal misses during expand(), eliminating the global mutex.
+    inline thread_local std::vector<MissRect>* g_missRectOut = nullptr;
 
     int missedPortalsCost(Game const& g, float prevX, Cues const& cues, SearchOptions const& opt, int& speedMisses, bool outside = false);
 
@@ -905,25 +1184,56 @@ namespace ap::sim::search_impl {
         }
     };
 
-    struct Arena {
-        std::deque<Game> slots;
+    // Contiguous block-allocated slab pool per worker; preserves Game sub-buffer capacities on reuse.
+    // Releases pinned trigger/cold snapshot refs on return so dead slots never bloat RAM.
+    struct alignas(64) Arena {
+        static constexpr size_t kFirstBlock = 64;
+        static constexpr size_t kMaxBlock = 256;
+        struct Block {
+            std::unique_ptr<Game[]> data;
+            size_t cap = 0;
+        };
+        std::vector<Block> blocks;
+        Game* curPtr = nullptr;
+        Game* curEnd = nullptr;
+        size_t nextBlockCap = kFirstBlock;
         std::vector<Game*> freeList;
         std::vector<std::vector<Game*>> incoming;
+        std::vector<std::vector<Game*>> deferred;
 
-        // gives a free slot, or a new one
+        static void clearRefs(Game* g) noexcept {
+            g->objCold.reset();
+            g->trig.h.reset();
+            g->trig.d.reset();
+            g->trig.areaOffP.reset();
+            g->trig.areaYBits.reset();
+            g->trig.pv.reset();
+        }
+
+        // gives a free slot, or bump-allocates from the current contiguous slab block
         Game* alloc() {
             if (!freeList.empty()) {
                 Game* g = freeList.back();
                 freeList.pop_back();
                 return g;
             }
-            slots.emplace_back();
-            return &slots.back();
+            if (curPtr == curEnd) {
+                size_t const cap = nextBlockCap;
+                nextBlockCap = std::min(kMaxBlock, nextBlockCap * 2);
+                auto mem = std::make_unique<Game[]>(cap);
+                curPtr = mem.get();
+                curEnd = curPtr + cap;
+                blocks.push_back(Block{std::move(mem), cap});
+            }
+            return curPtr++;
         }
 
         // gives a game state back to the arena
         void release(Game* g) {
-            if (g) freeList.push_back(g);
+            if (g) {
+                clearRefs(g);
+                freeList.push_back(g);
+            }
         }
 
         // slot given back by another worker, collected later
@@ -931,12 +1241,41 @@ namespace ap::sim::search_impl {
             if (g) incoming[static_cast<size_t>(worker)].push_back(g);
         }
 
+        // defers returning a parent/swapped slot until backOff() finishes reading live[i]->g
+        void releaseDeferred(int worker, Game* g) {
+            if (g) deferred[static_cast<size_t>(worker)].push_back(g);
+        }
+
         // moves the slots given back by other workers into the free list
         void collect() {
             for (auto& v : incoming) {
+                if (v.empty()) continue;
+                for (Game* g : v) clearRefs(g);
                 freeList.insert(freeList.end(), v.begin(), v.end());
                 v.clear();
             }
+        }
+
+        // releases deferred slots (safe once live[] from the finished layer is no longer read)
+        void flushDeferred() {
+            for (auto& v : deferred) {
+                if (v.empty()) continue;
+                for (Game* g : v) clearRefs(g);
+                freeList.insert(freeList.end(), v.begin(), v.end());
+                v.clear();
+            }
+        }
+    };
+
+    struct alignas(64) PaddedCursor {
+        std::atomic<size_t> v{0};
+        PaddedCursor() = default;
+        PaddedCursor(PaddedCursor const&) = delete;
+        PaddedCursor& operator=(PaddedCursor const&) = delete;
+        PaddedCursor(PaddedCursor&& o) noexcept : v(o.v.load(std::memory_order_relaxed)) {}
+        PaddedCursor& operator=(PaddedCursor&& o) noexcept {
+            v.store(o.v.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            return *this;
         }
     };
 
@@ -964,15 +1303,22 @@ namespace ap::sim::search_impl {
         int backTick0 = 0;
         int lastPress = -1000000;
         int lastRelease = -1000000;
+        int lastPress2 = -1000000;
+        int lastRelease2 = -1000000;
         bool ringSincePress = false;
+        bool ringSincePress2 = false;
         Key key{};
-        uint32_t cls = 0;
+        uint64_t keyHash = 0;
+        uint64_t mergeHash = 0;
+        uint64_t trigSig = 0;
+        uint64_t cls = 0;
         uint32_t lin0 = 0;
         uint32_t lin1 = 0;
         bool dead = false;
         bool kept = false;
         uint8_t dbgHold = 0;
         bool trigHOk = false;
+        bool trigSigOk = false;
         uint32_t trigH = 0;
         int sameNext = -1;
         Node* sameNextP = nullptr;
@@ -991,7 +1337,7 @@ namespace ap::sim::search_impl {
 
     // returns true if touching this trigger changes something for the path (not a decoration only toggle or move)
     inline bool touchMatters(World const& w, Obj const& o) {
-        int const group = o.targetGroup;
+        int const group = w.trigOf(o).targetGroup;
         switch (o.id) {
         case 1049:
             return group > 0 && group < static_cast<int>(w.groupObjs.size()) && !w.groupObjs[static_cast<size_t>(group)].empty();
@@ -1028,12 +1374,21 @@ namespace ap::sim::search_impl {
         void build(World const& world) {
             if (w == &world) return;
             w = &world;
-            byTarget.assign(10000, {});
+            int maxTarget = std::max(9999, world.maxGroup);
+            for (Obj const& o : world.objs) {
+                if (o.cls == 1 || o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) {
+                    ObjTrig const& ot = world.trigOf(o);
+                    if (ot.targetGroup > maxTarget) maxTarget = ot.targetGroup;
+                    if (ot.centerGroup > maxTarget) maxTarget = ot.centerGroup;
+                }
+            }
+            byTarget.assign(static_cast<size_t>(maxTarget) + 2, {});
             for (size_t i = 0; i < world.objs.size(); ++i) {
                 Obj const& o = world.objs[i];
-                if ((o.cls == 1 || o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) && o.targetGroup > 0 &&
-                    o.targetGroup < 10000)
-                    byTarget[static_cast<size_t>(o.targetGroup)].push_back(static_cast<int>(i));
+                int const tg = world.trigOf(o).targetGroup;
+                if ((o.cls == 1 || o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) && tg > 0 &&
+                    static_cast<size_t>(tg) < byTarget.size())
+                    byTarget[static_cast<size_t>(tg)].push_back(static_cast<int>(i));
             }
         }
     };
@@ -1049,7 +1404,7 @@ namespace ap::sim::search_impl {
     };
 
     // returns true if the object can turn on its target group
-    inline bool causeActivates(Obj const& a) {
+    inline bool causeActivates(World const& w, Obj const& a) {
         switch (a.id) {
         case 1049:
         case 1611:
@@ -1059,14 +1414,14 @@ namespace ap::sim::search_impl {
         case 3643:
             return !a.ringSpawnOnly && a.tf(Obj::TF_ActivateGroup);
         case 1595:
-            return a.touchToggleMode != 2;
+            return w.trigOf(a).touchToggleMode != 2;
         default:
             return false;
         }
     }
 
     // returns true if the object can turn off its target group
-    inline bool causeDeactivates(Obj const& a) {
+    inline bool causeDeactivates(World const& w, Obj const& a) {
         switch (a.id) {
         case 1049:
         case 1611:
@@ -1076,15 +1431,15 @@ namespace ap::sim::search_impl {
         case 3643:
             return !a.ringSpawnOnly && !a.tf(Obj::TF_ActivateGroup);
         case 1595:
-            return a.touchToggleMode != 1;
+            return w.trigOf(a).touchToggleMode != 1;
         default:
             return false;
         }
     }
 
     // returns true if the object can start the triggers of its target group
-    inline bool causeSpawns(Obj const& a) {
-        return a.id == ObjId::SpawnTrigger || ((a.id == ObjId::ToggleOrb || a.id == ObjId::ToggleBlock) && a.ringSpawnOnly) || causeActivates(a);
+    inline bool causeSpawns(World const& w, Obj const& a) {
+        return a.id == ObjId::SpawnTrigger || ((a.id == ObjId::ToggleOrb || a.id == ObjId::ToggleBlock) && a.ringSpawnOnly) || causeActivates(w, a);
     }
 
     struct CauseWalk {
@@ -1112,7 +1467,7 @@ namespace ap::sim::search_impl {
         void avoidOrbsEnabling(int group) {
             for (int a : ix.byTarget[static_cast<size_t>(group)]) {
                 Obj const& o = w.objs[static_cast<size_t>(a)];
-                if ((o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) && o.x < fx && causeActivates(o) &&
+                if ((o.id == ObjId::ToggleOrb || o.id == ObjId::ToggleBlock) && o.x < fx && causeActivates(w, o) &&
                     std::find(out.avoid.begin(), out.avoid.end(), a) == out.avoid.end())
                     out.avoid.push_back(a);
             }
@@ -1122,24 +1477,24 @@ namespace ap::sim::search_impl {
         void block(int trigger, int depth) {
             if (depth > 5 || !visit(trigger)) return;
             Obj const& o = w.objs[static_cast<size_t>(trigger)];
-            for (short group : o.groups) {
+            for (short group : w.groupsOf(o)) {
                 if (group <= 0) continue;
                 avoidOrbsEnabling(group);
                 if (!trigGroupOn(bg, group)) continue;
                 std::vector<int> take;
                 for (int a : ix.byTarget[static_cast<size_t>(group)]) {
                     Obj const& t = w.objs[static_cast<size_t>(a)];
-                    if ((t.id == ObjId::ToggleOrb || t.id == ObjId::ToggleBlock) && t.x < fx && causeDeactivates(t))
+                    if ((t.id == ObjId::ToggleOrb || t.id == ObjId::ToggleBlock) && t.x < fx && causeDeactivates(w, t))
                         take.push_back(a);
                 }
                 if (!take.empty()) out.take.push_back(CauseTake{group, std::move(take)});
             }
             if (o.spawnTriggered)
-                for (short group : o.groups) {
+                for (short group : w.groupsOf(o)) {
                     if (group <= 0) continue;
                     for (int s : ix.byTarget[static_cast<size_t>(group)]) {
                         Obj const& t = w.objs[static_cast<size_t>(s)];
-                        if (!causeSpawns(t)) continue;
+                        if (!causeSpawns(w, t)) continue;
                         if (t.id == ObjId::ToggleOrb || t.id == ObjId::ToggleBlock) {
                             if (std::find(out.avoid.begin(), out.avoid.end(), s) == out.avoid.end() && t.x < fx)
                                 out.avoid.push_back(s);
@@ -1154,22 +1509,22 @@ namespace ap::sim::search_impl {
             if (depth > 5 || !visit(trigger)) return;
             Obj const& o = w.objs[static_cast<size_t>(trigger)];
             if (o.spawnTriggered) {
-                for (short group : o.groups) {
+                for (short group : w.groupsOf(o)) {
                     if (group <= 0) continue;
                     for (int s : ix.byTarget[static_cast<size_t>(group)]) {
                         Obj const& a = w.objs[static_cast<size_t>(s)];
-                        if (!causeSpawns(a) || a.id == ObjId::ToggleOrb || a.id == ObjId::ToggleBlock) continue;
+                        if (!causeSpawns(w, a) || a.id == ObjId::ToggleOrb || a.id == ObjId::ToggleBlock) continue;
                         if (!fired(s)) whyNot(s, depth + 1);
                     }
                 }
                 return;
             }
             if (o.touchTriggered || !passed(o) || fired(trigger)) return;
-            for (short group : o.groups) {
+            for (short group : w.groupsOf(o)) {
                 if (group <= 0 || trigGroupOn(bg, group)) continue;
                 for (int a : ix.byTarget[static_cast<size_t>(group)]) {
                     Obj const& d = w.objs[static_cast<size_t>(a)];
-                    if (d.id == ObjId::ToggleOrb || d.id == ObjId::ToggleBlock || !causeDeactivates(d)) continue;
+                    if (d.id == ObjId::ToggleOrb || d.id == ObjId::ToggleBlock || !causeDeactivates(w, d)) continue;
                     block(a, depth + 1);
                 }
             }
@@ -1205,6 +1560,7 @@ namespace ap::sim::search_impl {
     };
     
     std::vector<ItemTarget> itemTargetsFor(World const& w, Game const& bg, CauseIndex& ix, std::vector<short> const& killerGroups, float fx);
+    bool findUpstreamCauseX(World const& w, Game const& bg, CauseIndex& ix, std::vector<short> const& killerGroups, float fx, float& outMinX, int& outCauseUid);
 
     // returns the item targets that are not met, or that are met but have a trigger that should not have fired
     void compareTargets(World const& w, Game const& bg, CauseIndex& ix, std::vector<short> const& killerGroups, float fx, std::vector<ItemTarget>& out);
@@ -1228,6 +1584,68 @@ namespace ap::sim::search_impl {
         return trigDynEqual(*dynA, *dynB);
     }
 
+    // quantized trigger diversity signature for pruneLayer, reusing cached H.offHash and memoized by H.hashValue
+    inline uint64_t computeTrigSig(Game const& g) {
+        if (!g.trig.on || !g.trig.h) return uint64_t{0};
+        TrigHeavy const& H = g.trig.r();
+        if (!H.hashValid.load(std::memory_order_acquire) || !H.offHashValid.load(std::memory_order_acquire))
+            (void)trigHeavyHash(H);
+        struct SigEntry {
+            uint64_t hval = 0;
+            uint64_t sig = 0;
+            bool valid = false;
+        };
+        static thread_local std::array<SigEntry, 256> cache{};
+        uint64_t const hval = H.hashValue;
+        SigEntry& slot = cache[static_cast<size_t>(hval ^ (hval >> 32)) & 255u];
+        if (slot.valid && slot.hval == hval) return slot.sig;
+        auto mix = [](uint64_t h, uint64_t v) {
+            h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+            h *= 0xff51afd7ed558ccdull;
+            return h;
+        };
+        uint64_t sig = 0x6c62272e07bb0142ull ^ H.offHash;
+        if (!H.items.items.empty() || !H.counts.empty() || !H.timers.empty() || !H.seqs.items.empty() || !H.spawnQueue.empty()) {
+            for (auto const& kv : H.items.items) {
+                sig = mix(sig, static_cast<uint64_t>(static_cast<uint32_t>(kv.first)));
+                sig = mix(sig, static_cast<uint64_t>(static_cast<uint32_t>(kv.second)));
+            }
+            for (CountAction const& ca : H.counts) {
+                uint64_t const packed =
+                        (static_cast<uint64_t>(static_cast<uint32_t>(ca.item)) << 32) ^
+                        (static_cast<uint64_t>(static_cast<uint32_t>(ca.target)) << 8) ^
+                        static_cast<uint64_t>(ca.stopped ? 1u : 0u) ^
+                        static_cast<uint64_t>(ca.paused ? 2u : 0u) ^
+                        (static_cast<uint64_t>(static_cast<uint32_t>(ca.prev)) << 2);
+                sig = mix(sig, packed);
+            }
+            for (TimerItem const& tm : H.timers) {
+                int64_t const tq = static_cast<int64_t>(std::floor(tm.time * 20.0));
+                uint64_t const packed =
+                        (static_cast<uint64_t>(static_cast<uint32_t>(tm.id)) << 32) ^
+                        static_cast<uint64_t>(tq) ^
+                        (tm.running ? (1ull << 62) : 0ull) ^
+                        (tm.disabled ? (1ull << 63) : 0ull);
+                sig = mix(sig, packed);
+            }
+            for (auto const& sq : H.seqs.items) {
+                sig = mix(sig, static_cast<uint64_t>(sq.first));
+                sig = mix(sig, static_cast<uint64_t>(static_cast<uint32_t>(sq.second.count)));
+            }
+            for (SpawnAction const& sp : H.spawnQueue) {
+                if (sp.finished) continue;
+                int64_t const rem = static_cast<int64_t>(std::floor((sp.delay - sp.elapsed) * 20.0));
+                uint64_t const packed =
+                        (static_cast<uint64_t>(static_cast<uint32_t>(sp.group)) << 32) ^
+                        static_cast<uint64_t>(rem) ^
+                        (sp.paused ? (1ull << 63) : 0ull);
+                sig = mix(sig, packed);
+            }
+        }
+        slot = SigEntry{hval, sig, true};
+        return sig;
+    }
+
     inline bool g_debtFirst = true;
 
     // returns true if a is better than b (debt, cost, fragility, then a stable tie break)
@@ -1245,17 +1663,51 @@ namespace ap::sim::search_impl {
         return a.action < b.action;
     }
 
-    // class of a state for the beam quotas: mode, gravity, size, dual, y/10, x/60, y velocity
-    inline uint32_t classOfState(Key const& k, Game const& g) {
+    // class of a state for the beam quotas (64-bit, non-overlapping bitfields):
+    // mode/ud(0..7), mini(8), dual(9), hold(10), goingLeft(11), speedIdx(12..14),
+    // y/10(15..24), x/60(25..34), vy/2(35..39), sideways(40), p2 summary(41..63)
+    inline uint64_t classOfState(Key const& k, Game const& g) {
         uint32_t const flags = k.flags;
         float const vAxis = g.p1.isSideways ? g.p1.x : g.p1.y;
         float const fAxis = g.p1.isSideways ? g.p1.y : g.p1.x;
-        uint32_t const yBits =
-                static_cast<uint32_t>(std::max(0, static_cast<int>(std::floor(vAxis / 10.f)) + 64)) & 0x3ffu;
-        uint32_t const xBits = static_cast<uint32_t>(std::max(0, static_cast<int>(std::floor(fAxis / 60.f)))) & 0x3ffu;
-        uint32_t const vBits =
-                static_cast<uint32_t>(std::clamp(static_cast<int>(std::floor(g.p1.yVelocity / 2.0)) + 16, 0, 31));
-        return (flags & 0xffu) | (((flags >> 16) & 1u) << 8) | (((flags >> 21) & 1u) << 9) | (yBits << 10) | (xBits << 20) | ((vBits & 31u) << 27);
+        uint64_t const yBits =
+                static_cast<uint64_t>(std::max(0, static_cast<int>(std::floor(vAxis / 10.f)) + 64) & 0x3ff);
+        uint64_t const xBits =
+                static_cast<uint64_t>(std::max(0, static_cast<int>(std::floor(fAxis / 60.f))) & 0x3ff);
+        uint64_t const vBits =
+                static_cast<uint64_t>(std::clamp(static_cast<int>(std::floor(g.p1.yVelocity / 2.0)) + 16, 0, 31));
+        uint64_t cls = static_cast<uint64_t>(flags & 0xffu) |
+                       (static_cast<uint64_t>((flags >> 16) & 1u) << 8) |
+                       (static_cast<uint64_t>((flags >> 21) & 1u) << 9) |
+                       (static_cast<uint64_t>((flags >> 17) & 1u) << 10) |
+                       (static_cast<uint64_t>((flags >> 28) & 1u) << 11) |
+                       (static_cast<uint64_t>((flags >> 24) & 0x7u) << 12) |
+                       (yBits << 15) |
+                       (xBits << 25) |
+                       (vBits << 35) |
+                       (static_cast<uint64_t>((flags >> 27) & 1u) << 40);
+        if (g.isDualMode) {
+            Player const& p2 = g.p2;
+            uint64_t const p2Mode = p2.isShip     ? 1u
+                                  : p2.isBall   ? 2u
+                                  : p2.isBird   ? 3u
+                                  : p2.isDart   ? 4u
+                                  : p2.isRobot  ? 5u
+                                  : p2.isSpider ? 6u
+                                  : p2.isSwing  ? 7u
+                                                : 0u;
+            uint64_t const p2Sum = p2Mode |
+                                   (static_cast<uint64_t>(p2.isUpsideDown ? 1u : 0u) << 3) |
+                                   (static_cast<uint64_t>(p2.holdingJump ? 1u : 0u) << 4) |
+                                   (static_cast<uint64_t>(p2.isGoingLeft ? 1u : 0u) << 5) |
+                                   (static_cast<uint64_t>(p2.isDead ? 1u : 0u) << 6);
+            uint64_t const p2Y =
+                    static_cast<uint64_t>(std::clamp(static_cast<int>(std::floor(p2.y / 30.f)) + 64, 0, 255));
+            uint64_t const p2Dx =
+                    static_cast<uint64_t>(std::clamp(static_cast<int>(std::lround((p2.x - g.p1.x) / 30.f)) + 128, 0, 255));
+            cls |= (p2Sum << 41) | (p2Y << 48) | (p2Dx << 56);
+        }
+        return cls;
     }
 
     class CountTable {
@@ -1271,10 +1723,10 @@ namespace ap::sim::search_impl {
         }
 
         // counter of k, inserted at 0 if missing
-        int& operator[](uint32_t k) {
+        int& operator[](uint64_t k) {
             if ((m_count + 1) * 2 > m_slots.size()) grow();
             size_t const mask = m_slots.size() - 1;
-            size_t i = static_cast<size_t>(KeyHash::splitmix(k)) & mask;
+            size_t i = slotOf(k);
             for (;;) {
                 Slot& s = m_slots[i];
                 if (s.gen != m_gen) {
@@ -1289,26 +1741,51 @@ namespace ap::sim::search_impl {
             }
         }
 
+        // true if k is already in the table
+        bool contains(uint64_t k) const {
+            size_t const mask = m_slots.size() - 1;
+            size_t i = slotOf(k);
+            for (;;) {
+                Slot const& s = m_slots[i];
+                if (s.gen != m_gen) return false;
+                if (s.key == k) return true;
+                i = (i + 1) & mask;
+            }
+        }
+
         // number of keys in the table
         size_t size() const { return m_count; }
 
     private:
         struct Slot {
-            uint32_t key = 0;
+            uint64_t key = 0;
             int value = 0;
             uint32_t gen = 0;
         };
-        std::vector<Slot> m_slots = std::vector<Slot>(256);
+        std::vector<Slot> m_slots = std::vector<Slot>(1024);
+        int m_shift = 54;
         uint32_t m_gen = 1;
         size_t m_count = 0;
+
+        size_t slotOf(uint64_t k) const {
+            uint64_t const h = k ^ (k >> 32);
+            return static_cast<size_t>((h * 0x9e3779b97f4a7c15ull) >> m_shift);
+        }
 
         // doubles the size and puts back the current keys
         void grow() {
             std::vector<Slot> old = std::move(m_slots);
             m_slots.assign(old.size() * 2, Slot{});
+            --m_shift;
+            size_t const mask = m_slots.size() - 1;
             m_count = 0;
-            for (auto const& e : old)
-                if (e.gen == m_gen) (*this)[e.key] = e.value;
+            for (auto const& e : old) {
+                if (e.gen != m_gen) continue;
+                size_t i = slotOf(e.key);
+                while (m_slots[i].gen == m_gen) i = (i + 1) & mask;
+                m_slots[i] = e;
+                ++m_count;
+            }
         }
     };
 
@@ -1327,22 +1804,37 @@ namespace ap::sim::search_impl {
 #endif
     }
 
-    constexpr long kSpinUs = 2000;
+    constexpr long kSpinUs = 350;
 
+    // Spin-then-park lock-free atomic open-gate generation pool:
+    // - cache-line-isolated shared atomics eliminate false sharing
+    // - pause-count adaptive spin (no steady_clock in hot spin loop; short spin on SMT oversubscription)
+    // - per-worker condvars + parked bitmask avoid spurious wakeups
+    // - open-gate CAS lets late workers skip already-drained work-stealing layers cleanly
     class Pool {
     public:
         // starts the worker threads
         explicit Pool(int threads, std::function<void()> init = {})
             : m_T(std::max(1, threads)), m_init(std::move(init)), m_cvs(static_cast<size_t>(std::max(1, threads))) {
+            unsigned const hw = std::thread::hardware_concurrency();
+            int const targetUs = (hw >= 2 && static_cast<unsigned>(m_T) > hw / 2) ? 100 : 350;
+            constexpr uint32_t kProbe = 4096u;
+            auto const t0 = std::chrono::steady_clock::now();
+            for (uint32_t i = 0; i < kProbe; ++i) cpuRelax();
+            auto const ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count();
+            double const perIterNs = ns > 0 ? (static_cast<double>(ns) / static_cast<double>(kProbe)) : 20.0;
+            double const want = (static_cast<double>(targetUs) * 1000.0) / std::max(1.0, perIterNs);
+            m_spinIters = static_cast<uint32_t>(std::clamp(want, 512.0, 200000.0));
             for (int worker = 1; worker < m_T; ++worker) m_workers.emplace_back([this, worker] { loop(worker); });
         }
 
         // stops and joins all the workers
         ~Pool() {
+            m_quit.store(true, std::memory_order_seq_cst);
             {
                 std::lock_guard<std::mutex> lock(m_mx);
-                m_quit = true;
-                m_gen.fetch_add(1);
             }
             for (auto& cv : m_cvs) cv.notify_all();
             for (auto& t : m_workers) t.join();
@@ -1350,107 +1842,149 @@ namespace ap::sim::search_impl {
 
         double waitSeconds = 0;
         long slowWaits = 0;
-        long lateStarts = 0;
+        std::atomic<long> lateStarts{0};
 
-        // runs job(worker) on workers 0 to use - 1, the job must take its work by stealing chunks
-        void run(std::function<void(int)> const& job, int use) {
-            use = std::max(1, std::min(use, m_T));
+        // runs job(worker) on workers 0 to use - 1; callers MUST be work-stealing (late workers may skip after job(0) returns)
+        template <class F>
+        void run(F&& job, int use) {
+            use = std::max(1, std::min(use, std::min(m_T, 4095)));
             if (use == 1) {
                 job(0);
                 return;
             }
-            {
+            using Fn = std::remove_reference_t<F>;
+            m_ctx = const_cast<void*>(static_cast<void const*>(std::addressof(job)));
+            m_fn = [](void* ctx, int w) { (*static_cast<Fn*>(ctx))(w); };
+            uint64_t const nextGen = ++m_gen;
+            m_gate.store((nextGen << kGenShift) | kOpenBit | (static_cast<uint64_t>(use) << kUseShift),
+                         std::memory_order_seq_cst);
+            uint64_t const wakeAll = use >= 64 ? ~1ull : (((1ull << use) - 1ull) & ~1ull);
+            uint64_t const mask = m_parkedMask.load(std::memory_order_seq_cst) & wakeAll;
+            if (mask != 0) {
                 std::lock_guard<std::mutex> lock(m_mx);
-                m_job = &job;
-                m_use = use;
-                m_gen.fetch_add(1);
-                m_open = true;
+                if (use > 64) {
+                    for (int w = 1; w < use; ++w) m_cvs[static_cast<size_t>(w)].notify_one();
+                } else {
+                    uint64_t bits = mask;
+                    while (bits) {
+                        int const w = __builtin_ctzll(bits);
+                        m_cvs[static_cast<size_t>(w)].notify_one();
+                        bits &= bits - 1;
+                    }
+                }
             }
-            for (int worker = 1; worker < use; ++worker) m_cvs[static_cast<size_t>(worker)].notify_one();
             job(0);
-            auto const waitStart = std::chrono::steady_clock::now();
-            {
-                std::lock_guard<std::mutex> lock(m_mx);
-                m_open = false;
+            uint64_t const closed = m_gate.fetch_and(~kOpenBit, std::memory_order_acq_rel);
+            if ((closed & kActiveMask) != 0u) {
+                uint32_t const limit = m_spinIters;
+                for (uint32_t spin = 0; spin < limit; ++spin) {
+                    if ((m_gate.load(std::memory_order_acquire) & kActiveMask) == 0u) break;
+                    cpuRelax();
+                }
+                if ((m_gate.load(std::memory_order_acquire) & kActiveMask) != 0u) {
+                    auto const waitStart = std::chrono::steady_clock::now();
+                    ++slowWaits;
+                    m_mainWaiting.store(true, std::memory_order_seq_cst);
+                    if ((m_gate.load(std::memory_order_seq_cst) & kActiveMask) != 0u) {
+                        std::unique_lock<std::mutex> lock(m_mx);
+                        m_done.wait(lock, [this] { return (m_gate.load(std::memory_order_acquire) & kActiveMask) == 0u; });
+                    }
+                    m_mainWaiting.store(false, std::memory_order_relaxed);
+                    waitSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - waitStart).count();
+                }
             }
-            for (uint32_t spin = 0; m_active.load(std::memory_order_acquire) != 0; ++spin) {
-                cpuRelax();
-                if ((spin & 63u) == 63u &&
-                    std::chrono::steady_clock::now() - waitStart > std::chrono::microseconds(kSpinUs))
-                    break;
-            }
-            if (m_active.load(std::memory_order_acquire) != 0) {
-                ++slowWaits;
-                std::unique_lock<std::mutex> lock(m_mx);
-                m_done.wait(lock, [this] { return m_active.load(std::memory_order_acquire) == 0; });
-            }
-            waitSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - waitStart).count();
-            std::lock_guard<std::mutex> lock(m_mx);
-            m_job = nullptr;
+            m_fn = nullptr;
+            m_ctx = nullptr;
         }
 
         // runs the job on every worker
-        void run(std::function<void(int)> const& job) { run(job, m_T); }
+        template <class F>
+        void run(F&& job) { run(std::forward<F>(job), m_T); }
 
     private:
+        static constexpr uint64_t kActiveMask = 0xfffu;
+        static constexpr int kUseShift = 12;
+        static constexpr uint64_t kUseMask = 0xfffu;
+        static constexpr uint64_t kOpenBit = 1ull << 24;
+        static constexpr int kGenShift = 25;
+
         // worker loop, until the pool is destroyed
         void loop(int worker) {
             if (m_init) m_init();
             uint64_t seen = 0;
             bool spinNext = false;
+            uint64_t const myBit = worker < 64 ? (1ull << worker) : 0ull;
+            uint32_t const limit = m_spinIters;
             while (true) {
                 bool got = false;
                 if (spinNext) {
-                    auto const spinStart = std::chrono::steady_clock::now();
-                    for (uint32_t spin = 0;; ++spin) {
-                        if (m_gen.load(std::memory_order_acquire) != seen) {
+                    for (uint32_t spin = 0; spin < limit; ++spin) {
+                        if (m_quit.load(std::memory_order_acquire)) return;
+                        uint64_t const s = m_gate.load(std::memory_order_acquire);
+                        if ((s >> kGenShift) != seen) {
                             got = true;
                             break;
                         }
                         cpuRelax();
-                        if ((spin & 63u) == 63u &&
-                            std::chrono::steady_clock::now() - spinStart > std::chrono::microseconds(kSpinUs))
-                            break;
                     }
                 }
-                std::function<void(int)> const* job = nullptr;
-                {
+                if (!got) {
+                    lateStarts.fetch_add(1, std::memory_order_relaxed);
                     std::unique_lock<std::mutex> lock(m_mx);
-                    if (!got) {
-                        ++lateStarts;
-                        m_cvs[static_cast<size_t>(worker)].wait(lock, [&] {
-                            return m_quit || (m_gen.load(std::memory_order_acquire) != seen && worker < m_use);
-                        });
-                    }
-                    if (m_quit) return;
-                    uint64_t const gen = m_gen.load(std::memory_order_acquire);
-                    seen = gen;
-                    if (m_open && worker < m_use && m_job) {
-                        job = m_job;
-                        m_active.fetch_add(1, std::memory_order_acq_rel);
+                    if (myBit) m_parkedMask.fetch_or(myBit, std::memory_order_seq_cst);
+                    m_cvs[static_cast<size_t>(worker)].wait(lock, [&] {
+                        if (m_quit.load(std::memory_order_acquire)) return true;
+                        uint64_t const s = m_gate.load(std::memory_order_acquire);
+                        return (s >> kGenShift) != seen && (s & kOpenBit) != 0u &&
+                               worker < static_cast<int>((s >> kUseShift) & kUseMask);
+                    });
+                    if (myBit) m_parkedMask.fetch_and(~myBit, std::memory_order_relaxed);
+                }
+                if (m_quit.load(std::memory_order_acquire)) return;
+                uint64_t s = m_gate.load(std::memory_order_acquire);
+                bool claimed = false;
+                while ((s >> kGenShift) != seen && (s & kOpenBit) != 0u &&
+                       worker < static_cast<int>((s >> kUseShift) & kUseMask)) {
+                    if (m_gate.compare_exchange_weak(s, s + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        claimed = true;
+                        break;
                     }
                 }
-                spinNext = job != nullptr;
-                if (!job) continue;
-                (*job)(worker);
-                {
-                    std::lock_guard<std::mutex> lock(m_mx);
-                    if (m_active.fetch_sub(1, std::memory_order_acq_rel) == 1) m_done.notify_one();
+                uint64_t const gen = s >> kGenShift;
+                if (!claimed) {
+                    if (gen != seen) seen = gen;
+                    spinNext = false;
+                    continue;
                 }
+                seen = gen;
+                auto const fn = m_fn;
+                void* const ctx = m_ctx;
+                fn(ctx, worker);
+                uint64_t const prev = m_gate.fetch_sub(1, std::memory_order_acq_rel);
+                if ((prev & kActiveMask) == 1u && (prev & kOpenBit) == 0u) {
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    if (m_mainWaiting.load(std::memory_order_relaxed)) {
+                        std::lock_guard<std::mutex> lock(m_mx);
+                        m_done.notify_one();
+                    }
+                }
+                spinNext = true;
             }
         }
         int m_T;
+        uint32_t m_spinIters = 2048u;
         std::function<void()> m_init;
         std::vector<std::thread> m_workers;
         std::mutex m_mx;
         std::vector<std::condition_variable> m_cvs;
         std::condition_variable m_done;
-        std::function<void(int)> const* m_job = nullptr;
-        std::atomic<int> m_active{0};
-        std::atomic<uint64_t> m_gen{0};
-        int m_use = 1;
-        bool m_open = false;
-        bool m_quit = false;
+        alignas(64) void (*m_fn)(void*, int) = nullptr;
+        void* m_ctx = nullptr;
+        uint64_t m_gen = 0;
+        alignas(64) std::atomic<uint64_t> m_gate{0};
+        alignas(64) std::atomic<uint64_t> m_parkedMask{0};
+        alignas(64) std::atomic<bool> m_mainWaiting{false};
+        alignas(64) std::atomic<bool> m_quit{false};
     };
 
     struct SoftState {
@@ -1487,11 +2021,14 @@ namespace ap::sim::search_impl {
         bool anchor;
     };
 
-    constexpr Rung kLadder[] = {{240, 4, 0, 1, false},  {720, 4, 0, 2, true},   {720, 4, 0, 2, false},
-                                {240, 16, 0, 2, false}, {1440, 16, 0, 1, true}, {1440, 16, 0, 4, false},
-                                {240, 16, 1, 4, false}, {240, 16, 2, 4, false}, {2400, 16, 1, 1, false}};
+    // Rungs 0..4 stay at beam x4 (testing longer back, anchor, q/2, q/4, gap=1 cheaply before exploding to beam x16).
+    // gapDiv == 0 forces gap = 1 tick on deep backoff rungs while rung 0 (gapDiv == 1) strictly keeps opt.minPressGap
+    constexpr Rung kLadder[] = {{240, 4, 0, 1, false},   {720, 4, 0, 2, true},   {720, 4, 0, 2, false},
+                                {240, 4, 1, 0, false},   {240, 4, 2, 0, false},  {240, 16, 0, 2, false},
+                                {1440, 16, 0, 1, true},  {1440, 16, 0, 4, false},{2400, 16, 1, 0, false}};
 
     constexpr int kNLadder = static_cast<int>(sizeof(kLadder) / sizeof(kLadder[0]));
+    constexpr size_t kMaxItemTargets = 16;
 
     struct Tracker {
         bool on = false;
@@ -1566,6 +2103,22 @@ namespace ap::sim::search_impl {
             int count;
         };
         std::vector<ClickZone> clickZones;
+        bool hasClickCountGoal = false;
+        std::vector<int> watchCountItems;
+        struct MonoGoal {
+            int item = 0;
+            int targetCount = 0;
+            int hardMax = 0;
+            float startX = 0.f;
+            float endX = 0.f;
+            bool clickDriven = false;
+            bool exactEq = false;
+            bool fromWallPair = false;
+        };
+        std::vector<MonoGoal> monoGoals;
+        bool monoPruneOn = true;
+        int monoOvershootDeadEnds = 0;
+        static constexpr int kMonoOvershootKiller = -22;
         float itemRewardUntilX;
         struct PaceItem {
             int item;
@@ -1583,8 +2136,47 @@ namespace ap::sim::search_impl {
         float lastLiveX;
         int rootTick;
         static size_t commonPrefixLen(std::vector<uint8_t> const& a, std::vector<uint8_t> const& b);
+        double tps = 240.0;
+        double tpsScale = 1.0;
+        int scaleTicks(int t240) const {
+            if (tpsScale == 1.0) return t240;
+            return std::max(1, static_cast<int>(std::llround(static_cast<double>(t240) * tpsScale)));
+        }
+        int scaleTicks0(int t240) const {
+            if (tpsScale == 1.0) return t240;
+            return t240 <= 0 ? 0 : std::max(1, static_cast<int>(std::llround(static_cast<double>(t240) * tpsScale)));
+        }
+        std::array<Rung, kNLadder> scaledLadder{};
+        int fourSeconds = kFourSeconds;
+        int softRoom = kSoftRoom;
+        int cutsceneTicks = kCutsceneTicks;
+        int fixedAhead = kFixedAhead;
+        int ringGap = kRingGap;
+        int lineagePeriod = kLineagePeriod;
+        int revisitAge = kRevisitAge;
+        int decisionSettle = kDecisionSettle;
+        int stallTicks = kStallTicks;
+        int stallKeep = kStallKeep;
+        int choiceFresh = kChoiceFresh;
+        int freeOutKill = kFreeOutKill;
+        int liveRungLead = kLiveRungLead;
+        int learnedBack = 720;
+        int commitInterval = 240;
+        int commitLag = 2400;
+        int softInterval = 240;
+        int minLead = 480;
+        int minLeadLow = 48;
+        int leadResume = 1200;
+        int stuckKill = 960;
+        int awayKill = 120;
+        int escapeKill = 140;
+        int escapeGrace = 60;
+        int currentRung = 0;
+        int completedSettleStart = -1;
+        int completedBestDebt = (1 << 30);
         int beam;
         int widenedAtTick;
+        int basePressGap = 8;
         int gapNow;
         Rung const* ladder;
         int gapForRung(int rung);
@@ -1593,6 +2185,29 @@ namespace ap::sim::search_impl {
         int lastReducedTick;
         int noReduceUntil;
         std::vector<int> nominalSpots;
+        struct ScoutZone {
+            float x0 = 0.f;
+            float x1 = 0.f;
+            int minBeam = 0;
+        };
+        std::vector<ScoutZone> scoutZones;
+        int lastBeamEff = 0;
+        int scoutZoneFloor(float x) const {
+            int best = 0;
+            for (auto const& z : scoutZones)
+                if (x >= z.x0 && x <= z.x1 && z.minBeam > best) best = z.minBeam;
+            return best;
+        }
+        void raiseScoutZone(float x0, float x1, int minBeam) {
+            for (auto& z : scoutZones) {
+                if (x0 <= z.x1 && x1 >= z.x0 && z.minBeam == minBeam) {
+                    z.x0 = std::min(z.x0, x0);
+                    z.x1 = std::max(z.x1, x1);
+                    return;
+                }
+            }
+            if (scoutZones.size() < 256) scoutZones.push_back(ScoutZone{x0, x1, minBeam});
+        }
         std::vector<int> liveRetrySpots;
         bool dbgHoldTrack;
         std::vector<std::vector<int>> killersOf;
@@ -1723,8 +2338,11 @@ namespace ap::sim::search_impl {
         std::vector<DeadChoice> deadChoices;
         bool inDeadChoice(int idx) const;
         std::vector<std::pair<float, int>> choiceObjs;
+        std::vector<float> ringX;
+        std::vector<float> padX;
+        bool hasEventTrigger = false;
         static constexpr int kDeadChoiceKiller = -20;
-        static constexpr int kMaxDeadChoices = 8;
+        static constexpr int kMaxDeadChoices = 32;
         static constexpr int kChoiceTries = 8;
         Flow learnDeadChoice();
         struct AvoidTouch {
@@ -1755,6 +2373,7 @@ namespace ap::sim::search_impl {
         };
         std::vector<GroupGoal> groupGoals;
         std::vector<std::pair<float, float>> fineZones;
+        float tpsFineScale = 1.f;
         float qY;
         float qV;
         struct Passed {
@@ -1768,6 +2387,8 @@ namespace ap::sim::search_impl {
         float spotX;
         float holdX;
         int spotTick;
+        float passedNarrowX = -1e30f;
+        int retryBeamSaved = 0;
         static constexpr float kZoneGap = 2000.f;
         static constexpr float kZoneLen = 2000.f;
         float zoneX0;
@@ -1785,10 +2406,38 @@ namespace ap::sim::search_impl {
         void releaseUnkept(std::vector<std::vector<Node>>& buckets);
         std::vector<KeyTable<int>> localSeen;
         KeyTable<Node*> seen;
+        std::vector<std::vector<std::vector<Node*>>> shardLists;
+        std::vector<KeyTable<Node*>> shardSeen;
+        std::vector<std::vector<std::pair<uint64_t, Node*>>> shardSort;
+        bool mergeSorted = false;
+        int mergeShards = 1;
+        std::vector<std::vector<MissRect>> missRectsOf;
+        std::vector<MissRect> missRects;
         std::vector<std::pair<uint64_t, Node*>> sortBuf;
         std::vector<uint64_t> cellsBuf;
         int adaptWidenSeen;
         std::vector<std::pair<float, float>> noAdaptZones;
+        struct RolloutSpan {
+            int startTick = 0;
+            int endTick = 0;
+            float x0 = 0.f;
+            float x1 = 0.f;
+        };
+        std::vector<std::pair<float, float>> noRolloutZones;
+        std::deque<RolloutSpan> rolloutSpans;
+        int nextRolloutTick = 0;
+        int lastRolloutSoftTick = -1000000;
+        int highTpsStride = 1;
+        long rolloutRuns = 0;
+        long rolloutTicks = 0;
+        std::array<long, 8> rolloutRej{};
+        void markNoRolloutNear(int deadTick, float deadX);
+        Flow tryCorridorRollout();
+        int calmTicks = 0;
+        int lastDeathTick = -1000000;
+        int lastDebtRiseTick = -1000000;
+        int lastTotalDeaths = 0;
+        int lastTotalExpanded = 0;
         std::vector<double> busy;
         std::vector<long> nodesDone;
         double nodeCostUs;
@@ -1796,7 +2445,7 @@ namespace ap::sim::search_impl {
         long nodesPrev;
         std::vector<TrigLocalCtx> localCtx;
         std::vector<std::vector<size_t>> part;
-        std::vector<std::atomic<size_t>> partCursor;
+        std::vector<PaddedCursor> partCursor;
         std::atomic<long> simulated{0};
         long debtTickMark;
         std::vector<std::vector<std::pair<int32_t, uint8_t>>> history;
@@ -1841,8 +2490,46 @@ namespace ap::sim::search_impl {
             int from;
             int beam;
             int q;
+            int missBucket = -1;
         };
         std::vector<DebtTry> debtTried;
+        std::vector<int> acceptedDebtClusters;
+        std::vector<int> learnedDebtClusters;
+        struct JumpedCause {
+            int causeUid;
+            int deadXBucket;
+        };
+        std::vector<JumpedCause> jumpedCauses;
+        struct FailedCausalSig {
+            int deadXBucket;
+            int killerUid;
+            uint64_t choiceSig;
+            float deadX;
+            int fails;
+            bool off;
+        };
+        std::vector<FailedCausalSig> failedCausalSigs;
+        struct ExhaustedSpot {
+            int deadXBucket;
+            int killerUid;
+            int fullCapAttempts = 0;
+            int maxTickSeen = -1;
+            int lastDeadLearns = 0;
+            size_t lastLearnState = 0;
+            bool triedFine = false;
+            bool triedGap1 = false;
+            bool triedWide = false;
+            bool lowLayerWidth = true;
+            bool wideProbeQueued = false;
+            bool wideProbeDone = false;
+        };
+        std::vector<ExhaustedSpot> exhaustedSpots;
+        bool runWideProbeNow = false;
+        int wideProbeStartDebt = -1;
+        int lastRestartRoots = 0;
+        std::vector<uint64_t> triedRetries;
+        size_t triedRetriesSig = 0;
+        int peakLayerSinceRestart;
         int lastPopRestartTick;
         int lastLostSeen;
         CountTable classCount;
@@ -1850,10 +2537,12 @@ namespace ap::sim::search_impl {
         CountTable keyCount;
         CountTable coarseCount;
         std::vector<Node*> variantsBuf;
-        std::vector<float> divDist;
+        std::vector<uint8_t> pickMark;
+        std::vector<Node*> pickedList;
+        std::vector<Node*> restBuf;
         struct DivF {
-            float v;
-            float vy;
+            int32_t yq;
+            int32_t vyq;
             uint32_t mode;
         };
         std::vector<DivF> divF;
@@ -1891,6 +2580,8 @@ namespace ap::sim::search_impl {
             int const& nFrag;
             int const& nLastPress;
             int const& nLastRelease;
+            int const& nLastPress2;
+            int const& nLastRelease2;
             int const& nDebt;
             int const& nPdebt;
             int const& nOut;
@@ -1914,8 +2605,9 @@ namespace ap::sim::search_impl {
             bool const& persistWatch;
             int const& prevPersist;
             int const& prevTraps;
-            int (&itemV0)[4];
+            int (&itemV0)[kMaxItemTargets];
             int (&paceV0)[8];
+            int (&monoV0)[8];
             std::vector<int>& countV0;
             uint32_t& needMask;
             bool const& prevObbFragile;
@@ -1926,6 +2618,7 @@ namespace ap::sim::search_impl {
             RingList const& prevRings1;
             RingList& prevRings2;
             bool const& nRing;
+            bool const& nRing2;
             uint8_t (&acts)[4];
             int& nActs;
             bool const& segMode;
@@ -2101,6 +2794,9 @@ namespace ap::sim::search_impl {
         Game anchorGame;
         std::vector<uint8_t> anchorTail;
         int anchorTick;
+        int anchorDebt = 0;
+        int anchorPDebt = 0;
+        int anchorAway = -1;
         Span anchorSpan;
         // the layer died soon after some kills: lets the next try through the places of those kills (revisits, flying exits, escapes, away zones)
         void allowKilledZones();
@@ -2116,7 +2812,7 @@ namespace ap::sim::search_impl {
         Flow restartBeforeTrap();
         // when the killers are moved by count triggers whose count is not reached, learns those counters as goals
         Flow learnCounterGoals();
-        // learns the items whose triggers move the killers (up to 4) as targets for the next tries
+        // learns the items whose triggers move the killers (up to kMaxItemTargets) as targets for the next tries
         Flow learnItemTargets();
         // remembers the toggle orbs and blocks just behind the front that change the killers
         Flow learnRingGoals();
@@ -2129,6 +2825,12 @@ namespace ap::sim::search_impl {
         // goes back before x and restarts the search
         Flow restartBeforeX(float minX);
         std::vector<int> optionalOrbs;
+        // checks whether the current dead end has already exhausted full-capability retries with zero progress
+        Flow checkExhaustedDeadEnd();
+        // jumps directly to the checkpoint before an upstream causal decision affecting the killers
+        Flow jumpToUpstreamCause();
+        // records a failed upstream causal choice signature when a dead end is dominated by one choice
+        void noteFailedCausalSig();
         // finds the widening rung of this spot (each new dead end at a spot climbs one rung)
         void pickRung();
         // on the 4th rung, learns the portals just behind the front as places to try

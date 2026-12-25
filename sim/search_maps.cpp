@@ -46,17 +46,37 @@ namespace ap::sim {
                         : p.playerSpeed == 0.9f ? 1
                         : p.playerSpeed == 1.1f ? 2
                         : p.playerSpeed == 1.3f ? 3
-                        : 4;
+                        : p.playerSpeed == 1.6f ? 4
+                        : 5;
             flags |= static_cast<uint32_t>(speedIdx) << 24;
             k.flags = flags;
-            k.extra = static_cast<uint32_t>(g.osSize()) * 131u + static_cast<uint32_t>(p.touchingRings.size()) * 7u +
-                      static_cast<uint32_t>(g.triggeredIDs.size()) * 1013u +
-                      static_cast<uint32_t>(std::lround(p.gravityMod * 10.f)) * 65537u;
-            k.extra ^= static_cast<uint32_t>(g.currentChannel) * 2246822519u + g.reversedChannels.hash() * 97u;
+            auto floatBits = [](float f) {
+                uint32_t u;
+                std::memcpy(&u, &f, sizeof u);
+                return static_cast<uint64_t>(u);
+            };
+            uint64_t extra = static_cast<uint64_t>(g.osSize()) * 131ull +
+                             static_cast<uint64_t>(p.touchingRings.size()) * 7ull +
+                             static_cast<uint64_t>(g.triggeredIDs.size()) * 1013ull +
+                             static_cast<uint64_t>(static_cast<uint32_t>(std::lround(p.gravityMod * 10.f))) * 65537ull;
+            extra ^= static_cast<uint64_t>(g.currentChannel) * 2246822519ull +
+                     static_cast<uint64_t>(g.reversedChannels.hash()) * 97ull;
+            if (speedIdx == 5) extra ^= KeyHash::splitmix(floatBits(p.playerSpeed) ^ 0x51eed1ull);
+            if (g.world && g.world->hasRandom)
+                extra ^= KeyHash::splitmix(static_cast<uint64_t>(g.rng) ^ 0x9a2d03ull);
+            if (g.world && g.world->tpMulti && g.world->tpRngKnown)
+                extra ^= KeyHash::splitmix(static_cast<uint64_t>(g.tpRng) ^ 0x7e1e01ull);
+            if (!g.objState.items.empty()) extra ^= KeyHash::splitmix(g.objStateHash());
+            if (g.objCold) extra ^= KeyHash::splitmix(static_cast<uint64_t>(g.objCold->size()) ^ (static_cast<uint64_t>(g.objColdShadow) << 32));
+            if (!g.triggeredIDs.items.empty()) extra ^= KeyHash::splitmix(g.triggeredIDsHash());
             if (g.isDualMode) {
                 Player const& p2 = g.p2;
-                k.extra ^= static_cast<uint32_t>(std::floor(p2.y / quantY)) * 2654435761u;
-                k.extra ^= static_cast<uint32_t>(std::floor(p2.yVelocity / quantV)) * 40503u;
+                int32_t const p2Dx = static_cast<int32_t>(std::lround(p2.x - p.x));
+                extra ^= KeyHash::splitmix(static_cast<uint64_t>(static_cast<uint32_t>(p2Dx)) ^ 0x2a01d0ull);
+                extra ^= static_cast<uint64_t>(static_cast<uint32_t>(std::floor(p2.y / quantY))) * 2654435761ull;
+                extra ^= static_cast<uint64_t>(static_cast<uint32_t>(std::floor(p2.yVelocity / quantV))) * 40503ull;
+                extra ^= KeyHash::splitmix(static_cast<uint64_t>(static_cast<uint32_t>(std::lround(p2.gravityMod * 10.f))) ^ 0x2b02a0ull);
+                extra ^= KeyHash::splitmix(floatBits(p2.playerSpeed) ^ 0x2c03b0ull);
                 uint32_t flags2 = 0;
                 auto bit2 = [&](bool on, int index) {
                     if (on) flags2 |= 1u << index;
@@ -87,8 +107,13 @@ namespace ap::sim {
                 bit2(g.p2Btn, 23);
                 bit2(p2.holdingJump, 24);
                 bit2(g.p1Btn, 25);
-                k.extra ^= flags2 * 2246822519u + static_cast<uint32_t>(p2.touchingRings.size()) * 3266489917u;
+                bit2(p2.isSideways, 26);
+                bit2(p2.isGoingLeft, 27);
+                bit2(p2.isDead, 28);
+                extra ^= static_cast<uint64_t>(flags2) * 2246822519ull +
+                         static_cast<uint64_t>(p2.touchingRings.size()) * 3266489917ull;
             }
+            k.extra = extra;
             return k;
         }
 
@@ -182,17 +207,19 @@ namespace ap::sim {
             {
                 std::vector<char> carriedGroups(static_cast<size_t>(w.maxGroup) + 2, 0);
                 bool any = false;
-                for (auto const& o : w.objs)
+                for (auto const& o : w.objs) {
+                    int const tg = w.trigOf(o).targetGroup;
                     if (o.cls == 1 && o.id == ObjId::MoveTrigger && (o.tf(Obj::TF_LockPX) || o.tf(Obj::TF_LockCX)) &&
-                        o.targetGroup > 0 && o.targetGroup <= w.maxGroup) {
-                        carriedGroups[static_cast<size_t>(o.targetGroup)] = 1;
+                        tg > 0 && tg <= w.maxGroup) {
+                        carriedGroups[static_cast<size_t>(tg)] = 1;
                         any = true;
                     }
+                }
                 if (any)
                     for (auto const& o : w.objs) {
                         if (!collidable(o)) continue;
                         bool carried = false;
-                        for (short group : o.groups) {
+                        for (short group : w.groupsOf(o)) {
                             if (group > 0 && group <= w.maxGroup && carriedGroups[static_cast<size_t>(group)]) {
                                 carried = true;
                                 break;
@@ -344,6 +371,109 @@ namespace ap::sim {
                 }
             }
             return 0;
+        }
+
+        // builds the intended playable corridor envelope [intentLo, intentHi] per 30-px column,
+        // anchored on portals, speed portals, orbs, pads, and enclosing multi-layer structures.
+        void StructureMap::buildIntent(World const& w) {
+            intentLo.clear();
+            intentHi.clear();
+            intentFromGuide.clear();
+            if (numCols == 0) return;
+
+            std::vector<float> guideLo(numCols, 1e30f);
+            std::vector<float> guideHi(numCols, -1e30f);
+            std::vector<uint8_t> hasGuide(numCols, 0);
+
+            for (auto const& o : w.objs) {
+                if (o.disabled || o.movable || o.rect.w > 3000.f || o.rect.h > 3000.f) continue;
+                bool const guide = o.isPortal() || o.isSpeedPortal() || o.isRing() || o.isPad();
+                if (!guide) continue;
+                if (o.trigger && !o.isSpeedPortal()) continue;
+                long const c0 = std::max<long>(0, static_cast<long>(std::floor((o.rect.x - x0) / 30.f)));
+                long const c1 = std::min<long>(static_cast<long>(numCols) - 1,
+                                               static_cast<long>(std::floor((o.rect.maxX() - x0) / 30.f)));
+                if (c0 > c1) continue;
+                for (long c = c0; c <= c1; ++c) {
+                    size_t const cu = static_cast<size_t>(c);
+                    guideLo[cu] = std::min(guideLo[cu], o.rect.y);
+                    guideHi[cu] = std::max(guideHi[cu], o.rect.maxY());
+                    hasGuide[cu] = 1;
+                }
+            }
+
+            intentLo.assign(numCols, 1e30f);
+            intentHi.assign(numCols, -1e30f);
+            intentFromGuide.assign(numCols, 0);
+
+            // Nearest guide column on left and right for interpolation across short gaps.
+            std::vector<long> leftIdx(numCols, -1);
+            std::vector<long> rightIdx(numCols, -1);
+            long last = -1;
+            for (size_t c = 0; c < numCols; ++c) {
+                if (hasGuide[c]) last = static_cast<long>(c);
+                leftIdx[c] = last;
+            }
+            last = -1;
+            for (size_t c = numCols; c-- > 0;) {
+                if (hasGuide[c]) last = static_cast<long>(c);
+                rightIdx[c] = last;
+            }
+
+            constexpr long kMaxInterpCols = 30;  // 900 px between two guide anchors
+            constexpr long kMaxExtendCols = 10;  // 300 px out from a single guide anchor
+
+            for (size_t c = 0; c < numCols; ++c) {
+                if (hasGuide[c]) {
+                    intentLo[c] = guideLo[c];
+                    intentHi[c] = guideHi[c];
+                    intentFromGuide[c] = 1;
+                    continue;
+                }
+                long const l = leftIdx[c];
+                long const r = rightIdx[c];
+                long const dl = l >= 0 ? static_cast<long>(c) - l : kMaxInterpCols + 1;
+                long const dr = r >= 0 ? r - static_cast<long>(c) : kMaxInterpCols + 1;
+                if (l >= 0 && r >= 0 && (r - l) <= kMaxInterpCols) {
+                    float const t = static_cast<float>(static_cast<long>(c) - l) / static_cast<float>(r - l);
+                    intentLo[c] = guideLo[static_cast<size_t>(l)] +
+                                  (guideLo[static_cast<size_t>(r)] - guideLo[static_cast<size_t>(l)]) * t;
+                    intentHi[c] = guideHi[static_cast<size_t>(l)] +
+                                  (guideHi[static_cast<size_t>(r)] - guideHi[static_cast<size_t>(l)]) * t;
+                    intentFromGuide[c] = 1;
+                } else if (l >= 0 && dl <= kMaxExtendCols) {
+                    intentLo[c] = guideLo[static_cast<size_t>(l)];
+                    intentHi[c] = guideHi[static_cast<size_t>(l)];
+                    intentFromGuide[c] = 1;
+                } else if (r >= 0 && dr <= kMaxExtendCols) {
+                    intentLo[c] = guideLo[static_cast<size_t>(r)];
+                    intentHi[c] = guideHi[static_cast<size_t>(r)];
+                    intentFromGuide[c] = 1;
+                } else {
+                    // Fallback to enclosing multi-layer geometry (floor + ceiling) when unguided.
+                    uint32_t const b = colOff[c];
+                    uint32_t const e = colOff[c + 1];
+                    int numLayers = 0;
+                    float top = -1e30f;
+                    for (uint32_t i = b; i < e; ++i) {
+                        auto const& iv = colData[i];
+                        if (numLayers == 0 || iv.first > top + 60.f) {
+                            ++numLayers;
+                            top = iv.second;
+                        } else if (iv.second > top) {
+                            top = iv.second;
+                        }
+                    }
+                    if (numLayers >= 2 && e > b) {
+                        float const floorTop = colData[b].second;
+                        float const ceilBot = colData[e - 1].first;
+                        if (ceilBot > floorTop + 30.f) {
+                            intentLo[c] = floorTop;
+                            intentHi[c] = ceilBot;
+                        }
+                    }
+                }
+            }
         }
 
     }

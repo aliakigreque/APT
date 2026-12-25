@@ -237,6 +237,7 @@ namespace ap {
                         fmt::format(R"(,"mp":{})", (Engine::get().playing() || ap::SimPlanner::get().phase() == ap::SimPlanner::Phase::Live) ? 1 : 0) +
                         fmt::format(R"(,"rngs":{})", static_cast<uint32_t>(Engine::attemptSeed(pl))) +
                         fmt::format(R"(,"tprng":{})", static_cast<uint32_t>(m_hasTp0 ? m_tp0 : Engine::tpRng())) +
+                        fmt::format(R"(,"tps":{})", f64(Settings::get().effectiveTps())) +
                         preInputs(pl));
         m_hasRng0 = false;
         m_hasTp0 = false;

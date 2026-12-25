@@ -25,7 +25,7 @@ namespace ap::sim {
             span.cdFrom = -1;
         else if (span.cdFrom < 0)
             span.cdFrom = g.tick;
-        if (opt.stuckKill > 0) span.step(g.p1.x, g.p1.y, g.tick, opt.stuckKill, opt.stuckMargin, g.p1.isGoingLeft);
+        if (stuckKill > 0) span.step(g.p1.x, g.p1.y, g.tick, stuckKill, opt.stuckMargin, g.p1.isGoingLeft);
         span.tpNote(g);
         if (opt.escapeKill > 0 || opt.escapeCost > 0) span.escStep(escapedNow(g, span), 0);
         if (opt.escapeRoofCost > 0) span.roofStep(escapeSide(g, span) == 1);
@@ -39,7 +39,8 @@ namespace ap::sim {
 
     auto SearchRun::gapForRung(int rung) -> int {
         int const gapDiv = ladder[std::min(rung, kNLadder - 1)].gapDiv;
-        return std::max(std::min(opt.minPressGap, 4), opt.minPressGap / gapDiv);
+        if (gapDiv <= 0) return 1;
+        return std::max(1, basePressGap / gapDiv);
     }
 
     auto SearchRun::flyTriesExhausted(float x) -> bool {
@@ -65,13 +66,13 @@ namespace ap::sim {
         if (binIdx < 0 || binIdx > (1 << 22)) return;
         if (static_cast<size_t>(binIdx) >= visitBins.size()) visitBins.resize(static_cast<size_t>(binIdx) + 64);
         auto& bin = visitBins[static_cast<size_t>(binIdx)];
-        if (!bin.empty() && std::fabs(bin.back().y - y) < 12.f && atTick - bin.back().tick < 120) return;
+        if (!bin.empty() && std::fabs(bin.back().y - y) < 12.f && atTick - bin.back().tick < scaleTicks(120)) return;
         bin.push_back(Visit{y, atTick});
         visitOrder.push_back(binIdx);
     }
 
     auto SearchRun::visitAdd(Game const& g) -> void {
-        if (revisitOn && !g.died) visitAddXY(g.p1.x, g.p1.y, g.tick);
+        if (revisitOn && !g.died && !g.isDualMode) visitAddXY(g.p1.x, g.p1.y, g.tick);
     }
 
     auto SearchRun::revisited(Game const& g) -> bool {
@@ -79,7 +80,7 @@ namespace ap::sim {
         for (int bin = binIdx - 1; bin <= binIdx + 1; ++bin) {
             if (bin < 0 || static_cast<size_t>(bin) >= visitBins.size()) continue;
             for (auto const& visit : visitBins[static_cast<size_t>(bin)])
-                if (visit.tick <= g.tick - kRevisitAge && std::fabs(visit.y - g.p1.y) <= kRevisitDy) return true;
+                if (visit.tick <= g.tick - revisitAge && std::fabs(visit.y - g.p1.y) <= kRevisitDy) return true;
         }
         return false;
     }
@@ -93,13 +94,22 @@ namespace ap::sim {
     }
 
     auto SearchRun::applyPassed(float rootX) -> void {
+        passedNarrowX = -1e30f;
+        retryBeamSaved = 0;
+        int const beforeBeam = beam;
+        float maxNarrowX = -1e30f;
         for (auto const& pass : passed) {
             if (!(pass.x > rootX && pass.x - rootX <= 4000.f)) continue;
+            if (pass.beam > beam) maxNarrowX = std::max(maxNarrowX, pass.x);
             beam = std::max(beam, pass.beam);
             qY = std::min(qY, pass.qY);
             qV = std::min(qV, pass.qV);
             gapNow = std::min(gapNow, pass.gap);
             holdX = std::max(holdX, pass.x);
+        }
+        if (beam > beforeBeam && spotX > maxNarrowX + 600.f) {
+            passedNarrowX = maxNarrowX;
+            retryBeamSaved = beforeBeam;
         }
     }
 
@@ -113,6 +123,7 @@ namespace ap::sim {
     }
 
     auto SearchRun::restartFromMany(std::vector<Root> const& roots, int atTick) -> void {
+        for (auto& a : arenas) a.flushDeferred();
         for (auto& bucket : curBuckets) bucket.clear();
         for (auto& bucket : nextBuckets) bucket.clear();
         live.clear();
@@ -137,12 +148,22 @@ namespace ap::sim {
             node.lin1 = node.lin0;
             node.lastPress = -1000000;
             node.lastRelease = -1000000;
+            node.lastPress2 = -1000000;
+            node.lastRelease2 = -1000000;
+            node.ringSincePress = false;
+            node.ringSincePress2 = false;
             rootTails.push_back(*root.tail);
         }
+        completedSettleStart = -1;
+        completedBestDebt = (1 << 30);
         for (auto& node : curBuckets[0]) live.push_back(&node);
         history.clear();
         rootTick = atTick;
+        lastRestartRoots = static_cast<int>(roots.size());
+        peakLayerSinceRestart = static_cast<int>(live.size());
         if (!roots.empty()) applyPassed(roots[0].g->p1.x);
+        calmTicks = 0;
+        lastDeathTick = atTick;
         if (debugOptions().check) {
             int minDebt = 1 << 30;
             int nMinDebt = 0;
@@ -174,7 +195,7 @@ namespace ap::sim {
 
     auto SearchRun::capFar(int restartTick) -> void {
         if (!opt.playedTicks) return;
-        if (tick - restartTick > kFourSeconds && beam > opt.beamWidth * 4)
+        if (tick - restartTick > fourSeconds && beam > opt.beamWidth * 4)
             beam = std::min(opt.maxBeamWidth, opt.beamWidth * 4);
     }
 
@@ -221,6 +242,11 @@ namespace ap::sim {
     }
 
     auto SearchRun::finish(int bestIdx, bool success, std::string why) -> SearchResult {
+        if (debugOptions().check) {
+            std::fprintf(stderr, "[rollout] runs=%ld ticks=%ld rej=[forbid=%ld obj=%ld obs=%ld touch=%ld open=%ld narrow=%ld short=%ld]\n",
+                         rolloutRuns, rolloutTicks, rolloutRej[0], rolloutRej[1], rolloutRej[2], rolloutRej[3],
+                         rolloutRej[4], rolloutRej[5], rolloutRej[6]);
+        }
         if (debugOptions().check && bestIdx >= 0) {
             std::map<std::pair<int, char>, std::pair<int, int>> byDebtMode;
             for (Node* node : live) {
@@ -257,7 +283,7 @@ namespace ap::sim {
         if (debugOptions().stats) {
             for (int worker = 0; worker < nThreads; ++worker)
                 std::fprintf(stderr, "  thread %d : %.2f s busy, %ld nodes\n", worker, busy[static_cast<size_t>(worker)], nodesDone[static_cast<size_t>(worker)]);
-                std::fprintf(stderr, "  pool : main thread wait %.2f s, %ld slow waits, %ld late starts\n", pool->waitSeconds, pool->slowWaits, pool->lateStarts);
+                std::fprintf(stderr, "  pool : main thread wait %.2f s, %ld slow waits, %ld late starts\n", pool->waitSeconds, pool->slowWaits, pool->lateStarts.load());
             long nLocalized = 0;
             for (auto const& ctx : localCtx) nLocalized += ctx.localized;
             std::fprintf(stderr, "  localized shared states : %ld\n", nLocalized);
@@ -360,11 +386,11 @@ namespace ap::sim {
         if (g.p1.controlsDisabled && hard.size() >= 2 && !hard[hard.size() - 2].g.p1.controlsDisabled) {
             for (auto& point : hard) point.keep = false;
             for (size_t k = hard.size() - 1; k-- > 1;) {
-                if (hard[k].tick < g.tick - kStallKeep) break;
+                if (hard[k].tick < g.tick - stallKeep) break;
                 hard[k].keep = true;
             }
         }
-        if (hard.size() >= 3 && !hard[hard.size() - 2].keep && hard[hard.size() - 2].tick - hard[hard.size() - 3].tick < 120)
+        if (hard.size() >= 3 && !hard[hard.size() - 2].keep && hard[hard.size() - 2].tick - hard[hard.size() - 3].tick < scaleTicks(120))
             hard.erase(hard.end() - 2);
         if (hard.size() > 64) {
             size_t k = 1;
@@ -483,17 +509,17 @@ namespace ap::sim {
 
     auto SearchRun::livePublish() -> void {
         int const played = opt.playedTicks->load();
-        int const lead = std::clamp((tick - played) / 3, opt.minLeadLow, opt.minLead);
+        int const lead = std::clamp((tick - played) / 3, minLeadLow, minLead);
         int const publishedTo = hard.back().tick;
         bool const starvingNow = opt.starving && opt.starving->load(std::memory_order_relaxed);
-        if (played == 0 && !starvingNow && tick - hard.front().tick < kStartLead) return;
+        if (played == 0 && !starvingNow && tick - hard.front().tick < scaleTicks(kStartLead)) return;
         if (publishedTo < played + lead / 2 + 1) {
             int const depthAvail = tick - publishedTo;
-            int const behind = (played == 0 && !starvingNow) ? 240 : 8;
+            int const behind = (played == 0 && !starvingNow) ? scaleTicks(240) : scaleTicks(8);
             int cut = std::min(played + lead - publishedTo, depthAvail - behind);
             if (opt.starving && opt.starving->load(std::memory_order_relaxed) && widenedAtTick >= 0)
                 capLiftedAt = widenedAtTick;
-            if (widenedAtTick >= 0 && tick <= widenedAtTick + 480 && ladderRoot >= 0 && capLiftedAt != widenedAtTick)
+            if (widenedAtTick >= 0 && tick <= widenedAtTick + scaleTicks(480) && ladderRoot >= 0 && capLiftedAt != widenedAtTick)
                 cut = std::min(cut, ladderRoot - publishedTo);
             int const holdTick = choiceHoldTick();
             choiceHeld = holdTick - publishedTo < cut;
@@ -542,11 +568,11 @@ namespace ap::sim {
             if (!sigs.empty()) {
                 int holdAt = std::numeric_limits<int>::max();
                 for (auto const& e : sigs) holdAt = std::min(holdAt, e.second);
-                return std::max(holdAt, best.span.cdFrom - kStallKeep);
+                return std::max(holdAt, best.span.cdFrom - stallKeep);
             }
         }
-        if (best.span.cdFrom - kStallKeep <= hard.front().tick) return std::numeric_limits<int>::max();
-        return best.span.cdFrom - kStallKeep;
+        if (best.span.cdFrom - stallKeep <= hard.front().tick) return std::numeric_limits<int>::max();
+        return best.span.cdFrom - stallKeep;
     }
 
     auto SearchRun::makeSoft() -> void {
@@ -567,7 +593,7 @@ namespace ap::sim {
             if (chosen.size() >= kSoftStates) break;
             Game const& game = *live[static_cast<size_t>(i)]->g;
             uint64_t const sig =
-                    (static_cast<uint64_t>(live[static_cast<size_t>(i)]->cls) << 32) ^
+                    KeyHash::splitmix(live[static_cast<size_t>(i)]->cls) ^
                     (static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int>(std::floor(game.p1.y / 10.f)) + 4096)) << 12) ^
                     static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int>(std::floor(game.p1.yVelocity)) + 2048) & 0xfffu);
             if (std::find(classes.begin(), classes.end(), sig) != classes.end()) continue;
@@ -627,7 +653,7 @@ namespace ap::sim {
         int base = opt.playedTicks->load();
         if (opt.waitFor) {
             int const lostTick = opt.waitFor->load();
-            if (lostTick >= 0) base = std::max(base, lostTick + 480);
+            if (lostTick >= 0) base = std::max(base, lostTick + scaleTicks(480));
         }
         return base;
     }

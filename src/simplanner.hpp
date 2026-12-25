@@ -65,6 +65,8 @@ namespace ap {
         int liveStep() const { return m_consumed.load(); }
         // version of the planned path, changes when the path changes
         unsigned pathVersion() const { return m_pathVersion.load(); }
+        // TPS used by the current world/run
+        double runTps() const { return m_runTps.load(); }
         void frameTiming(double frameSec, double gameSec, double modSec, int steps);
         bool forceOptimizedMoves(int step) const;
 
@@ -168,6 +170,7 @@ namespace ap {
         bool m_rngReported = false;
         std::atomic<int> m_frontierTick{0};
         std::atomic<int> m_liveThreads{0};
+        std::atomic<double> m_runTps{240.0};
 
         struct FrameWin {
             double wall = 0;

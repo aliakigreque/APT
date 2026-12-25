@@ -158,6 +158,7 @@ namespace ap::sim {
         std::vector<std::pair<int, uint8_t>> preInputs;
         int gameAttempts = -1;
         int modPlays = -1;
+        double tps = 240.0;
         bool hasPersist = false;
         std::vector<std::pair<int, int>> persistentItems;
         std::vector<int> persistentTimers;

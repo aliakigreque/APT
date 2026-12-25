@@ -24,7 +24,7 @@ C:\Program Files (x86)\Steam\steamapps\common\Geometry Dash\geode\mods
 and restart the game. Open a level and press F1 to open the menu.
 
 ### Good to know
-• Don't use other mods that change the physics or the inputs at the same time (TPS bypass, Click Between Frames, speedhack, noclip, other bots).
+• Don't use other mods that change the physics or the inputs at the same time (Click Between Frames, speedhack, noclip, other bots, or another mod's TPS bypass). APT includes its own built-in TPS bypass (supports <240, >240, and decimal TPS) and automatically defers without patching if another TPS or CBF mod already modified Geometry Dash.
 
 Questions or problems? Feel free to join the Discord server!
 

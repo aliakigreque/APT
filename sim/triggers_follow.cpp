@@ -68,7 +68,7 @@ namespace ap::sim {
             auto mayMove = [&](int idx, float px, float py) {
                 float forward = 0.f;
                 float reach = px;
-                for (short gr : w.objs[static_cast<size_t>(idx)].groups) {
+                for (short gr : w.groupsOf(w.objs[static_cast<size_t>(idx)])) {
                     if (gr <= 0 || gr > w.maxGroup) continue;
                     if (w.groupLastMoveX[static_cast<size_t>(gr)] >= g.p1.x) return true;
                     forward += w.groupFutureFwd(gr, g.p1.x);
@@ -84,7 +84,7 @@ namespace ap::sim {
                         float const cx = static_cast<float>(center.posX);
                         float const cy = static_cast<float>(center.posY);
                         float centerForward = 0.f;
-                        for (short centerGr : w.objs[static_cast<size_t>(centerIdx)].groups) {
+                        for (short centerGr : w.groupsOf(w.objs[static_cast<size_t>(centerIdx)])) {
                             if (centerGr > 0 && centerGr <= w.maxGroup)
                                 centerForward += w.groupFutureFwd(centerGr, g.p1.x);
                         }
@@ -267,7 +267,7 @@ namespace ap::sim {
                     tl_sideEffect = true;
                     float const startSpeed = g.rand01() * A.startSpeedV + A.startSpeed;
                     if (startSpeed != 0.f) (void)g.rand01();
-                    g.trig.w().Mw().advs[instIdx].processed = 1;
+                    g.trig.wm().Mw().advs[instIdx].processed = 1;
                     return;
                 }
                 return;
@@ -334,7 +334,7 @@ namespace ap::sim {
                             if (!A.yOnly) phys->vx += vx;
                         }
                     }
-                    g.trig.w().Mw().advs[instIdx].processed = 1;
+                    g.trig.wm().Mw().advs[instIdx].processed = 1;
                     phys = afMap().find(idx);
                 }
                 phys->last = static_cast<int>(cmd);
@@ -544,7 +544,7 @@ namespace ap::sim {
                         }
                     }
                 } else {
-                    for (short gr : o.groups) {
+                    for (short gr : g.world->groupsOf(o)) {
                         if (gr == I.target) {
                             targeted = true;
                             break;
@@ -574,7 +574,7 @@ namespace ap::sim {
                 if (H.M().advs.empty()) return;
                 dynDep(2);
                 if (H.M().advDirty) {
-                    TrigHeavy& Hw = g.trig.w();
+                    TrigHeavy& Hw = g.trig.wm();
                     World const& w = *g.world;
                     auto& advs = Hw.Mw().advs;
                     auto const less = [&](AdvInst const& a, AdvInst const& b) {
@@ -603,7 +603,7 @@ namespace ap::sim {
                 if (!I.finished)
                     afProcessInstance(g, i, I.stopped != 0, dt);
                 else if (I.doStart) {
-                    g.trig.w().Mw().advs[i].doStart = 0;
+                    g.trig.wm().Mw().advs[i].doStart = 0;
                     afProcessInstance(g, i, true, dt);
                 }
             }
@@ -616,7 +616,7 @@ namespace ap::sim {
                     }
                 }
                 if (any) {
-                    auto& advs = g.trig.w().Mw().advs;
+                    auto& advs = g.trig.wm().Mw().advs;
                     advs.erase(
                             std::remove_if(advs.begin(), advs.end(), [](AdvInst const& I) { return I.stopped != 0; }),
                             advs.end());
@@ -932,7 +932,7 @@ namespace ap::sim {
                         pset->objBits[static_cast<size_t>(i) >> 6] |= 1ull << (i & 63);
                         sig = mix64(sig, static_cast<uint64_t>(i));
                         Obj const& o = w.objs[static_cast<size_t>(i)];
-                        for (short gr : o.groups)
+                        for (short gr : w.groupsOf(o))
                             if (gr > 0 && gr < 10000)
                                 pset->memberGroupBits[static_cast<size_t>(gr) >> 6] |= 1ull << (gr & 63);
                         if (o.cls == 1) pset->trigObjs = true;
@@ -968,7 +968,7 @@ namespace ap::sim {
             if (prev && prev->sig == pset->sig) return;
             World const& w = *g.world;
             std::atomic_ref<bool>(w.pBorn).store(true, std::memory_order_release);
-            TrigMotion& HM = T.w().Mw();
+            TrigMotion& HM = T.wm().Mw();
             HM.pset = pset;
             T.h->anyMotion = true;
             for (int gr : pset->groups) {
@@ -981,7 +981,7 @@ namespace ap::sim {
             }
             for (int idx : pset->objs) {
                 if (prev && bitOf(prev->objBits, idx)) continue;
-                for (short gr : objAt(g, idx).groups) markGroupMoved(*T.h, gr);
+                for (short gr : g.world->groupsOf(objAt(g, idx))) markGroupMoved(*T.h, gr);
                 if (T.d) {
                     if (ObjDyn const* e = T.rd().objDyn.find(idx)) {
                         ObjDyn const d = *e;

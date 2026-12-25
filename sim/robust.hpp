@@ -15,6 +15,10 @@ namespace ap::sim {
         int maxHorizon = 360;
         int minPressGap = 8;
         bool apply = true;
+        bool recoverySafe = false;
+        int recoveryHorizon = 84;
+        int recoveryBeam = 20;
+        double tps = 0.0;
     };
 
     struct RobustReport {
@@ -27,6 +31,8 @@ namespace ap::sim {
         int minWindow = 0;
         std::vector<int> windows;
         bool validated = false;
+        int recoveryUsed = 0;
+        int recoveryCentered = 0;
     };
 
     std::vector<uint8_t> robustifyPlan(Game const& start, std::vector<uint8_t> const& inputs, RobustOptions const& opt, RobustReport* report = nullptr, std::atomic<bool> const* cancel = nullptr);

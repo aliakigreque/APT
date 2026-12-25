@@ -32,8 +32,8 @@ namespace ap::sim {
                     heavy.items[item] = value;
             }
             bool const up = !(value < old);
+            static thread_local std::vector<size_t> pos;
             {
-                static thread_local std::vector<size_t> pos;
                 static thread_local std::vector<CountAction> ents;
                 pos.clear();
                 ents.clear();
@@ -56,19 +56,32 @@ namespace ap::sim {
                     for (size_t k = 0; k < pos.size(); ++k) writable[pos[k]] = ents[k];
                 }
             }
+            auto const& initCounts = g.trig.r().counts;
+            void const* countsPtr = initCounts.data();
+            size_t countsSize = initCounts.size();
+            size_t erasedBefore = 0;
             for (size_t k = 0;;) {
                 size_t foundIdx = SIZE_MAX;
                 {
                     auto const& counts = g.trig.r().counts;
-                    size_t seen = 0;
-                    for (size_t i = 0; i < counts.size(); ++i)
-                        if (counts[i].item == item) {
-                            if (seen == k) {
-                                foundIdx = i;
-                                break;
+                    if (counts.data() == countsPtr && counts.size() == countsSize && k < pos.size()) {
+                        foundIdx = pos[k] - erasedBefore;
+                        if (foundIdx >= counts.size() || counts[foundIdx].item != item) foundIdx = SIZE_MAX;
+                    }
+                    if (foundIdx == SIZE_MAX) {
+                        countsPtr = counts.data();
+                        countsSize = counts.size();
+                        erasedBefore = 0;
+                        size_t seen = 0;
+                        for (size_t i = 0; i < counts.size(); ++i)
+                            if (counts[i].item == item) {
+                                if (seen == k) {
+                                    foundIdx = i;
+                                    break;
+                                }
+                                ++seen;
                             }
-                            ++seen;
-                        }
+                    }
                 }
                 if (foundIdx == SIZE_MAX) break;
                 CountAction const action = g.trig.r().counts[foundIdx];
@@ -87,8 +100,14 @@ namespace ap::sim {
                             auto& writable = g.trig.w().counts;
                             writable.erase(writable.begin() + static_cast<long>(foundIdx));
                             erased = true;
+                            ++erasedBefore;
+                            --countsSize;
+                            countsPtr = writable.data();
                         }
                         toggleGroupTriggered(g, action.group, action.activate, action.uid, action.control, &action.keys);
+                        if (g.trig.r().counts.data() != countsPtr || g.trig.r().counts.size() != countsSize) {
+                            countsPtr = nullptr;
+                        }
                     }
                 }
                 if (!erased) ++k;
@@ -197,7 +216,7 @@ namespace ap::sim {
             case 4:
                 return g.time2;
             case 5:
-                return static_cast<double>(g.world ? g.world->attempts : 1);
+                return static_cast<double>(g.attempts > 0 ? g.attempts : (g.world ? g.world->attempts : 1));
             default:
                 return 0.0;
             }
@@ -232,7 +251,7 @@ namespace ap::sim {
         // item edit (3619): computes a value from items, timers or points and writes it to the target
         void activateItemEdit(Game& g, Obj const& o) {
             World const& w = *g.world;
-            int id1 = o.itemID;
+            int id1 = trigOfObj(g, o).itemID;
             int mode1 = static_cast<int>(w.prop(o, 476));
             int const targetMode0 = static_cast<int>(w.prop(o, 478));
             int const targetMode = targetMode0 < 1 ? 1 : targetMode0;
@@ -241,9 +260,9 @@ namespace ap::sim {
             int const round2 = static_cast<int>(w.prop(o, 486));
             int const sign1 = static_cast<int>(w.prop(o, 578));
             int const sign2 = static_cast<int>(w.prop(o, 579));
-            int const id2 = o.itemID2;
+            int const id2 = trigOfObj(g, o).itemID2;
             int const mode2 = static_cast<int>(w.prop(o, 477));
-            int const target = o.targetGroup;
+            int const target = trigOfObj(g, o).targetGroup;
             int const op12 = std::max(1, static_cast<int>(w.prop(o, 481)));
             int const opMod = std::max(3, static_cast<int>(w.prop(o, 482)));
             float const mod = static_cast<float>(
@@ -310,8 +329,8 @@ namespace ap::sim {
             int const round2 = static_cast<int>(w.prop(o, 486));
             int const sign1 = static_cast<int>(w.prop(o, 578));
             int const sign2 = static_cast<int>(w.prop(o, 579));
-            int const id1 = o.itemID;
-            int const id2 = o.itemID2;
+            int const id1 = trigOfObj(g, o).itemID;
+            int const id2 = trigOfObj(g, o).itemID2;
             int const mode2 = static_cast<int>(w.prop(o, 477));
             int const compareOp = static_cast<int>(w.prop(o, 482));
             int op1 = static_cast<int>(w.prop(o, 480));
@@ -363,9 +382,9 @@ namespace ap::sim {
             if (g_trace || debugOptions().trigLogAt(g.tick)) {
                 std::printf("[items] t=%d compare uid %d : %g ? %g (op %d, tol %g) -> %s -> group %d\n", g.tick, o.uid,
                             e.left, e.right, e.op, e.tol, e.result ? "true" : "false",
-                            e.result ? o.targetGroup : o.centerGroup);
+                            e.result ? trigOfObj(g, o).targetGroup : trigOfObj(g, o).centerGroup);
             }
-            spawnGroupLayer(g, e.result ? o.targetGroup : o.centerGroup, false, 0.0, o.uid, o.controlID, keys);
+            spawnGroupLayer(g, e.result ? trigOfObj(g, o).targetGroup : trigOfObj(g, o).centerGroup, false, 0.0, o.uid, trigOfObj(g, o).controlID, keys);
         }
 
         // persistent item (3641): marks or unmarks an item (or timer) as persistent, can reset it or all of them
@@ -379,7 +398,7 @@ namespace ap::sim {
                 return isTimer ? heavy.persistTimers : heavy.persistItems;
             };
             if (!all) {
-                int const id = o.itemID;
+                int const id = trigOfObj(g, o).itemID;
                 {
                     std::vector<int> const& current = isTimer ? g.trig.r().persistTimers : g.trig.r().persistItems;
                     bool const inSet = std::find(current.begin(), current.end(), id) != current.end();
@@ -417,22 +436,22 @@ namespace ap::sim {
             World const& w = *g.world;
             if (o.id == ObjId::TimeTrigger) {
                 float const mod = static_cast<float>(w.prop(o, 470, 0.0));
-                createTimer(g, o.itemID, w.prop(o, 467), w.prop(o, 473), w.prop(o, 474) != 0.0, w.prop(o, 471) == 0.0,
-                            w.prop(o, 468) != 0.0, mod, w.prop(o, 469) != 0.0, o.targetGroup, keys, o.uid, o.controlID);
+                createTimer(g, trigOfObj(g, o).itemID, w.prop(o, 467), w.prop(o, 473), w.prop(o, 474) != 0.0, w.prop(o, 471) == 0.0,
+                            w.prop(o, 468) != 0.0, mod, w.prop(o, 469) != 0.0, trigOfObj(g, o).targetGroup, keys, o.uid, trigOfObj(g, o).controlID);
             } else if (o.id == ObjId::TimeEventTrigger) {
                 TimeEvent event;
-                event.timer = o.itemID;
+                event.timer = trigOfObj(g, o).itemID;
                 event.last = 0.f;
                 event.target = static_cast<float>(w.prop(o, 473));
-                event.group = o.targetGroup;
+                event.group = trigOfObj(g, o).targetGroup;
                 event.uid = o.uid;
-                event.control = o.controlID;
+                event.control = trigOfObj(g, o).controlID;
                 event.multi = w.prop(o, 475) != 0.0;
                 if (keys) event.keys = *keys;
                 g.trig.w().timeEvents.push_back(event);
             } else if (o.id == ObjId::TimeControlTrigger) {
                 int const controlType = static_cast<int>(w.prop(o, 472));
-                int const index = timerIndex(g, o.itemID);
+                int const index = timerIndex(g, trigOfObj(g, o).itemID);
                 if (index >= 0 && (controlType == 0 || controlType == 1)) {
                     g.trig.w().timers[static_cast<size_t>(index)].running = controlType == 0;
                 }
@@ -484,7 +503,7 @@ namespace ap::sim {
             }
             state.count = count;
             group = remapForActivation(g, idx, group);
-            spawnGroupLayer(g, group, false, -0.0, o.uid, o.controlID, keys);
+            spawnGroupLayer(g, group, false, -0.0, o.uid, trigOfObj(g, o).controlID, keys);
         }
 
         // instant collision (3609): spawns the true or false group whether both blocks (or players) are touching
@@ -501,12 +520,12 @@ namespace ap::sim {
             else {
                 bool const targetP1 = o.tf(Obj::TF_TargetP1);
                 bool const targetP2 = o.tf(Obj::TF_TargetP2);
-                int const first = targetP1 ? 10000 : (targetP2 ? 10001 : o.itemID);
-                result = inContact(first, o.itemID2);
-                if (!result && targetP1 && targetP2) result = inContact(10001, o.itemID2);
+                int const first = targetP1 ? 10000 : (targetP2 ? 10001 : trigOfObj(g, o).itemID);
+                result = inContact(first, trigOfObj(g, o).itemID2);
+                if (!result && targetP1 && targetP2) result = inContact(10001, trigOfObj(g, o).itemID2);
             }
             RemapKeys const* keys = g.world->prop(o, 600, 0.0) != 0.0 ? activationKeys(idx) : nullptr;
-            spawnGroupLayer(g, result ? o.targetGroup : o.centerGroup, false, 0.0, o.uid, o.controlID, keys);
+            spawnGroupLayer(g, result ? trigOfObj(g, o).targetGroup : trigOfObj(g, o).centerGroup, false, 0.0, o.uid, trigOfObj(g, o).controlID, keys);
         }
 
         // EnterEffectInstance::loadValuesFromObject: loads the 28 values of its area trigger
@@ -521,13 +540,13 @@ namespace ap::sim {
             auto const& areaDef = w.areaDefs[static_cast<size_t>(defIdx)];
             Obj const& o = objAt(g, areaDef.idx);
             int const target =
-                    areaDef.target != o.targetGroup && w.extOf(w.objs[static_cast<size_t>(areaDef.idx)])->has(226)
+                    areaDef.target != trigOfObj(g, o).targetGroup && w.extOf(w.objs[static_cast<size_t>(areaDef.idx)])->has(226)
                             ? areaDef.target
-                            : o.targetGroup;
-            int const center = o.centerGroup;
-            int const control = o.controlID;
+                            : trigOfObj(g, o).targetGroup;
+            int const center = trigOfObj(g, o).centerGroup;
+            int const control = trigOfObj(g, o).controlID;
             if (!w.relevantGroup(target) && (areaDef.effectID <= 0 || !w.areaEffectLiveAt(areaDef.effectID))) return;
-            TrigHeavy& heavy = g.trig.w();
+            TrigHeavy& heavy = g.trig.wAreas();
             auto& list = heavy.areasW(areaDef.kind);
             for (auto& inst : list) {
                 if (inst.def == defIdx && inst.target == target && inst.center == center && inst.control == control) {
@@ -582,7 +601,7 @@ namespace ap::sim {
             World const& w = *g.world;
             auto const& editDef = w.areaDefs[static_cast<size_t>(defIdx)];
             TrigHeavy const& heavy = g.trig.r();
-            int const target = objAt(g, editDef.idx).targetGroup;
+            int const target = trigAt(g, editDef.idx).targetGroup;
             if (!editDef.useEffectID) {
                 for (int idx : w.allOfGroup(target)) {
                     int const areaDefIdx = w.areaDefOf[static_cast<size_t>(idx)];
@@ -595,7 +614,7 @@ namespace ap::sim {
                             break;
                         }
                     if (!any) continue;
-                    for (auto& a : g.trig.w().areasW(kind))
+                    for (auto& a : g.trig.wAreas().areasW(kind))
                         if (a.def == areaDefIdx) areaLoadTransitions(w, a, editDef);
                 }
             } else {
@@ -603,7 +622,7 @@ namespace ap::sim {
                     auto const& list = g.trig.r().areas[kind];
                     for (size_t i = 0; i < list.size(); ++i) {
                         if (w.areaDefs[static_cast<size_t>(list[i].def)].effectID != target) continue;
-                        areaLoadTransitions(w, g.trig.w().areasW(kind)[i], editDef);
+                        areaLoadTransitions(w, g.trig.wAreas().areasW(kind)[i], editDef);
                         if (0 < target) break;
                     }
                 }
@@ -763,6 +782,14 @@ namespace ap::sim {
                 else
                     touch.paused = (cmd == 1);
             }
+            for (auto& death : heavy.deaths) {
+                bool const match = control >= 0 ? (death.control == control) : (death.uid == uid);
+                if (!match) continue;
+                if (cmd == 0)
+                    death.stopped = true;
+                else
+                    death.paused = (cmd == 1);
+            }
             for (auto& tween : g.trig.tweens.items) {
                 bool const match = control >= 0 ? (tween.second.control == control) : (tween.second.uid == uid);
                 if (!match) continue;
@@ -785,7 +812,7 @@ namespace ap::sim {
                     break;
                 }
             if (!any) return;
-            auto& list = g.trig.w().areasW(kind);
+            auto& list = g.trig.wAreas().areasW(kind);
             for (size_t i = 0; i < list.size();) {
                 if (list[i].def != defIdx) {
                     ++i;
@@ -810,7 +837,7 @@ namespace ap::sim {
                         break;
                     }
                 if (!any) continue;
-                auto& list = g.trig.w().areasW(kind);
+                auto& list = g.trig.wAreas().areasW(kind);
                 for (size_t i = 0; i < list.size();) {
                     if (list[i].control != control) {
                         ++i;
@@ -962,7 +989,7 @@ namespace ap::sim {
             Obj const& block = objAt(g, blockIdx);
             Obj const& o = objAt(g, otherIdx);
             if (o.uid == block.uid) return;
-            if (block.itemID >= 10002 || o.itemID >= 10002 || !g.world->collisionPairListened(block.itemID, o.itemID)) {
+            if (trigOfObj(g, block).itemID >= 10002 || trigOfObj(g, o).itemID >= 10002 || !g.world->collisionPairListened(trigOfObj(g, block).itemID, trigOfObj(g, o).itemID)) {
                 return;
             }
             GObj other = g.obj(otherIdx);
@@ -974,7 +1001,7 @@ namespace ap::sim {
                 OBB const otherShape = otherBox ? *otherBox : objectObb(other);
                 if (!blockShape.overlaps1Way(otherShape) || !otherShape.overlaps1Way(blockShape)) return;
             }
-            objectsCollided(g, block.itemID, o.itemID);
+            objectsCollided(g, trigOfObj(g, block).itemID, trigOfObj(g, o).itemID);
         }
 
     }

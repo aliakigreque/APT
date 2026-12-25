@@ -411,7 +411,7 @@ namespace ap::sim {
                 flipGravity(p, !upsideDown, true);
         }
         spiderTestJumpInternal(g, p, false);
-        trigGameEvent(g, GameEvent::SpiderTeleport);
+        trigGameEvent(g, GameEvent::SpiderTeleport, 0, p.uniqueID);
         spiderFlatten(p);
     }
 
@@ -446,8 +446,8 @@ namespace ap::sim {
         p.lastActivatedPortal = object.uid();
         if (object.o->reverse) reversePlayer(g, p, object);
         bumpPlayer(g, p, bumpMod, type, object.o->hasNoEffects, object);
-        trigGameEvent(g, objectTypeToGameEvent(type));
-        trigGameEvent(g, GameEvent::PadActivated);
+        trigGameEvent(g, objectTypeToGameEvent(type), 0, p.uniqueID);
+        trigGameEvent(g, GameEvent::PadActivated, 0, p.uniqueID);
     }
 
     // gives the player a y velocity when leaving a slope, the cube starts a half turn
@@ -491,8 +491,8 @@ namespace ap::sim {
         if (object.o->reverse) reversePlayer(g, p, object);
         p.ringJumpRelated = true;
         p.ringRelatedSet.insert(uid);
-        trigGameEvent(g, GameEvent::OrbActivated);
-        trigGameEvent(g, objectTypeToGameEvent(type));
+        trigGameEvent(g, GameEvent::OrbActivated, 0, p.uniqueID);
+        trigGameEvent(g, objectTypeToGameEvent(type), 0, p.uniqueID);
         if (type == CustomRing)
             p.touchedCustomRing = true;
         else if (type == TeleportOrb)
@@ -620,7 +620,7 @@ namespace ap::sim {
     void playerTouchedRing(Game& g, Player& p, GObj object) {
         int const uid = object.uid();
         if (object.st().lastTouchedCommandIndex < static_cast<int>(g.ringPrevCI))
-            trigGameEvent(g, GameEvent::OrbTouched);
+            trigGameEvent(g, GameEvent::OrbTouched, 0, p.uniqueID);
         p.touchingRings.insert(uid);
         p.touchedRings.insert(uid);
         object.mut().lastTouchedCommandIndex = static_cast<int>(g.commandIndex);
@@ -870,7 +870,7 @@ namespace ap::sim {
                         setYVelocity(self, static_cast<double>(self.playerSpeed) * self.speedMultiplier *
                                                    static_cast<double>(gravSign) * static_cast<double>(holdDir));
                         if (self.wasJumpBuffered != self.jumpBuffered)
-                            trigGameEvent(g, self.jumpBuffered ? GameEvent::WavePush : GameEvent::WaveRelease);
+                            trigGameEvent(g, self.jumpBuffered ? GameEvent::WavePush : GameEvent::WaveRelease, 0, self.uniqueID);
                         goto clampFlyVelocity;
                     }
                     if (self.stateRingJump && self.jumpBuffered) {
@@ -878,7 +878,7 @@ namespace ap::sim {
                         double const yVel = self.yVelocity;
                         flipGravity(self, !self.isUpsideDown, true);
                         setYVelocity(self, static_cast<double>(static_cast<float>(yVel) * 0.8f));
-                        trigGameEvent(g, GameEvent::SwingSwitch);
+                        trigGameEvent(g, GameEvent::SwingSwitch, 0, self.uniqueID);
                     }
                     sizeScale = 1.f;
                     capScale = 1.f;
@@ -912,7 +912,7 @@ namespace ap::sim {
                                 setYVelocity(self, cappedVel);
                             }
                         }
-                        trigGameEvent(g, GameEvent::UFOJump);
+                        trigGameEvent(g, GameEvent::UFOJump, 0, self.uniqueID);
                     }
                     if (!playerIsFallingBugged(self)) fallScale = 1.2f;
                     factor = (static_cast<float>(sgn(self)) * dt * gravityAccel * fallScale * 0.5f) / sizeScale;
@@ -955,7 +955,7 @@ namespace ap::sim {
                 holding = self.jumpBuffered;
                 if (holding) self.isOnGround2 = false;
                 if (self.wasJumpBuffered != holding)
-                    trigGameEvent(g, holding ? GameEvent::ShipBoostStart : GameEvent::ShipBoostEnd);
+                    trigGameEvent(g, holding ? GameEvent::ShipBoostStart : GameEvent::ShipBoostEnd, 0, self.uniqueID);
             }
         clampFlyVelocity:
             if (!self.isAccelerating && !self.isDart) {
@@ -1042,9 +1042,9 @@ namespace ap::sim {
                             self.jumpBuffered = false;
                         }
                         if (!self.isShip && !self.isBird && !self.isDart && !self.isSwing && !self.isBall)
-                            trigGameEvent(g, self.isRobot ? GameEvent::RobotBoostStart : GameEvent::NormalJump);
+                            trigGameEvent(g, self.isRobot ? GameEvent::RobotBoostStart : GameEvent::NormalJump, 0, self.uniqueID);
                         else if (self.isBall && !self.isRobot)
-                            trigGameEvent(g, GameEvent::BallSwitch);
+                            trigGameEvent(g, GameEvent::BallSwitch, 0, self.uniqueID);
                         goto finish;
                     }
                 } else if (!self.isDashing) {
@@ -1060,7 +1060,7 @@ namespace ap::sim {
             }
             setYVelocity(self, self.yVelocity -
                                        static_cast<double>(static_cast<float>(sgn(self)) * dt * gravityAccel * factor));
-            if (self.isRobot && self.touchedPad && !self.wasRobotJump) trigGameEvent(g, GameEvent::RobotBoostStop);
+            if (self.isRobot && self.touchedPad && !self.wasRobotJump) trigGameEvent(g, GameEvent::RobotBoostStop, 0, self.uniqueID);
             if (!playerIsFallingBugged(self)) {
                 if (!self.isPlatformer) goto finish;
                 double const yVel = self.yVelocity;
@@ -1071,7 +1071,7 @@ namespace ap::sim {
             self.maybeIsFalling = true;
             self.isOnGround2 = false;
             self.fallStartY = self.y;
-            if (self.isRobot && !self.touchedPad) trigGameEvent(g, GameEvent::RobotBoostStop);
+            if (self.isRobot && !self.touchedPad) trigGameEvent(g, GameEvent::RobotBoostStop, 0, self.uniqueID);
             goto finish;
         }
         if (self.isOnGround) self.fallStartY = self.y;
@@ -1223,6 +1223,8 @@ namespace ap::sim {
         self.stateForceY = 0;
         self.nForceKeys = 0;
         self.jumpPadRelated.clear();
+        // In GD 2.2091, dash orb m_maxDuration (0x1404e6fc0:761) and m_allowCollide (0x1404efd50:1409,1442)
+        // are platformer-only (not checked in classic mode).
         if (self.isPlatformer && self.isDashing && self.dashRing) {}
     }
 
@@ -1363,8 +1365,9 @@ namespace ap::sim {
                 angle = clamped;
             }
             float const rad = angle * 0.017453292f;
+            float const ds = g.world->trigOf(*ring.o).dashSpeed;
             float const speed =
-                    !p.isPlatformer ? 1.f : (ring.o->dashSpeed > 0.f ? ring.o->dashSpeed : 1.f) * 5.7700018882751465f;
+                    !p.isPlatformer ? 1.f : (ds > 0.f ? ds : 1.f) * 5.7700018882751465f;
             float dx = gcos(rad) * speed;
             float dy = gsin(rad) * speed;
             if (p.isSideways) std::swap(dx, dy);
@@ -1385,7 +1388,7 @@ namespace ap::sim {
         updateDashArt(g, p);
         p.lastGroundedX = 0;
         p.lastGroundedY = 0;
-        trigGameEvent(g, GameEvent::DashStart);
+        trigGameEvent(g, GameEvent::DashStart, 0, p.uniqueID);
     }
 
     // points the player in the dash direction and remembers when the dash spin started
@@ -1411,7 +1414,8 @@ namespace ap::sim {
         p.dashRing = 0;
         if (!p.isShip && !p.isBird && !p.isDart && !p.isSwing && !p.isRobot && !p.isSpider) {
             int const frames = std::max(0, g.tick - p.dashArtTick - 1);
-            float const rotation = p.dashArtSign * (288.f / 0.3f) * (1.f / 240.f) * static_cast<float>(frames);
+            float const stepSecF = (!g.world || g.world->tps == 240.0) ? (1.f / 240.f) : static_cast<float>(g.world->stepSec());
+            float const rotation = p.dashArtSign * (288.f / 0.3f) * stepSecF * static_cast<float>(frames);
             if (p.rotation != rotation) {
                 p.rotation = rotation;
                 playerMoved(p);
@@ -1421,7 +1425,7 @@ namespace ap::sim {
             p.rotUnc = modPlays ? 0.f : 18.f;
         }
         if (p.isBall) runBallRotation(p, 1.f);
-        trigGameEvent(g, GameEvent::DashStop);
+        trigGameEvent(g, GameEvent::DashStop, 0, p.uniqueID);
     }
 
     // moves the player and marks its hitbox for update
@@ -1435,7 +1439,7 @@ namespace ap::sim {
     void spiderTestJump(Game& g, Player& p, bool dynamic) {
         (void)dynamic;
         spiderTestJumpInternal(g, p, false);
-        trigGameEvent(g, GameEvent::SpiderTeleport);
+        trigGameEvent(g, GameEvent::SpiderTeleport, 0, p.uniqueID);
         spiderFlatten(p);
     }
 

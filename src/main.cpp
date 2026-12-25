@@ -9,6 +9,7 @@
 #include "recorder.hpp"
 #include "settings.hpp"
 #include "simplanner.hpp"
+#include "tps_bypass.hpp"
 #include "world_export.hpp"
 #include "actions.hpp"
 #include "editor.hpp"
@@ -16,6 +17,7 @@
 #include "ui/menu.hpp"
 
 #include <Geode/Geode.hpp>
+#include <cmath>
 #include <limits>
 #include <chrono>
 #include <Geode/modify/CCKeyboardDispatcher.hpp>
@@ -132,7 +134,9 @@ namespace {
                 static int lastBucket = -1;
                 static auto lastDraw = std::chrono::steady_clock::time_point{};
                 int const liveStep = planner.liveStep();
-                int const bucket = liveStep / 240;
+                double const tps = std::max(1.0, planner.runTps());
+                int const bucketTicks = std::max(1, static_cast<int>(std::llround(tps)));
+                int const bucket = liveStep / bucketTicks;
                 unsigned const version = planner.pathVersion();
                 auto const now = std::chrono::steady_clock::now();
                 if ((version != lastVersion || bucket != lastBucket) &&
@@ -140,8 +144,9 @@ namespace {
                     lastVersion = version;
                     lastBucket = bucket;
                     lastDraw = now;
-                    int const from = std::max(0, bucket * 240 - 240);
-                    ap::Overlay::drawPoints(planner.plannedPath(from, from + 3600), from);
+                    int const from = std::max(0, bucket * bucketTicks - bucketTicks);
+                    int const windowTicks = std::max(1, static_cast<int>(std::llround(tps * 15.0)));
+                    ap::Overlay::drawPoints(planner.plannedPath(from, from + windowTicks), from);
                 }
             } else {
                 ap::Overlay::clearPath();
@@ -390,7 +395,13 @@ void destroyPlayer(PlayerObject* player, GameObject* object) {
     if (safe) safeRestoreJumps(this);
     bool const wasTest = m_isTestMode;
     if (safe) m_isTestMode = true;
+    bool const fixProgress = ap::tps_bypass::isActive() && m_level && m_level->m_timestamp > 0;
+    unsigned int const oldProgress = m_gameState.m_currentProgress;
+    if (fixProgress) {
+        m_gameState.m_currentProgress = static_cast<unsigned int>(std::max<long long>(0, std::llround(m_gameState.m_levelTime * 480.0)));
+    }
     PlayLayer::destroyPlayer(player, object);
+    if (fixProgress) m_gameState.m_currentProgress = oldProgress;
     if (safe) m_isTestMode = wasTest;
 }
 
@@ -404,8 +415,26 @@ void levelComplete() {
     if (safe) safeRestoreJumps(this);
     bool const wasTest = m_isTestMode;
     if (safe) m_isTestMode = true;
+    bool const fixCommandIndex = ap::tps_bypass::isActive();
+    unsigned int const oldCommandIndex = m_gameState.m_commandIndex;
+    if (fixCommandIndex) {
+        m_gameState.m_commandIndex = static_cast<unsigned int>(std::max<long long>(0, std::llround(m_gameState.m_levelTime * 480.0)));
+    }
     PlayLayer::levelComplete();
+    if (fixCommandIndex) m_gameState.m_commandIndex = oldCommandIndex;
     if (safe) m_isTestMode = wasTest;
+}
+
+// 2.2091 timestamp progress bar reads m_currentProgress / (timestamp * 2) (480/s at 240 TPS)
+void updateProgressbar() {
+    if (ap::tps_bypass::isActive() && m_level && m_level->m_timestamp > 0) {
+        unsigned int const oldProgress = m_gameState.m_currentProgress;
+        m_gameState.m_currentProgress = static_cast<unsigned int>(std::max<long long>(0, std::llround(m_gameState.m_levelTime * 480.0)));
+        PlayLayer::updateProgressbar();
+        m_gameState.m_currentProgress = oldProgress;
+        return;
+    }
+    PlayLayer::updateProgressbar();
 }
 
 // no end animation when the engine skipped the completion
@@ -519,7 +548,8 @@ void stopDashing() {
     if (m_isDashing && dashIconMode(this) && m_iconSprite && modPlays()) {
         if (auto* slot = dashArtOf(this, false)) {
             int const frames = std::max(0, Engine::get().curStep() - slot->step - 1);
-            m_iconSprite->setRotation(slot->sign * (288.f / 0.3f) * (1.f / 240.f) * static_cast<float>(frames));
+            double const tps = ap::Settings::get().effectiveTps();
+            m_iconSprite->setRotation(slot->sign * (288.f / 0.3f) * (1.f / static_cast<float>(tps)) * static_cast<float>(frames));
         }
     }
     PlayerObject::stopDashing();
@@ -582,11 +612,61 @@ namespace {
 }
 
 class $modify(APBaseGameLayer, GJBaseGameLayer){
+static void onModify(auto& self) {
+    (void)self.setHookPriority("GJBaseGameLayer::getModifiedDelta", geode::Priority::VeryEarly);
+}
+
+// single double-precision accumulator when APT's TPS bypass patch is active
+double getModifiedDelta(float dt) {
+    if (!ap::tps_bypass::isActive()) return GJBaseGameLayer::getModifiedDelta(dt);
+
+    bool const resuming = m_resumeTimer > 0;
+    if (resuming) {
+        CCDirector::sharedDirector();
+        --m_resumeTimer;
+        dt = 0.f;
+    }
+
+    int drivenSteps = 0;
+    double drivenTps = 240.0;
+    if (ap::tps_bypass::consumeDrivenStep(drivenSteps, drivenTps)) {
+        if (resuming) {
+            ap::tps_bypass::setExpectedSteps(1);
+            return 0.0;
+        }
+        double tw = static_cast<double>(m_gameState.m_timeWarp);
+        if (!(tw > 0.0) || tw > 1.0) tw = 1.0;
+        m_extraDelta = 0.0;
+        ap::tps_bypass::setExpectedSteps(std::max(1, drivenSteps));
+        return static_cast<double>(drivenSteps) * (tw / drivenTps);
+    }
+
+    double const tps = ap::tps_bypass::activeTps();
+    double tw = static_cast<double>(m_gameState.m_timeWarp);
+    if (!(tw > 0.0) || tw > 1.0) tw = 1.0;
+    double const spt = tw / tps;
+    double const totalDelta = static_cast<double>(dt) + m_extraDelta;
+    long long rawSteps = std::llround(totalDelta / spt);
+    if (rawSteps < 0) rawSteps = 0;
+    int const steps = static_cast<int>(std::min<long long>(rawSteps, std::numeric_limits<int>::max() / 2));
+    double const newDelta = static_cast<double>(steps) * spt;
+    m_extraDelta = totalDelta - newDelta;
+    ap::tps_bypass::setExpectedSteps(std::max(1, steps));
+    return newDelta;
+}
+
 // not a hook: the original update, timed for FrameScope
 void apGameUpdate(float delta){
     auto const start = std::chrono::steady_clock::now();
     GJBaseGameLayer::update(delta);
     g_frameGameSec += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+
+// not a hook: drives an exact step count at tps without double-accumulation or rounding mismatch
+void apGameUpdateExact(int steps, float timeWarp, double tps) {
+    float const delta = static_cast<float>(static_cast<double>(steps) * static_cast<double>(timeWarp) / tps);
+    ap::tps_bypass::DrivenStepScope const scope(steps, tps);
+    apGameUpdate(delta);
 }
 
 // game loop: decides how many physics steps the game plays this frame when the mod is playing
@@ -620,17 +700,18 @@ void update(float dt) {
         }
         float timeWarp = pl->m_gameState.m_timeWarp;
         if (!(timeWarp > 0.f) || timeWarp > 1.f) timeWarp = 1.f;
-        int constexpr cadence = ap::sim::kModCadence;
+        double const tps = ap::Settings::get().effectiveTps();
+        int const cadence = (tps == 240.0) ? ap::sim::kModCadence : std::max(1, static_cast<int>(std::llround(tps / 60.0)));
         if (!planner.fixedCadence() && engine.stepCounter() >= cadence) {
             if (s_acc > 0.0) {
                 pl->m_extraDelta += s_acc;
                 s_acc = 0.0;
             }
             if (int const budget = planner.liveStepBudget(); budget < std::numeric_limits<int>::max()) {
-                double const neededSteps = (static_cast<double>(dt) + pl->m_extraDelta) * 240.0 / static_cast<double>(timeWarp);
+                double const neededSteps = (static_cast<double>(dt) + pl->m_extraDelta) * tps / static_cast<double>(timeWarp);
                 if (neededSteps > static_cast<double>(budget) + 0.5) {
                     pl->m_extraDelta = 0.0;
-                    if (budget >= 1) apGameUpdate(static_cast<float>(budget) * timeWarp / 240.f);
+                    if (budget >= 1) apGameUpdateExact(budget, timeWarp, tps);
                     refreshUi(pl);
                     return;
                 }
@@ -639,18 +720,20 @@ void update(float dt) {
             refreshUi(pl);
             return;
         }
-        float const frameDt = static_cast<float>(cadence) * timeWarp / 240.f;
+        double const frameDt = (tps == 240.0)
+            ? static_cast<double>(static_cast<float>(cadence) * timeWarp / 240.f)
+            : (static_cast<double>(cadence) * static_cast<double>(timeWarp) / tps);
         s_acc += static_cast<double>(dt) + pl->m_extraDelta;
         pl->m_extraDelta = 0.0;
-        int frames = static_cast<int>(s_acc / static_cast<double>(frameDt));
-        s_acc -= static_cast<double>(frames) * static_cast<double>(frameDt);
+        int frames = static_cast<int>(s_acc / frameDt);
+        s_acc -= static_cast<double>(frames) * frameDt;
         if (int const budget = planner.liveStepBudget(); budget / cadence < frames) {
             frames = std::max(budget / cadence, 0);
             s_acc = 0.0;
         }
         for (int i = 0; i < frames && PlayLayer::get() == pl; ++i) {
             pl->m_extraDelta = 0.0;
-            apGameUpdate(frameDt);
+            apGameUpdateExact(cadence, timeWarp, tps);
         }
         refreshUi(pl);
         return;
@@ -792,6 +875,7 @@ class $modify(APKeyboardDispatcher, CCKeyboardDispatcher){
 
 // builds the settings menu entries once the game has loaded
 $on_game(Loaded) {
+    ap::tps_bypass::init(ap::Settings::get().configuredTps(), ap::Settings::get().tpsBypass);
     KeyboardInputEvent().listen([](KeyboardInputData& data) {
         auto& editor = ap::Editor::get();
         if (!editor.active()) return ListenerResult::Propagate;

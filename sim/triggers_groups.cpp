@@ -72,7 +72,7 @@ namespace ap::sim {
                     spatial.mobile.push_back(idx);
                 else {
                     spatial.fixedX.emplace_back(static_cast<float>(o.posX), idx);
-                    for (short gr : o.groups)
+                    for (short gr : w.groupsOf(o))
                         if (gr >= 0) spatial.groups.push_back(gr);
                 }
             }
@@ -92,11 +92,12 @@ namespace ap::sim {
                 return *p;
             }
             Obj const& o = objAt(g, idx);
-            TrigHeavy& heavy = g.trig.w();
-            for (short gr : o.groups) markGroupMoved(heavy, gr);
+            TrigHeavy& heavy = g.trig.wm();
+            auto const oGrps = g.world->groupsOf(o);
+            for (short gr : oGrps) markGroupMoved(heavy, gr);
             {
                 auto& dynGroups = g.trig.wd().dynGroups;
-                for (short gr : o.groups) {
+                for (short gr : oGrps) {
                     if (gr < 0) continue;
                     size_t const word = static_cast<size_t>(gr) >> 6;
                     if (dynGroups.size() <= word) dynGroups.resize(word + 1, 0);
@@ -112,7 +113,7 @@ namespace ap::sim {
             entry.cSclX = o.scaleX;
             entry.cSclY = o.scaleY;
             bool movedThisTick = false;
-            for (short gr : o.groups) {
+            for (short gr : oGrps) {
                 if (auto* off = heavy.M().groupOff.find(gr))
                     if (off->stamp == tickStamp(g)) movedThisTick = true;
             }
@@ -143,7 +144,7 @@ namespace ap::sim {
             groupPos(g, o, entry.x, entry.y);
             if (PSet const* pset = psetOf(g)) {
                 TrigPv const* const pv = g.trig.pv.get();
-                for (short gr : o.groups) {
+                for (short gr : g.world->groupsOf(o)) {
                     if (gr < 0 || !bitOf(pset->groupBits, gr) || (pv && pv->off.find(gr))) continue;
                     GroupOff const* shared = g.trig.r().M().groupOff.find(gr);
                     if (!shared || shared->stamp != tickStamp(g)) continue;
@@ -158,7 +159,7 @@ namespace ap::sim {
             entry.cSclX = o.scaleX;
             entry.cSclY = o.scaleY;
             bool movedThisTick = false;
-            for (short gr : o.groups) {
+            for (short gr : g.world->groupsOf(o)) {
                 if (auto* off = offFind(g, gr))
                     if (off->stamp == tickStamp(g)) movedThisTick = true;
             }
@@ -190,7 +191,7 @@ namespace ap::sim {
             }
             for (auto const& e : g.trig.rd().objDyn) {
                 Obj const& o = objAt(g, e.first);
-                for (short gr : o.groups)
+                for (short gr : g.world->groupsOf(o))
                     if (gr == group) return true;
             }
             return false;
@@ -236,7 +237,7 @@ namespace ap::sim {
             } else {
                 for (size_t k = 0; k < items.size(); ++k) {
                     Obj const& o = objAt(g, items.keyAt(k));
-                    for (short gr : o.groups)
+                    for (short gr : g.world->groupsOf(o))
                         if (gr == group) {
                             out.push_back(k);
                             fyCheck(items.keyAt(k), 2);
@@ -294,7 +295,7 @@ namespace ap::sim {
                     }
                 } else
                     for (size_t k = 0; k < items.size(); ++k)
-                        for (short gr : objAt(g, items[k].first).groups)
+                        for (short gr : g.world->groupsOf(objAt(g, items[k].first)))
                             if (gr == group) {
                                 found.push_back(k);
                                 break;
@@ -362,20 +363,22 @@ namespace ap::sim {
         // section grid cell (cx, cy) for writing, copied if shared, kept sorted by uid
         std::vector<int>& cellMut(Game& g, int cx, int cy) {
             int const key = World::cellKey(cx, cy);
-            TrigHeavy& heavy = g.trig.w();
+            TrigHeavy& heavy = g.trig.wm();
             TrigMotion& motion = heavy.Mw();
             if (auto* cell = motion.cellOv.find(key)) {
-                if (cell->v.use_count() > 1) cell->v = std::make_shared<std::vector<int>>(*cell->v);
+                if (cell->v.use_count() > 1) cell->v = RefPtr<TrigMotion::CellVec>::clone(*cell->v);
                 cell->valid = false;
-                return *cell->v;
+                return cell->v->v;
             }
             auto& slot = motion.cellOv[key];
             auto const& cells = g.world->cells;
             if (static_cast<size_t>(cx) < cells.size() &&
                 static_cast<size_t>(cy) < cells[static_cast<size_t>(cx)].size()) {
-                slot.v = std::make_shared<std::vector<int>>(cells[static_cast<size_t>(cx)][static_cast<size_t>(cy)]);
+                slot.v = RefPtr<TrigMotion::CellVec>::create();
+                auto const& src = cells[static_cast<size_t>(cx)][static_cast<size_t>(cy)];
+                auto& list = slot.v->v;
+                list.assign(src.begin(), src.end());
                 auto const& objs = g.world->objs;
-                auto& list = *slot.v;
                 if (!std::is_sorted(list.begin(), list.end(), [&](int a, int b) {
                         return static_cast<unsigned>(objs[static_cast<size_t>(a)].uid) < static_cast<unsigned>(objs[static_cast<size_t>(b)].uid);
                     }))
@@ -383,9 +386,9 @@ namespace ap::sim {
                         return static_cast<unsigned>(objs[static_cast<size_t>(a)].uid) < static_cast<unsigned>(objs[static_cast<size_t>(b)].uid);
                     });
             } else
-                slot.v = std::make_shared<std::vector<int>>();
+                slot.v = RefPtr<TrigMotion::CellVec>::create();
             slot.valid = false;
-            return *slot.v;
+            return slot.v->v;
         }
 
         // moves an object from cell (cx0, cy0) to (cx1, cy1), like removeObjectFromSection then addToSection
@@ -408,13 +411,13 @@ namespace ap::sim {
                 if (from.empty()) {
                     auto const& cells = w.cells;
                     bool const staticEmpty = static_cast<size_t>(cx0) >= cells.size() || static_cast<size_t>(cy0) >= cells[static_cast<size_t>(cx0)].size() || cells[static_cast<size_t>(cx0)][static_cast<size_t>(cy0)].empty();
-                    if (staticEmpty) g.trig.w().Mw().cellOv.erase(World::cellKey(cx0, cy0));
+                    if (staticEmpty) g.trig.wm().Mw().cellOv.erase(World::cellKey(cx0, cy0));
                 }
             }
             auto& to = cellMut(g, cx1, cy1);
             to.insert(std::lower_bound(to.begin(), to.end(), uid, byUid), idx);
             if (static_cast<size_t>(idx) < w.blockMovingMark.size() && w.blockMovingMark[static_cast<size_t>(idx)]) {
-                TrigMotion& motion = g.trig.w().Mw();
+                TrigMotion& motion = g.trig.wm().Mw();
                 Obj const& o = objs[static_cast<size_t>(idx)];
                 if (World::cellOf(o.posX) == cx1 && w.cellYOf(o.posY) == cy1)
                     motion.blkCell.erase(idx);
@@ -426,22 +429,26 @@ namespace ap::sim {
         // updates the section of an object moving from (oldX, oldY) to (newX, newY)
         void resection(Game& g, int idx, double oldX, double oldY, double newX, double newY) {
             World const& w = *g.world;
-            if (g.trig.rd().objDyn.find(idx)) {
+            Obj const& o = objAt(g, idx);
+            bool const spatialSkip = o.type == Decoration || (o.extendedCollision && o.id != 0x718) ||
+                                     (o.disabled && o.id != ObjId::CollisionBlock);
+            if (ObjDyn const* ro = g.trig.rd().objDyn.find(idx)) {
                 fyCheck(idx, 3);
-                ObjDyn* entry = g.trig.wd().objDyn.find(idx);
-                oldX = entry->secX;
-                oldY = entry->secY;
-                entry->secX = newX;
-                entry->secY = newY;
+                oldX = ro->secX;
+                oldY = ro->secY;
+                if (!spatialSkip && (ro->secX != newX || ro->secY != newY)) {
+                    ObjDyn* entry = g.trig.wd().objDyn.find(idx);
+                    entry->secX = newX;
+                    entry->secY = newY;
+                }
             }
+            if (spatialSkip) return;
             int const cx0 = World::cellOf(oldX);
             int const cx1 = World::cellOf(newX);
             int const cy0 = w.cellYOf(oldY);
             int const cy1 = w.cellYOf(newY);
             if (cx0 == cx1 && cy0 == cy1) return;
             ++g_trigCounters[5];
-            Obj const& o = objAt(g, idx);
-            if (o.type == Decoration || (o.extendedCollision && o.id != 0x718)) return;
             cellMove(g, idx, cx0, cy0, cx1, cy1);
         }
 
@@ -450,6 +457,10 @@ namespace ap::sim {
             World const& w = *g.world;
             double const oldX = d.secX;
             double const oldY = d.secY;
+            Obj const& o = objAt(g, idx);
+            bool const spatialSkip = o.type == Decoration || (o.extendedCollision && o.id != 0x718) ||
+                                     (o.disabled && o.id != ObjId::CollisionBlock);
+            if (spatialSkip) return;
             d.secX = newX;
             d.secY = newY;
             int const cx0 = World::cellOf(oldX);
@@ -458,8 +469,6 @@ namespace ap::sim {
             int const cy1 = w.cellYOf(newY);
             if (cx0 == cx1 && cy0 == cy1) return;
             ++g_trigCounters[5];
-            Obj const& o = objAt(g, idx);
-            if (o.type == Decoration || (o.extendedCollision && o.id != 0x718)) return;
             cellMove(g, idx, cx0, cy0, cx1, cy1);
         }
 
@@ -522,7 +531,7 @@ namespace ap::sim {
                 if (cur) undo.old = *cur;
                 tl_jr->undo.push_back(undo);
             }
-            TrigHeavy& heavy = g.trig.w();
+            TrigHeavy& heavy = g.trig.wm();
             auto& offs = heavy.Mw().groupOff;
             GroupOff* off = offs.find(static_cast<short>(group));
             if (!off) {
@@ -570,7 +579,7 @@ namespace ap::sim {
                 auto groupSum = [&](Obj const& o, double& x, double& y) {
                     if (o.groupSig != lastSig || lastSig < 0) {
                         lastOffs.clear();
-                        for (short gr : o.groups) {
+                        for (short gr : g.world->groupsOf(o)) {
                             size_t const word = static_cast<size_t>(static_cast<unsigned short>(gr)) >> 6;
                             if (gr < 0 || word >= wordCount || !((heavyRead.M().movedGroups[word] >> (gr & 63)) & 1u)) {
                                 continue;
@@ -761,7 +770,7 @@ namespace ap::sim {
             if (groupId > 9999) groupId = 9999;
             bool const enabled = groupEnabled(g, groupId);
             if (enabled == activate) return;
-            TrigHeavy& heavy = g.trig.w();
+            TrigHeavy& heavy = g.trig.wOff();
             size_t const word = static_cast<size_t>(groupId) >> 6;
             if (heavy.offBits.size() <= word) heavy.offBits.resize(word + 1, 0);
             if (activate) {
@@ -895,6 +904,7 @@ namespace ap::sim {
                 return;
             }
             RemapOverride const saved = tl_remap;
+            ObjTrig remappedTrig = g.world->trigOf(o);
             Obj remapped = o;
             World const& w = *g.world;
             for (int i = 0; i + 1 < keys->n; ++i) {
@@ -908,21 +918,22 @@ namespace ap::sim {
                             return;
                         }
                 };
-                map(remapped.targetGroup);
-                map(remapped.centerGroup);
-                map(remapped.itemID);
-                map(remapped.itemID2);
-                map(remapped.controlID);
-                map(remapped.rotTarget);
-                map(remapped.targetModCenter);
-                map(remapped.kfGroup);
-                map(remapped.rotMinX);
-                map(remapped.rotMinY);
-                map(remapped.rotMaxX);
-                map(remapped.rotMaxY);
+                map(remappedTrig.targetGroup);
+                map(remappedTrig.centerGroup);
+                map(remappedTrig.itemID);
+                map(remappedTrig.itemID2);
+                map(remappedTrig.controlID);
+                map(remappedTrig.rotTarget);
+                map(remappedTrig.targetModCenter);
+                map(remappedTrig.kfGroup);
+                map(remappedTrig.rotMinX);
+                map(remappedTrig.rotMinY);
+                map(remappedTrig.rotMaxX);
+                map(remappedTrig.rotMaxY);
             }
             tl_remap.idx = idx;
             tl_remap.obj = &remapped;
+            tl_remap.trig = &remappedTrig;
             tl_remap.parentKeys = keys;
             triggerObject(g, idx, 0);
             tl_remap = saved;

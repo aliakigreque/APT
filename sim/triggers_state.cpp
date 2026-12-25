@@ -52,7 +52,7 @@ namespace ap::sim {
                 dyn.objDyn[e.first] = e.second;
                 if (tl_applyGame) {
                     auto& dynGroups = dyn.dynGroups;
-                    for (short gr : objAt(*tl_applyGame, e.first).groups) {
+                    for (short gr : tl_applyGame->world->groupsOf(objAt(*tl_applyGame, e.first))) {
                         if (gr < 0) continue;
                         size_t const word = static_cast<size_t>(gr) >> 6;
                         if (dynGroups.size() <= word) dynGroups.resize(word + 1, 0);
@@ -81,9 +81,9 @@ namespace ap::sim {
             return i == itemsA.size();
         }
 
-        // hash of the motion part, cached in it
+        // hash of the motion part, cached in it (atomic acquire/release flags for cross-thread safety)
         uint64_t motionHashOf(TrigMotion const& motion) {
-            if (motion.hashValid) return motion.hashValue;
+            if (motion.hashValid.load(std::memory_order_acquire)) return motion.hashValue;
             uint64_t hash = 0x13198a2e03707344ull;
             hash = mix64(hash, motion.groupOff.size());
             for (auto const& e : motion.groupOff.items) {
@@ -99,8 +99,8 @@ namespace ap::sim {
                 if (!cell.valid) {
                     uint64_t cellHash = 0x9e3779b97f4a7c15ull;
                     if (cell.v) {
-                        cellHash = mix64(cellHash, cell.v->size());
-                        for (int v : *cell.v) {
+                        cellHash = mix64(cellHash, cell.v->v.size());
+                        for (int v : cell.v->v) {
                             cellHash = mix64(cellHash, static_cast<uint64_t>(static_cast<uint32_t>(v)));
                         }
                     }
@@ -109,11 +109,11 @@ namespace ap::sim {
                 }
                 hash = mix64(hash, cell.hash);
             }
-            if (!motion.movedHashValid) {
+            if (!motion.movedHashValid.load(std::memory_order_acquire)) {
                 uint64_t movedHash = mix64(0xbe5466cf34e90c6cull, motion.movedGroups.size());
                 for (uint64_t bits : motion.movedGroups) movedHash = mix64(movedHash, bits);
                 motion.movedHash = movedHash;
-                motion.movedHashValid = true;
+                motion.movedHashValid.store(true, std::memory_order_release);
             }
             hash = mix64(hash, motion.movedHash);
             if (!motion.advs.empty() || motion.advOrder) {
@@ -130,7 +130,7 @@ namespace ap::sim {
                 }
             }
             motion.hashValue = hash;
-            motion.hashValid = true;
+            motion.hashValid.store(true, std::memory_order_release);
             return hash;
         }
 
@@ -155,65 +155,88 @@ namespace ap::sim {
         return hash;
     }
 
-    // hash of the whole heavy state, cached in it
+    // hash of the whole heavy state, cached with independent motion/off/body/act/areas sub-hashes
     uint64_t trigHeavyHash(TrigHeavy const& H) {
-        if (H.hashValid) return H.hashValue;
+        if (H.hashValid.load(std::memory_order_acquire)) return H.hashValue;
         ++tl_hashes;
         uint64_t hash = 0x243f6a8885a308d3ull;
         hash = mix64(hash, motionHashOf(H.M()));
-        hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(H.offCount)));
-        for (uint64_t bits : H.offBits) hash = mix64(hash, bits);
-        hash = hashVec(hash, H.spawnQueue);
-        hash = hashVec(hash, H.counts);
-        hash = hashVec(hash, H.collisions);
-        hash = hashVec(hash, H.touches);
+        if (!H.offHashValid.load(std::memory_order_acquire)) {
+            uint64_t oh = mix64(0x5a827999ull, static_cast<uint64_t>(static_cast<uint32_t>(H.offCount)));
+            for (uint64_t bits : H.offBits) oh = mix64(oh, bits);
+            H.offHash = oh;
+            H.offHashValid.store(true, std::memory_order_release);
+        }
+        hash = mix64(hash, H.offHash);
         hash = mix64(hash, trigAreasHash(H));
         hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(H.areaCounter)) | (static_cast<uint64_t>(H.areasUnsorted) << 40));
-        hash = mix64(hash, H.items.size());
-        for (auto const& e : H.items.items) {
-            hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(e.first)));
-            hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(e.second)));
-        }
         hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(H.spawnCursor)));
-        for (auto const& e : H.spawnCursors.items) {
-            hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(e.first)));
-            hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(e.second)));
-        }
         hash = mix64(hash, H.anyMotion ? 1u : 0u);
-        if (!H.actHashValid) {
+        if (!H.actHashValid.load(std::memory_order_acquire)) {
             uint64_t actHash = mix64(0x452821e638d01377ull, H.actBits.size());
             for (uint64_t bits : H.actBits) actHash = mix64(actHash, bits);
             H.actHash = actHash;
-            H.actHashValid = true;
+            H.actHashValid.store(true, std::memory_order_release);
         }
         hash = mix64(hash, H.actHash);
-        hash = mix64(hash, H.remapKeys.size());
-        hash = mix64(hash, H.remapSum);
-        hash = hashVec(hash, H.timers);
-        hash = hashVec(hash, H.timeEvents);
-        hash = mix64(hash, H.timerBuckets);
-        hash = mix64(hash, H.seqs.size());
-        for (auto const& e : H.seqs.items) {
-            hash = mix64(hash, static_cast<uint64_t>(e.first));
-            hash = hashPod(hash, e.second);
+        if (!H.bodyHashValid.load(std::memory_order_acquire)) {
+            uint64_t bh = 0x6c62272e07bb0142ull;
+            bh = mix64(bh, H.spawnQueue.size());
+            for (SpawnAction const& sp : H.spawnQueue) {
+                bh = hashPod(bh, sp.delay);
+                bh = hashPod(bh, sp.elapsed);
+                bh = mix64(bh, static_cast<uint64_t>(static_cast<uint32_t>(sp.group)) |
+                                       (static_cast<uint64_t>(static_cast<uint32_t>(sp.uid)) << 32));
+                bh = mix64(bh, static_cast<uint64_t>(static_cast<uint32_t>(sp.control)) |
+                                       (sp.ordered ? (1ull << 32) : 0ull) |
+                                       (sp.finished ? (1ull << 33) : 0ull) |
+                                       (sp.paused ? (1ull << 34) : 0ull));
+                bh = hashPod(bh, sp.keys);
+            }
+            bh = hashVec(bh, H.counts);
+            bh = hashVec(bh, H.collisions);
+            bh = hashVec(bh, H.touches);
+            bh = mix64(bh, H.items.size());
+            for (auto const& e : H.items.items) {
+                bh = mix64(bh, static_cast<uint64_t>(static_cast<uint32_t>(e.first)));
+                bh = mix64(bh, static_cast<uint64_t>(static_cast<uint32_t>(e.second)));
+            }
+            for (auto const& e : H.spawnCursors.items) {
+                bh = mix64(bh, static_cast<uint64_t>(static_cast<uint32_t>(e.first)));
+                bh = mix64(bh, static_cast<uint64_t>(static_cast<uint32_t>(e.second)));
+            }
+            bh = mix64(bh, H.remapKeys.size());
+            bh = mix64(bh, H.remapSum);
+            bh = hashVec(bh, H.timers);
+            bh = hashVec(bh, H.timeEvents);
+            bh = mix64(bh, H.timerBuckets);
+            bh = mix64(bh, H.seqs.size());
+            for (auto const& e : H.seqs.items) {
+                bh = mix64(bh, static_cast<uint64_t>(e.first));
+                bh = hashPod(bh, e.second);
+            }
+            bh = mix64(bh, static_cast<uint64_t>(static_cast<uint32_t>(H.points)));
+            bh = mix64(bh, 0x9e1100000000ull | H.persistItems.size());
+            for (int v : H.persistItems) bh = mix64(bh, static_cast<uint64_t>(static_cast<uint32_t>(v)) ^ 0x9e11ull);
+            bh = mix64(bh, 0x9e1200000000ull | H.persistTimers.size());
+            for (int v : H.persistTimers) bh = mix64(bh, static_cast<uint64_t>(static_cast<uint32_t>(v)) ^ 0x9e12ull);
+            bh = hashVec(bh, H.deaths);
+            bh = mix64(bh, H.events.size());
+            for (auto const& e : H.events.items) {
+                bh = mix64(bh, static_cast<uint64_t>(e.first));
+                bh = hashVec(bh, e.second);
+            }
+            bh = mix64(bh, H.spawnStored.size());
+            for (auto const& e : H.spawnStored.items) {
+                bh = mix64(bh, static_cast<uint64_t>(static_cast<uint32_t>(e.first)));
+                bh = mix64(bh, bits64(e.second));
+            }
+            H.bodyHash = bh;
+            H.bodyHashValid.store(true, std::memory_order_release);
         }
-        hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(H.points)));
-        hash = mix64(hash, 0x9e1100000000ull | H.persistItems.size());
-        for (int v : H.persistItems) hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(v)) ^ 0x9e11ull);
-        hash = mix64(hash, 0x9e1200000000ull | H.persistTimers.size());
-        for (int v : H.persistTimers) hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(v)) ^ 0x9e12ull);
-        hash = mix64(hash, H.events.size());
-        for (auto const& e : H.events.items) {
-            hash = mix64(hash, static_cast<uint64_t>(e.first));
-            hash = hashVec(hash, e.second);
-        }
-        hash = mix64(hash, H.spawnStored.size());
-        for (auto const& e : H.spawnStored.items) {
-            hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(e.first)));
-            hash = mix64(hash, bits64(e.second));
-        }
+        hash = mix64(hash, H.bodyHash);
         H.hashValue = hash;
-        H.hashValid = true;
+        H.hashValid.store(true, std::memory_order_release);
         return hash;
     }
 
@@ -222,8 +245,13 @@ namespace ap::sim {
         uint64_t motionHash(TrigHeavy const& heavy, bool withOff) {
             uint64_t hash = motionHashOf(heavy.M());
             if (withOff) {
-                hash = mix64(hash, static_cast<uint64_t>(static_cast<uint32_t>(heavy.offCount)));
-                for (uint64_t bits : heavy.offBits) hash = mix64(hash, bits);
+                if (!heavy.offHashValid.load(std::memory_order_acquire)) {
+                    uint64_t oh = mix64(0x5a827999ull, static_cast<uint64_t>(static_cast<uint32_t>(heavy.offCount)));
+                    for (uint64_t bits : heavy.offBits) oh = mix64(oh, bits);
+                    heavy.offHash = oh;
+                    heavy.offHashValid.store(true, std::memory_order_release);
+                }
+                hash = mix64(hash, heavy.offHash);
             }
             return hash;
         }
@@ -279,11 +307,10 @@ namespace ap::sim {
         if (!trigHasSlot(g, idx)) return;
         int const slot = g.world->trigSlot[static_cast<size_t>(idx)];
         if (trigActivatedBit(g, idx)) return;
-        auto& bits = g.trig.w().actBits;
+        auto& bits = g.trig.wAct().actBits;
         size_t const word = static_cast<size_t>(slot) >> 6;
         if (bits.size() <= word) bits.resize(word + 1, 0);
         bits[word] |= 1ull << (slot & 63);
-        g.trig.w().actHashValid = false;
     }
 
     thread_local long g_trigCounters[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -372,15 +399,14 @@ namespace ap::sim {
         TrigState& trig = g.trig;
         int const me = trigThreadId();
         if (trig.h && trig.h->owner != me && trig.h.use_count() > 4) {
-            std::shared_ptr<TrigHeavy> local;
+            RefPtr<TrigHeavy> local;
             for (auto const& e : ctx.mapH)
                 if (e.first == trig.h.get()) {
                     local = e.second;
                     break;
                 }
             if (!local) {
-                local = std::make_shared<TrigHeavy>(*trig.h);
-                local->owner = me;
+                local = RefPtr<TrigHeavy>::clone(*trig.h);
                 ctx.mapH.emplace_back(trig.h.get(), local);
             }
             ctx.deferredH.push_back(std::move(trig.h));
@@ -388,14 +414,14 @@ namespace ap::sim {
             ++ctx.localized;
         }
         if (trig.d && trig.d->owner != me && trig.d.use_count() > 4) {
-            std::shared_ptr<TrigDyn> local;
+            RefPtr<TrigDyn> local;
             for (auto const& e : ctx.mapD)
                 if (e.first == trig.d.get()) {
                     local = e.second;
                     break;
                 }
             if (!local) {
-                local = std::make_shared<TrigDyn>(*trig.d);
+                local = RefPtr<TrigDyn>::clone(*trig.d);
                 ctx.mapD.emplace_back(trig.d.get(), local);
             }
             ctx.deferredD.push_back(std::move(trig.d));
@@ -411,21 +437,161 @@ namespace ap::sim {
         ctx.deferredD.clear();
     }
 
-    // resets the trigger state at the start of an attempt, persistent items keep their value
+    namespace {
+        thread_local CarryOverState const* tl_resetCarry = nullptr;
+    }
+
+    // resets the trigger state at the start of an attempt, persistent items and timers keep their value
     void trigReset(Game& g) {
         g.trig = TrigState{};
         g.trig.on = g.world && g.world->triggersSimulable();
         if (g.trig.on) {
-            g.trig.h = std::make_shared<TrigHeavy>();
-            g.trig.d = std::make_shared<TrigDyn>();
-            for (auto const& [item, value] : g.world->persistentItems) {
-                if (value != 0 && item >= 0 && item <= 9999) g.trig.h->items[item] = value;
+            g.trig.h = RefPtr<TrigHeavy>::create();
+            g.trig.d = RefPtr<TrigDyn>::create();
+            if (tl_resetCarry && tl_resetCarry->valid) {
+                applyCarryOverToGame(g, *tl_resetCarry);
+            } else {
+                for (auto const& [item, value] : g.world->persistentItems) {
+                    if (value != 0 && item >= 0 && item <= 9999) g.trig.h->items[item] = value;
+                }
+                for (auto const& e : g.world->persistentItems) g.trig.h->persistItems.push_back(e.first);
+                for (auto const& e : g.world->persistentTimers) g.trig.h->persistTimers.push_back(e.first);
+                if (!g.world->carryTimers.empty()) {
+                    for (auto const& ts : g.world->carryTimers) {
+                        if (std::find(g.trig.h->persistTimers.begin(), g.trig.h->persistTimers.end(), ts.id) ==
+                            g.trig.h->persistTimers.end())
+                            g.trig.h->persistTimers.push_back(ts.id);
+                        trigger_impl::createTimer(g, ts.id, ts.time, ts.target, ts.stopEnabled, ts.running, false, ts.mod, ts.ignoreTW,
+                                    ts.group, nullptr, ts.uid, ts.control);
+                        if (int idx = trigger_impl::timerIndex(g, ts.id); idx >= 0) g.trig.h->timers[static_cast<size_t>(idx)].disabled = ts.disabled;
+                    }
+                } else {
+                    for (auto const& [tid, tval] : g.world->persistentTimers) {
+                        if (tid >= 0 && tid <= 9999)
+                            trigger_impl::createTimer(g, tid, tval, 0.0, false, false, true, 1.f, false, 0, nullptr, 0, 0);
+                    }
+                }
             }
-            for (auto const& e : g.world->persistentItems) g.trig.h->persistItems.push_back(e.first);
-            for (auto const& e : g.world->persistentTimers) g.trig.h->persistTimers.push_back(e.first);
+        } else if (tl_resetCarry && tl_resetCarry->valid && tl_resetCarry->attempts > 0) {
+            g.attempts = tl_resetCarry->attempts;
         }
         g.trig.camTrack =
                 g.trig.on && !g.world->cameraSimulable() && g.world->timeline && !g.world->timeline->cam.empty();
+    }
+
+    // fires registered OnDeath triggers (1812) synchronously during PlayLayer::destroyPlayer
+    void trigOnDeath(Game& g) {
+        if (!g.trig.on || !g.trig.h || g.trig.r().deaths.empty()) return;
+        std::vector<DeathAction> const deaths = g.trig.r().deaths;
+        for (DeathAction const& d : deaths) {
+            if (d.stopped || d.paused) continue;
+            trigger_impl::toggleGroupTriggered(g, d.group, d.activate, d.uid, d.control, &d.keys);
+        }
+    }
+
+    // advances pending spawnQueue entries during the post-death delay before resetLevel (0x1403406d0: 0x14036c5e0 runs while dead)
+    void trigSettleDeath(Game& g, double maxDelaySec) {
+        if (!g.trig.on || !g.trig.h || g.trig.r().spawnQueue.empty() || maxDelaySec <= 0.0) return;
+        EventGameScope const evScope(&g);
+        double const tps = (g.world && g.world->tps > 0.0) ? g.world->tps : 240.0;
+        double const dtSec = 1.0 / tps;
+        int const maxTicks = std::max(1, static_cast<int>(std::ceil(maxDelaySec * tps)));
+        for (int i = 0; i < maxTicks; ++i) {
+            auto const& sq = g.trig.r().spawnQueue;
+            if (sq.empty() || g.trig.spawnAbuse) break;
+            bool anyActive = false;
+            for (auto const& sp : sq)
+                if (!sp.paused && !sp.finished) {
+                    anyActive = true;
+                    break;
+                }
+            if (!anyActive) break;
+            g.commandIndex += 2;
+            trigBeginTick(g, dtSec, true, true);
+        }
+    }
+
+    // captures persistent items, persistent timers, and next attempt count as resetLevel carries them over
+    CarryOverState captureCarryOver(Game const& g, bool settleSpawns) {
+        CarryOverState out;
+        out.valid = true;
+        int const curAttempt = g.attempts > 0 ? g.attempts : (g.world ? g.world->attempts : 1);
+        out.attempts = curAttempt + (g.died ? 1 : 0);
+        if (!g.trig.on || !g.trig.h) return out;
+        Game settled;
+        Game const* src = &g;
+        if (settleSpawns && g.died && !g.trig.r().spawnQueue.empty()) {
+            settled = g;
+            trigSettleDeath(settled, 1.0);
+            src = &settled;
+        }
+        TrigHeavy const& H = src->trig.r();
+        std::vector<int> pItems = H.persistItems;
+        std::sort(pItems.begin(), pItems.end());
+        pItems.erase(std::unique(pItems.begin(), pItems.end()), pItems.end());
+        for (int id : pItems) {
+            if (id < 0 || id > 9999) continue;
+            int const val = trigger_impl::countForItem(*src, id);
+            if (val != 0) out.items.emplace_back(id, val);
+        }
+        std::vector<int> pTimers = H.persistTimers;
+        std::sort(pTimers.begin(), pTimers.end());
+        pTimers.erase(std::unique(pTimers.begin(), pTimers.end()), pTimers.end());
+        for (int id : pTimers) {
+            if (id < 0 || id > 9999) continue;
+            if (TimerItem const* t = trigger_impl::findTimer(*src, id)) {
+                PersistTimerState ts;
+                ts.id = t->id;
+                ts.time = t->time;
+                ts.target = t->target;
+                ts.mod = t->mod;
+                ts.running = t->running;
+                ts.stopEnabled = t->stopEnabled;
+                ts.ignoreTW = t->ignoreTW;
+                ts.disabled = t->disabled;
+                ts.group = t->group;
+                ts.uid = t->uid;
+                ts.control = t->control;
+                out.timers.push_back(ts);
+            }
+        }
+        return out;
+    }
+
+    // applies a CarryOverState onto a freshly reset trigger state
+    void applyCarryOverToGame(Game& g, CarryOverState const& co) {
+        if (co.attempts > 0) g.attempts = co.attempts;
+        if (!g.trig.on || !g.trig.h) return;
+        TrigHeavy& H = g.trig.w();
+        H.items.clear();
+        H.persistItems.clear();
+        H.persistTimers.clear();
+        H.timers.clear();
+        H.timerBuckets = 8;
+        for (auto const& [item, value] : co.items) {
+            if (item < 0 || item > 9999) continue;
+            if (value != 0) H.items[item] = value;
+            if (std::find(H.persistItems.begin(), H.persistItems.end(), item) == H.persistItems.end())
+                H.persistItems.push_back(item);
+        }
+        for (auto const& ts : co.timers) {
+            if (ts.id < 0 || ts.id > 9999) continue;
+            if (std::find(H.persistTimers.begin(), H.persistTimers.end(), ts.id) == H.persistTimers.end())
+                H.persistTimers.push_back(ts.id);
+            trigger_impl::createTimer(g, ts.id, ts.time, ts.target, ts.stopEnabled, ts.running, false, ts.mod, ts.ignoreTW, ts.group,
+                        nullptr, ts.uid, ts.control);
+            if (int idx = trigger_impl::timerIndex(g, ts.id); idx >= 0) g.trig.w().timers[static_cast<size_t>(idx)].disabled = ts.disabled;
+        }
+    }
+
+    // resets g to level start while carrying over persistent state and attempt count before pre-start triggers run
+    void resetGameWithCarryOver(Game& g, CarryOverState const& co) {
+        struct Guard {
+            CarryOverState const* prev;
+            explicit Guard(CarryOverState const* next) : prev(tl_resetCarry) { tl_resetCarry = next; }
+            ~Guard() { tl_resetCarry = prev; }
+        } const guard(&co);
+        g.reset();
     }
 
     // start of a step: clears the per step data and runs the spawn queue (updateSpawnTriggers of the game)
@@ -444,7 +610,7 @@ namespace ap::sim {
         bool const mOn = memoOn();
         uint64_t key = 0;
         uint64_t keysBefore = 0;
-        std::shared_ptr<TrigDyn> fullBefore;
+        RefPtr<TrigDyn> fullBefore;
         if (mOn) {
             key = mix64(mix64(trigHeavyHash(trig.r()), bits64(dtSec)), 0x5109ull);
             if (MemoEntry const* entry = memoLookup(trig, key)) {
@@ -505,7 +671,7 @@ namespace ap::sim {
         bool const mOn = memoOn();
         uint64_t key = 0;
         uint64_t keysBefore = 0;
-        std::shared_ptr<TrigDyn> fullBefore;
+        RefPtr<TrigDyn> fullBefore;
         if (mOn) {
             key = mix64(mix64(trigHeavyHash(trig.r()), bits64(dtSec)), 0x7173ull);
             if (gd2091) key = mix64(key, bits64(static_cast<double>(timeWarp)));
@@ -526,8 +692,18 @@ namespace ap::sim {
         static thread_local std::vector<int> ids;
         ids.clear();
         for (auto const& timer : trig.r().timers) ids.push_back(timer.id);
+        int hint = 0;
+        auto findTimerHint = [&](int id) -> int {
+            auto const& timers = trig.r().timers;
+            int const n = static_cast<int>(timers.size());
+            if (hint >= 0 && hint < n && timers[static_cast<size_t>(hint)].id == id) return hint;
+            if (hint + 1 >= 0 && hint + 1 < n && timers[static_cast<size_t>(hint + 1)].id == id) return ++hint;
+            int const idx = timerIndex(g, id);
+            if (idx >= 0) hint = idx;
+            return idx;
+        };
         for (int id : ids) {
-            int const index = timerIndex(g, id);
+            int const index = findTimerHint(id);
             if (index < 0) continue;
             {
                 TimerItem const& timer = trig.r().timers[static_cast<size_t>(index)];
@@ -550,8 +726,12 @@ namespace ap::sim {
                     }
                 }
             }
-            int const indexAfter = timerIndex(g, id);
+            int const indexAfter = findTimerHint(id);
             if (indexAfter < 0) continue;
+            if (trig.r().timeEvents.empty()) {
+                ++hint;
+                continue;
+            }
             for (size_t i = 0; i < trig.r().timeEvents.size();) {
                 TimeEvent const event = trig.r().timeEvents[i];
                 if (event.timer != id) {
@@ -581,6 +761,7 @@ namespace ap::sim {
                 }
                 ++i;
             }
+            ++hint;
         }
         tl_memoComp = false;
         if (!tl_sideEffect && !tl_pHit && mOn) memoCommit(key, trig, keysBefore, fullBefore);
@@ -626,7 +807,9 @@ namespace ap::sim {
     }
 
     // new search: each thread resets its memo usefulness counters
-    void trigMemoNewEpoch() { g_memoEpoch.fetch_add(1, std::memory_order_relaxed); }
+    void trigMemoNewEpoch() {
+        g_memoEpoch.fetch_add(1, std::memory_order_relaxed);
+    }
 
     // debug: prints the player part, tracked objects and memo commit counters, returns this thread's tl_dbg
     long const* trigMemoDbg() {
@@ -812,11 +995,17 @@ namespace ap::sim {
         }
         h = mix64(h, T.collided.size());
         for (auto const& e : T.collided.items) {
-            h = mix64(h, static_cast<uint64_t>(static_cast<uint32_t>(e.first)) * 2u + e.second);
+            int const id = (g.world && e.first >= 0 && static_cast<size_t>(e.first) < g.world->objs.size())
+                                   ? g.world->objs[static_cast<size_t>(e.first)].uid
+                                   : e.first;
+            h = mix64(h, static_cast<uint64_t>(static_cast<uint32_t>(id)) * 2u + e.second);
         }
         h = mix64(h, bits64(T.queuedTimeWarp));
         for (auto const& e : T.stateBlk) {
-            h = mix64(h, (static_cast<uint64_t>(static_cast<uint32_t>(e.first)) << 32) | static_cast<uint32_t>(e.second));
+            int const id = (g.world && e.first >= 0 && static_cast<size_t>(e.first) < g.world->objs.size())
+                                   ? g.world->objs[static_cast<size_t>(e.first)].uid
+                                   : e.first;
+            h = mix64(h, (static_cast<uint64_t>(static_cast<uint32_t>(id)) << 32) | static_cast<uint32_t>(e.second));
         }
         if (!T.afRing.empty()) {
             h = mix64(mix64(mix64(h, T.afHashObj ^ T.afHashP), (static_cast<uint64_t>(T.afU5) << 32) | T.afU6), static_cast<uint64_t>(static_cast<uint32_t>(T.afN)));

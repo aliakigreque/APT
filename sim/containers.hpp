@@ -13,6 +13,216 @@
 
 namespace ap::sim {
 
+    // Intrusive 8-byte ref-counted pointer with cache-line-isolated refcount header and bounded TLS recycling.
+    struct alignas(64) RefHdr {
+        mutable std::atomic<uint32_t> refs{1};
+        bool immortal = false;
+        RefHdr() = default;
+        RefHdr(RefHdr const&) noexcept {}
+        RefHdr& operator=(RefHdr const&) noexcept { return *this; }
+    };
+
+    template <typename T, size_t Cap>
+    struct RecycleBin {
+        std::vector<T*> items;
+        bool alive = true;
+        RecycleBin() { items.reserve(std::min<size_t>(Cap, 64)); }
+        ~RecycleBin() {
+            alive = false;
+            for (T* p : items) delete p;
+            items.clear();
+        }
+        void trim(size_t keep = 32) {
+            while (items.size() > keep) {
+                delete items.back();
+                items.pop_back();
+            }
+        }
+    };
+
+    template <typename T, size_t GlobalCap>
+    struct SpillPool {
+        std::atomic_flag lock = ATOMIC_FLAG_INIT;
+        T* items[GlobalCap]{};
+        size_t n = 0;
+        bool alive = true;
+        ~SpillPool() {
+            while (lock.test_and_set(std::memory_order_acquire)) {}
+            alive = false;
+            for (size_t i = 0; i < n; ++i) delete items[i];
+            n = 0;
+            lock.clear(std::memory_order_release);
+        }
+        size_t popBatch(std::vector<T*>& dst, size_t want) noexcept {
+            if (lock.test_and_set(std::memory_order_acquire)) return 0;
+            size_t got = 0;
+            if (alive) {
+                while (got < want && n > 0) {
+                    dst.push_back(items[--n]);
+                    ++got;
+                }
+            }
+            lock.clear(std::memory_order_release);
+            return got;
+        }
+        size_t pushBatch(std::vector<T*>& src, size_t give) noexcept {
+            if (lock.test_and_set(std::memory_order_acquire)) return 0;
+            size_t put = 0;
+            if (alive) {
+                while (put < give && n < GlobalCap && !src.empty()) {
+                    items[n++] = src.back();
+                    src.pop_back();
+                    ++put;
+                }
+            }
+            lock.clear(std::memory_order_release);
+            return put;
+        }
+        void trim(size_t keep = 0) noexcept {
+            while (lock.test_and_set(std::memory_order_acquire)) {}
+            if (alive) {
+                while (n > keep) delete items[--n];
+            }
+            lock.clear(std::memory_order_release);
+        }
+    };
+
+    inline std::atomic<bool> g_spillEnabled{false};
+
+    template <typename T>
+    struct RefCapOf {
+        static constexpr size_t value = 128;
+    };
+    template <typename T>
+        requires requires { T::kRecycleCap; }
+    struct RefCapOf<T> {
+        static constexpr size_t value = T::kRecycleCap;
+    };
+
+    template <typename T>
+    struct RefTraits {
+        static constexpr size_t kCap = RefCapOf<T>::value;
+        static constexpr size_t kBatch = 16;
+        static constexpr size_t kGlobalCap = kCap * 2;
+        static SpillPool<T, kGlobalCap>& spill() {
+            static SpillPool<T, kGlobalCap> p;
+            return p;
+        }
+        static RecycleBin<T, kCap>& bin() {
+            thread_local RecycleBin<T, kCap> b;
+            return b;
+        }
+        static T* allocNew() {
+            auto& b = bin();
+            if (b.alive && b.items.empty() && g_spillEnabled.load(std::memory_order_relaxed))
+                spill().popBatch(b.items, kBatch);
+            if (b.alive && !b.items.empty()) {
+                T* p = b.items.back();
+                b.items.pop_back();
+                p->resetForCreate();
+                p->refs.store(1, std::memory_order_relaxed);
+                return p;
+            }
+            return new T();
+        }
+        static T* allocClone(T const& o) {
+            auto& b = bin();
+            if (b.alive && b.items.empty() && g_spillEnabled.load(std::memory_order_relaxed))
+                spill().popBatch(b.items, kBatch);
+            if (b.alive && !b.items.empty()) {
+                T* p = b.items.back();
+                b.items.pop_back();
+                p->assignClone(o);
+                p->refs.store(1, std::memory_order_relaxed);
+                return p;
+            }
+            return new T(o);
+        }
+        static void destroy(T* p) noexcept {
+            if (p->immortal) return;
+            p->onRecycle();
+            auto& b = bin();
+            if (b.alive && !p->oversized()) {
+                if (b.items.size() >= kCap && g_spillEnabled.load(std::memory_order_relaxed))
+                    spill().pushBatch(b.items, kBatch);
+                if (b.items.size() < kCap) {
+                    b.items.push_back(p);
+                    return;
+                }
+            }
+            delete p;
+        }
+        static void trimEpoch(size_t keep = 32) noexcept {
+            bin().trim(keep);
+            spill().trim(0);
+        }
+    };
+
+    template <typename T>
+    class RefPtr {
+    public:
+        RefPtr() noexcept = default;
+        RefPtr(std::nullptr_t) noexcept {}
+        RefPtr(RefPtr const& o) noexcept : m_p(o.m_p) {
+            if (m_p) m_p->refs.fetch_add(1, std::memory_order_relaxed);
+        }
+        RefPtr(RefPtr&& o) noexcept : m_p(o.m_p) { o.m_p = nullptr; }
+        ~RefPtr() noexcept { reset(); }
+
+        RefPtr& operator=(RefPtr const& o) noexcept {
+            if (m_p != o.m_p) {
+                T* old = m_p;
+                m_p = o.m_p;
+                if (m_p) m_p->refs.fetch_add(1, std::memory_order_relaxed);
+                if (old && old->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) RefTraits<T>::destroy(old);
+            }
+            return *this;
+        }
+        RefPtr& operator=(RefPtr&& o) noexcept {
+            if (this != &o) {
+                T* old = m_p;
+                m_p = o.m_p;
+                o.m_p = nullptr;
+                if (old && old->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) RefTraits<T>::destroy(old);
+            }
+            return *this;
+        }
+        RefPtr& operator=(std::nullptr_t) noexcept {
+            reset();
+            return *this;
+        }
+
+        void reset() noexcept {
+            if (m_p) {
+                T* old = m_p;
+                m_p = nullptr;
+                if (old->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) RefTraits<T>::destroy(old);
+            }
+        }
+        void swap(RefPtr& o) noexcept { std::swap(m_p, o.m_p); }
+        T* get() const noexcept { return m_p; }
+        T& operator*() const noexcept { return *m_p; }
+        T* operator->() const noexcept { return m_p; }
+        explicit operator bool() const noexcept { return m_p != nullptr; }
+        long use_count() const noexcept { return m_p ? static_cast<long>(m_p->refs.load(std::memory_order_acquire)) : 0; }
+
+        friend bool operator==(RefPtr const& a, RefPtr const& b) noexcept { return a.m_p == b.m_p; }
+        friend bool operator!=(RefPtr const& a, RefPtr const& b) noexcept { return a.m_p != b.m_p; }
+        friend bool operator==(RefPtr const& a, std::nullptr_t) noexcept { return a.m_p == nullptr; }
+        friend bool operator!=(RefPtr const& a, std::nullptr_t) noexcept { return a.m_p != nullptr; }
+
+        static RefPtr adopt(T* p) noexcept {
+            RefPtr r;
+            r.m_p = p;
+            return r;
+        }
+        static RefPtr create() { return adopt(RefTraits<T>::allocNew()); }
+        static RefPtr clone(T const& o) { return adopt(RefTraits<T>::allocClone(o)); }
+
+    private:
+        T* m_p = nullptr;
+    };
+
     template <typename T, int N>
     struct SmallVec {
         T data[N]{};
@@ -80,6 +290,143 @@ namespace ap::sim {
             for (int j = i; j + 1 < n; ++j) data[j] = data[j + 1];
             --n;
             data[n] = T{};
+        }
+    };
+
+    // Small-buffer vector with heap overflow: zero heap allocs for size <= N, lossless beyond N.
+    template <typename T, int N>
+    struct FlexVec {
+        int n = 0;
+        int cap = N;
+        T* heap = nullptr;
+        T data[N]{};
+
+        FlexVec() = default;
+
+        FlexVec(FlexVec const& o) : n(o.n), cap(N), heap(nullptr) {
+            if (n > 0) {
+                if (o.heap) {
+                    int const allocCap = std::max(n, N);
+                    heap = new T[static_cast<size_t>(allocCap)];
+                    cap = allocCap;
+                    std::copy_n(o.heap, n, heap);
+                } else {
+                    std::copy_n(o.data, n, data);
+                }
+            }
+        }
+
+        FlexVec(FlexVec&& o) noexcept : n(o.n), cap(o.cap), heap(o.heap) {
+            if (!o.heap && n > 0) std::copy_n(o.data, n, data);
+            o.n = 0;
+            o.cap = N;
+            o.heap = nullptr;
+        }
+
+        FlexVec& operator=(FlexVec const& o) {
+            if (this == &o) return *this;
+            int const on = o.n;
+            if (on == 0) {
+                n = 0;
+                return *this;
+            }
+            if (!o.heap) {
+                if (heap && cap < on) {
+                    delete[] heap;
+                    heap = nullptr;
+                    cap = N;
+                    std::copy_n(o.data, on, data);
+                } else if (heap) {
+                    std::copy_n(o.data, on, heap);
+                } else {
+                    std::copy_n(o.data, on, data);
+                }
+                n = on;
+                return *this;
+            }
+            if (!heap || cap < on) {
+                delete[] heap;
+                int const allocCap = std::max(on, N);
+                heap = new T[static_cast<size_t>(allocCap)];
+                cap = allocCap;
+            }
+            std::copy_n(o.heap, on, heap);
+            n = on;
+            return *this;
+        }
+
+        FlexVec& operator=(FlexVec&& o) noexcept {
+            if (this == &o) return *this;
+            delete[] heap;
+            n = o.n;
+            cap = o.cap;
+            heap = o.heap;
+            if (!o.heap && n > 0) std::copy_n(o.data, n, data);
+            o.n = 0;
+            o.cap = N;
+            o.heap = nullptr;
+            return *this;
+        }
+
+        ~FlexVec() { delete[] heap; }
+
+        T* buf() { return heap ? heap : data; }
+        T const* buf() const { return heap ? heap : data; }
+
+        int size() const { return n; }
+        bool empty() const { return n == 0; }
+        void clear() { n = 0; }
+
+        T* begin() { return buf(); }
+        T* end() { return buf() + n; }
+        T const* begin() const { return buf(); }
+        T const* end() const { return buf() + n; }
+        T& operator[](int i) { return buf()[i]; }
+        T const& operator[](int i) const { return buf()[i]; }
+        T& back() { return buf()[n - 1]; }
+        T const& back() const { return buf()[n - 1]; }
+
+        void grow() {
+            int const newCap = cap < 16 ? 16 : cap * 2;
+            T* next = new T[static_cast<size_t>(newCap)];
+            std::copy_n(buf(), n, next);
+            delete[] heap;
+            heap = next;
+            cap = newCap;
+        }
+
+        void push_back(T const& value) {
+            if (n >= cap) grow();
+            buf()[n++] = value;
+        }
+
+        bool contains(T const& value) const {
+            T const* p = buf();
+            for (int i = 0; i < n; ++i)
+                if (p[i] == value) return true;
+            return false;
+        }
+
+        bool insert(T const& value) {
+            if (contains(value)) return false;
+            push_back(value);
+            return true;
+        }
+
+        size_t count(T const& value) const { return contains(value) ? 1 : 0; }
+
+        void erase(T const& value) {
+            T* p = buf();
+            int w = 0;
+            for (int i = 0; i < n; ++i)
+                if (!(p[i] == value)) p[w++] = p[i];
+            n = w;
+        }
+
+        void eraseAt(int i) {
+            T* p = buf();
+            for (int j = i; j + 1 < n; ++j) p[j] = p[j + 1];
+            --n;
         }
     };
 
@@ -226,13 +573,24 @@ namespace ap::sim {
             }
         };
 
-        struct Chunk {
+        struct Chunk : RefHdr {
             Item e[CH];
             HashSlot hash;
             HashSlot keys;
+            void assignClone(Chunk const& o) { *this = o; }
+            void resetForCreate() {
+                hash.v.store(0, std::memory_order_relaxed);
+                keys.v.store(0, std::memory_order_relaxed);
+            }
+            void onRecycle() noexcept {
+                if constexpr (!std::is_trivially_destructible_v<Item>) {
+                    for (int i = 0; i < CH; ++i) e[i] = Item{};
+                }
+            }
+            bool oversized() const noexcept { return false; }
         };
 
-        std::vector<std::shared_ptr<Chunk>> chunks;
+        std::vector<RefPtr<Chunk>> chunks;
         size_t n = 0;
         typename FlatMap<K, V, BW>::Bloom bloom;
 
@@ -260,7 +618,7 @@ namespace ap::sim {
         // returns chunk c, copying it first if it is shared
         Chunk& uniq(size_t c) {
             auto& ptr = chunks[c];
-            if (ptr.use_count() > 1) ptr = std::make_shared<Chunk>(*ptr);
+            if (ptr.use_count() > 1) ptr = RefPtr<Chunk>::clone(*ptr);
             ptr->hash.v.store(0, std::memory_order_relaxed);
             ptr->keys.v.store(0, std::memory_order_relaxed);
             return *ptr;
@@ -362,7 +720,7 @@ namespace ap::sim {
 
         // inserts an item at position p
         void insertAt(size_t p, Item const& item) {
-            if (n % CH == 0) chunks.push_back(std::make_shared<Chunk>());
+            if (n % CH == 0) chunks.push_back(RefPtr<Chunk>::create());
             ++n;
             size_t const last = (n - 1) / CH;
             size_t const pc = p / CH;
@@ -427,7 +785,7 @@ namespace ap::sim {
             chunks.resize(c0);
             n = c0 * CH;
             for (Item const& item : tail) {
-                if (n % CH == 0) chunks.push_back(std::make_shared<Chunk>());
+                if (n % CH == 0) chunks.push_back(RefPtr<Chunk>::create());
                 chunks.back()->e[n % CH] = item;
                 ++n;
             }
@@ -483,6 +841,52 @@ namespace ap::sim {
         void erase(K const& key) {
             auto it = std::lower_bound(items.begin(), items.end(), key);
             if (it != items.end() && *it == key) items.erase(it);
+        }
+    };
+
+    // FlatSet<std::pair<int, int>> with an O(1) order-independent XOR content hash matching search_maps.cpp.
+    struct PairFlatSet : FlatSet<std::pair<int, int>> {
+        mutable uint64_t hashVal = 0;
+        mutable bool hashDirty = false;
+
+        static uint64_t entryHash(std::pair<int, int> const& id) noexcept {
+            uint64_t const pair = (static_cast<uint64_t>(static_cast<uint32_t>(id.first)) << 32) |
+                                  static_cast<uint32_t>(id.second);
+            return pair * 0xbf58476d1ce4e5b9ull;
+        }
+
+        void clear() {
+            items.clear();
+            hashVal = 0;
+            hashDirty = false;
+        }
+
+        void insert(std::pair<int, int> const& key) {
+            auto it = std::lower_bound(items.begin(), items.end(), key);
+            if (it == items.end() || *it != key) {
+                items.insert(it, key);
+                if (!hashDirty) hashVal ^= entryHash(key);
+            }
+        }
+
+        void erase(std::pair<int, int> const& key) {
+            auto it = std::lower_bound(items.begin(), items.end(), key);
+            if (it != items.end() && *it == key) {
+                items.erase(it);
+                if (!hashDirty) hashVal ^= entryHash(key);
+            }
+        }
+
+        void invalidateHash() noexcept { hashDirty = true; }
+
+        uint64_t hash() const noexcept {
+            if (hashDirty) {
+                uint64_t h = 0;
+                for (auto const& id : items) h ^= entryHash(id);
+                hashVal = h;
+                hashDirty = false;
+            }
+            return hashVal;
         }
     };
 

@@ -5,6 +5,7 @@
 #include <Geode/Geode.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 
 namespace ap {
@@ -13,6 +14,12 @@ namespace ap {
         int maxCps = 12;
         int beamWidth = 150;
         int timeLimit = 0;
+
+        bool tpsBypass = false;
+        double tpsValue = 240.0;
+        bool centerClicks = false;
+        bool humanClicks = false;
+        bool antiSecretWay = true;
 
         bool safeMode = true;
         bool autoReset = false;
@@ -26,8 +33,16 @@ namespace ap {
         static Settings& get();
         void reload();
 
-        // min ticks between two presses, 240 ticks per second
-        int minGapTicks() const { return maxCps > 0 ? std::max(1, 240 / maxCps) : 1; }
+        double configuredTps() const;
+        double effectiveTps() const;
+
+        // min ticks between two presses at the active TPS (exact 240 / maxCps at 240 TPS)
+        int minGapTicks() const {
+            if (maxCps <= 0) return 1;
+            double const tps = effectiveTps();
+            if (tps == 240.0) return std::max(1, 240 / maxCps);
+            return std::max(1, static_cast<int>(std::llround(tps / static_cast<double>(maxCps))));
+        }
     };
 
     inline constexpr char const* kStatusCorners[] = {"Top left", "Top right", "Bottom left", "Bottom right"};

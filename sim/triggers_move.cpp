@@ -51,7 +51,7 @@ namespace ap::sim {
                 bool computed;
                 uint64_t mkey;
                 uint64_t keysBefore;
-                std::shared_ptr<TrigDyn> fullBefore;
+                RefPtr<TrigDyn> fullBefore;
                 // how far the player moved this step, for the moves locked to the player (zero after a death or a big jump)
                 Flow measurePlayerMove();
                 // which commands lock to the player or the camera, and which follow or advanced follow the player
@@ -74,6 +74,7 @@ namespace ap::sim {
                     bool refused = false;
                 };
                 static inline thread_local std::vector<Pending> pending;
+                static inline thread_local KeySlotTable<8> pendingIdx;
                 struct KfRot {
                     int target;
                     double rot;
@@ -197,15 +198,16 @@ namespace ap::sim {
             hasFollowY = false;
             hasFollow = false;
             for (auto const& c : T->r().M().cmds) {
-                if (c.disabled || c.type != CmdType::Move || c.finishRelated) continue;
+                if (c.disabled) continue;
+                if (c.type != CmdType::Move) {
+                    if (c.type == CmdType::FollowY) hasFollowY = true;
+                    if (c.type == CmdType::Follow) hasFollow = true;
+                    continue;
+                }
+                if (c.finishRelated) continue;
                 if (c.lockPX) lockPX = true;
                 if (c.lockPY) lockPY = true;
                 if (c.lockCX || c.lockCY) lockCam = true;
-            }
-            for (auto const& c : T->r().M().cmds) {
-                if (c.disabled) continue;
-                if (c.type == CmdType::FollowY) hasFollowY = true;
-                if (c.type == CmdType::Follow) hasFollow = true;
             }
             lockP = lockPX || lockPY;
             hasAdv = false;
@@ -247,6 +249,9 @@ namespace ap::sim {
             pruneTick = !g.p1.isGoingLeft && (g.tick & 63) == 0;
             cellBehind = World::cellOf(static_cast<double>(g.p1.x)) - 12;
             key = 0;
+            followY.clear();
+            computed = true;
+            mkey = 0;
             if (useMemo) {
                 key = mix64(mix64(mix64(trigHeavyHash(T->r()), bits64(dtSec)), bits64(dtPhys)), 0x3011ull);
                 if (!T->afRing.empty())
@@ -255,11 +260,6 @@ namespace ap::sim {
                 if (lockPX) key = mix64(key, bits64(T->playerDx));
                 if (lockPY) key = mix64(key, bits64(T->playerDy));
                 if (lockCam) key = mix64(mix64(key, bits64(g.cam.sdx)), bits64(g.cam.sdy));
-            }
-            followY.clear();
-            computed = true;
-            mkey = 0;
-            if (useMemo) {
                 if (MemoEntry const* m = memoLookup(*T, key)) {
                     followY = m->fy;
                     computed = false;
@@ -312,9 +312,25 @@ namespace ap::sim {
         }
 
         auto MoveStep::pendingFor(int group) -> Pending& {
+            if (pending.size() >= 8) {
+                uint64_t const gk = static_cast<uint64_t>(static_cast<uint32_t>(group));
+                int const found = pendingIdx.find(gk, [&](int i) { return pending[static_cast<size_t>(i)].group == group; });
+                if (found >= 0) return pending[static_cast<size_t>(found)];
+                int const idx = static_cast<int>(pending.size());
+                pending.push_back(Pending{group, 0.0, 0.0, false, false, {}});
+                pendingIdx.add(gk, idx);
+                return pending.back();
+            }
             for (auto& p : pending)
                 if (p.group == group) return p;
+            int const idx = static_cast<int>(pending.size());
             pending.push_back(Pending{group, 0.0, 0.0, false, false, {}});
+            if (pending.size() == 8) {
+                pendingIdx.clear();
+                for (int i = 0; i < static_cast<int>(pending.size()); ++i)
+                    pendingIdx.add(static_cast<uint64_t>(static_cast<uint32_t>(pending[static_cast<size_t>(i)].group)), i);
+            }
+            (void)idx;
             return pending.back();
         }
 
@@ -360,7 +376,7 @@ namespace ap::sim {
                 if (cur) u.old = *cur;
                 tl_jr->undo.push_back(u);
             }
-            TrigHeavy& H2 = T->w();
+            TrigHeavy& H2 = T->wm();
             GroupOff& off = H2.Mw().groupOff[static_cast<short>(target)];
             markGroupMoved(H2, static_cast<short>(target));
             if (off.stamp != tickStamp(g)) {
@@ -507,7 +523,7 @@ namespace ap::sim {
             }
             DRotA a{};
             a.trig = e.trig;
-            a.easing = trigObj.dynEasing < 1 ? 1 : trigObj.dynEasing;
+            a.easing = trigOfObj(g, trigObj).dynEasing < 1 ? 1 : trigOfObj(g, trigObj).dynEasing;
             for (int k = 0; k < 7; ++k) {
                 a.ref[k] = refs[k];
                 a.own[k] = refs[k] != kRefNone && isPO(g, refs[k]);
@@ -682,8 +698,9 @@ namespace ap::sim {
                 tl_fyHit = false;
                 if (tl_fyExcl) tl_dBefore = T->d;
             }
-            H = &(T->w());
+            H = &(T->wm());
             pending.clear();
+            pendingIdx.clear();
             rotReg.clear();
             tfReg.clear();
             kfDmc.clear();
@@ -800,7 +817,7 @@ namespace ap::sim {
         auto MoveStep::stepDynamicRotations() -> void {
             dynRs.clear();
             if (!T->r().M().drots.empty()) {
-                auto& list = T->w().Mw().drots;
+                auto& list = T->wm().Mw().drots;
                 for (size_t i = 0; i < list.size();) {
                     DynRot& e = list[i];
                     if (e.kind != 0) {
@@ -812,7 +829,8 @@ namespace ap::sim {
                         continue;
                     }
                     Obj const& trigObj = objAt(g, e.trig);
-                    float const dur = trigObj.duration;
+                    ObjTrig const& trigP = trigAt(g, e.trig);
+                    float const dur = trigP.duration;
                     float const left = dur - e.elapsed;
                     DynR r{e.target, e.center, 0.f, false, false};
                     if ((left <= 0.f && dur != -1.f && !e.first) || e.stop || e.pause) {
@@ -832,18 +850,18 @@ namespace ap::sim {
                         e.first = 0;
                     r.dr = deferAngle(e, trigObj);
                     if (r.dr < 0) {
-                        float const angle = rotateTargetAngle(g, trigObj, e.c, e.t, e.a, e.mnx, e.mny, e.mxx, e.mxy);
-                        int const easing = trigObj.dynEasing < 1 ? 1 : trigObj.dynEasing;
+                        float const angle = rotateTargetAngle(g, trigObj, trigP, e.c, e.t, e.a, e.mnx, e.mny, e.mxx, e.mxy);
+                        int const easing = trigP.dynEasing < 1 ? 1 : trigP.dynEasing;
                         r.rot = angle / static_cast<float>(easing);
                     }
                     dynRs.push_back(r);
                     ++i;
                 }
             }
-            T->w();
+            T->wm();
             for (auto const& e : T->r().M().drots) {
                 if (e.kind != 1) continue;
-                int const targetGroup = objAt(g, e.trig).targetGroup;
+                int const targetGroup = trigAt(g, e.trig).targetGroup;
                 for (auto& p : pending)
                     if (p.group == targetGroup) p.refused = true;
             }
@@ -894,7 +912,7 @@ namespace ap::sim {
         auto MoveStep::applyTransforms() -> void {
             for (auto const& tr : tfReg) {
                 if (tr.kind == 0) {
-                    GroupCmd& c = T->w().Mw().cmds[static_cast<size_t>(tr.i)];
+                    GroupCmd& c = T->wm().Mw().cmds[static_cast<size_t>(tr.i)];
                     if (c.type != CmdType::Transform || c.disabled) continue;
                     double const progNow = c.rotVal;
                     double const progPrev = c.rotAccPrev;
@@ -951,7 +969,7 @@ namespace ap::sim {
                     }
                     applyRotation(e.target, rotCenterOf(e.target, e.center), rot, rotObj, e.finishing, e.dr);
                 }
-                for (auto& c : T->w().Mw().cmds)
+                for (auto& c : T->wm().Mw().cmds)
                     if (c.type == CmdType::Rotate && !c.disabled) c.processed = true;
             }
             {
@@ -963,7 +981,7 @@ namespace ap::sim {
                     }
                 }
                 if (anyMove) {
-                    auto& list = T->w().Mw().drots;
+                    auto& list = T->wm().Mw().drots;
                     for (size_t i = 0; i < list.size();) {
                         DynRot& e = list[i];
                         if (e.kind != 1 || (e.pause && !e.pauseOnce)) {
@@ -971,7 +989,8 @@ namespace ap::sim {
                             continue;
                         }
                         Obj const& trigObj = objAt(g, e.trig);
-                        float const dur = trigObj.duration;
+                        ObjTrig const& trigP = trigAt(g, e.trig);
+                        float const dur = trigP.duration;
                         float elapsed = e.elapsed;
                         float const prev = e.prevD;
                         float const left = dur - elapsed;
@@ -994,9 +1013,9 @@ namespace ap::sim {
                             }
                         } else
                             e.first = 0;
-                        float const t = elapsed / dur;
+                        float const t = dur <= 0.f ? 1.f : elapsed / dur;
                         float const ePrev = e.eased;
-                        float eased = easedValue(t, trigObj.easing, trigObj.easingRate);
+                        float eased = easedValue(t, trigP.easing, trigP.easingRate);
                         if (eased == 1.f && dt < left)
                             eased = eased + ((1.f < e.eased || e.eased == 1.f) ? -0.0001f : 0.0001f);
                         e.eased = eased;
@@ -1004,7 +1023,7 @@ namespace ap::sim {
                         float f = rem == 0.f ? 0.f : (eased * dur - prev) / rem;
                         if (dur <= 0.f) f = 1.f;
                         bool const dir = trigObj.tf(Obj::TF_DirSnap);
-                        float const k = dir ? (dur <= 0.f ? 1.f : rem / dur) * trigObj.dirDistance : 0.f;
+                        float const k = dir ? (dur <= 0.f ? 1.f : rem / dur) * trigP.dirDistance : 0.f;
                         (void)ePrev;
                         Pending* pn = nullptr;
                         for (auto& p : pending) {
@@ -1175,7 +1194,8 @@ namespace ap::sim {
         auto MoveStep::applyFollows() -> void {
             {
                 struct FNode {
-                    int key, target, center;
+                    uint64_t key;
+                    int target, center;
                     double mx, my;
                     bool finish;
                 };
@@ -1183,7 +1203,8 @@ namespace ap::sim {
                 fnodes.clear();
                 for (auto const& c : T->r().M().cmds) {
                     if (c.type != CmdType::Follow || c.disabled) continue;
-                    int const key = c.target * 1000 + c.center;
+                    uint64_t const key = (static_cast<uint64_t>(static_cast<uint32_t>(c.target)) << 32) |
+                                         static_cast<uint32_t>(c.center);
                     FNode* node = nullptr;
                     for (auto& f : fnodes) {
                         if (f.key == key) {
@@ -1234,7 +1255,7 @@ namespace ap::sim {
         // clears the deltas of the commands for the next step
         auto MoveStep::clearDeltas() -> void {
             {
-                TrigHeavy& H4 = T->w();
+                TrigHeavy& H4 = T->wm();
                 for (auto& c : H4.Mw().cmds) {
                     if (c.disabled) continue;
                     c.deltaX = 0;
@@ -1581,7 +1602,7 @@ namespace ap::sim {
                         if (g.rotOvN && g.rotOvFind(ref)) r -= 90.f;
                         return r;
                     };
-                    float const angle = rotateTargetAngleWith(objAt(g, a.trig), a.ref[0], a.ref[1], a.ref[2], a.ref[3],
+                    float const angle = rotateTargetAngleWith(objAt(g, a.trig), trigAt(g, a.trig), a.ref[0], a.ref[1], a.ref[2], a.ref[3],
                                                             a.ref[4], a.ref[5], a.ref[6], pos, rot);
                     tl_drVal[static_cast<size_t>(o.t0)] = angle / static_cast<float>(a.easing);
                     break;
@@ -1734,10 +1755,47 @@ namespace ap::sim {
                     return;
                 }
             }
-            Game const snap = g;
-            auto jr = std::make_shared<Journal>();
+            bool hasKf = false;
+            for (auto const& c : T.r().M().cmds) {
+                if (c.type == CmdType::Keyframe) {
+                    hasKf = true;
+                    break;
+                }
+            }
+            Game fullSnap;
+            bool const savedFullH = hasKf || T.h.use_count() > 1;
+            RefPtr<TrigHeavy> snapH;
+            RefPtr<TrigMotion> snapMo;
+            bool snapAnyMotion = false;
+            RefPtr<TrigDyn> snapD;
+            RefPtr<TrigPv> snapPv;
+            std::vector<uint64_t> snapSpawned;
+            unsigned snapSpawnRepeats = 0;
+            bool snapSpawnAbuse = false;
+            float snapPlayerDx = 0.f;
+            float snapPlayerDy = 0.f;
+            unsigned snapItemChanges = 0;
+            if (hasKf) {
+                fullSnap = g;
+            } else {
+                if (savedFullH)
+                    snapH = T.h;
+                else {
+                    snapMo = T.h->mo;
+                    snapAnyMotion = T.h->anyMotion;
+                }
+                snapD = T.d;
+                snapPv = T.pv;
+                if (!T.spawnedThisTick.items.empty()) snapSpawned = T.spawnedThisTick.items;
+                snapSpawnRepeats = T.spawnRepeats;
+                snapSpawnAbuse = T.spawnAbuse;
+                snapPlayerDx = T.playerDx;
+                snapPlayerDy = T.playerDy;
+                snapItemChanges = g.itemChanges;
+            }
+            auto jr = RefPtr<Journal>::create();
             uint64_t const keysBefore = dynKeysHash(T.rd());
-            std::shared_ptr<TrigDyn> const fullBefore = T.d;
+            RefPtr<TrigDyn> const fullBefore = T.d;
             tl_dynDep = 0;
             tl_itemDelta = 0;
             tl_sideEffect = false;
@@ -1777,7 +1835,25 @@ namespace ap::sim {
             }
             areaRecord(false);
             ++tl_pStat[2];
-            g = snap;
+            if (hasKf) {
+                g = fullSnap;
+            } else {
+                if (savedFullH)
+                    T.h = std::move(snapH);
+                else {
+                    T.h->mo = std::move(snapMo);
+                    T.h->anyMotion = snapAnyMotion;
+                    T.h->hashValid = false;
+                }
+                T.d = std::move(snapD);
+                T.pv = std::move(snapPv);
+                T.spawnedThisTick.items = std::move(snapSpawned);
+                T.spawnRepeats = snapSpawnRepeats;
+                T.spawnAbuse = snapSpawnAbuse;
+                T.playerDx = snapPlayerDx;
+                T.playerDy = snapPlayerDy;
+                g.itemChanges = snapItemChanges;
+            }
             {
                 if (tl_pHitUntil.size() > 1024) tl_pHitUntil.clear();
                 PHit& hit = tl_pHitUntil[psig];
@@ -1810,20 +1886,27 @@ namespace ap::sim {
         // eased value of v (0..1), interpolated in the buffer like getEasedAreaValue
         float areaEase(float v, int type, float rate) {
             if (type == 0) return v;
-            EaseBuf const* buf = nullptr;
-            for (auto const& e : tl_easeBufs) {
-                if (e.type == type && e.rate == rate) {
-                    buf = &e;
-                    break;
-                }
+            static thread_local KeySlotTable<7> easeIdx;
+            static thread_local bool easeInit = false;
+            if (!easeInit) {
+                easeInit = true;
+                tl_easeBufs.reserve(64);
             }
+            uint64_t const ek = mix64(static_cast<uint64_t>(static_cast<uint32_t>(type)), bits64(rate));
+            int found = easeIdx.find(ek, [&](int i) {
+                EaseBuf const& e = tl_easeBufs[static_cast<size_t>(i)];
+                return e.type == type && e.rate == rate;
+            });
+            EaseBuf const* buf = found >= 0 ? &tl_easeBufs[static_cast<size_t>(found)] : nullptr;
             if (!buf) {
                 EaseBuf newBuf;
                 newBuf.type = type;
                 newBuf.rate = rate;
                 for (int i = 0; i <= 100; ++i) newBuf.t[i] = easedValue(static_cast<float>(i) / 100.f, type, rate);
                 newBuf.t[101] = newBuf.t[100];
+                int const idx = static_cast<int>(tl_easeBufs.size());
                 tl_easeBufs.push_back(newBuf);
+                if (tl_easeBufs.size() <= 64) easeIdx.add(ek, idx);
                 buf = &tl_easeBufs.back();
             }
             int k = static_cast<int>(v * 100.f);

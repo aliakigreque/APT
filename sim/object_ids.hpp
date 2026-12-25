@@ -1,4 +1,4 @@
-// Object ids of Geometry Dash 2.2081 that the simulator tests by id (the editor's object numbers, also saved in the
+// Object ids of Geometry Dash 2.2091 that the simulator tests by id (the editor's object numbers, also saved in the
 // level string as key 1). Triggers dispatched in a switch keep their number there, next to the function they call.
 
 #pragma once

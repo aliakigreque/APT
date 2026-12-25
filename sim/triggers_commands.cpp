@@ -236,10 +236,37 @@ namespace ap::sim {
             }
             if (hash == 0) hash = 1;
             KfDynPool& pool = kfDynPool();
+            struct PutCacheEntry {
+                uint64_t hash = 0;
+                int anim = -1;
+                std::vector<World::KfKeyState> st;
+                uint64_t key = 0;
+            };
+            thread_local std::vector<PutCacheEntry> localPut;
+            thread_local uint64_t localPutGen = ~0ull;
+            thread_local uint64_t localPutSig = 0;
+            uint64_t const wsig = kfWorldSig(w);
+            uint64_t const pgen = pool.gen.load(std::memory_order_acquire);
+            if (localPutGen != pgen || localPutSig != wsig) {
+                localPut.clear();
+                localPutGen = pgen;
+                localPutSig = wsig;
+            }
+            for (auto const& ce : localPut) {
+                if (ce.hash != hash || ce.anim != anim || ce.st.size() != states.size()) continue;
+                bool same = true;
+                for (size_t i = 0; same && i < states.size(); ++i) {
+                    same = ce.st[i].px == states[i].px && ce.st[i].py == states[i].py &&
+                           ce.st[i].sx == states[i].sx && ce.st[i].sy == states[i].sy &&
+                           ce.st[i].rotX == states[i].rotX && ce.st[i].rotY == states[i].rotY;
+                }
+                if (same) return ce.key;
+            }
+            uint64_t const inHash = hash;
             std::lock_guard<std::mutex> lock(pool.m);
-            if (pool.sig != kfWorldSig(w)) {
+            if (pool.sig != wsig) {
                 pool.map.clear();
-                pool.sig = kfWorldSig(w);
+                pool.sig = wsig;
                 pool.gen.fetch_add(1, std::memory_order_acq_rel);
             }
             for (;;) {
@@ -250,7 +277,10 @@ namespace ap::sim {
                 for (size_t i = 0; same && i < states.size(); ++i) {
                     same = existing.st[i].px == states[i].px && existing.st[i].py == states[i].py && existing.st[i].sx == states[i].sx && existing.st[i].sy == states[i].sy && existing.st[i].rotX == states[i].rotX && existing.st[i].rotY == states[i].rotY;
                 }
-                if (same) return hash;
+                if (same) {
+                    if (localPut.size() < 128) localPut.push_back(PutCacheEntry{inHash, anim, states, hash});
+                    return hash;
+                }
                 hash = hash * 0x9e3779b97f4a7c15ull + 1;
                 if (hash == 0) hash = 1;
             }
@@ -266,6 +296,7 @@ namespace ap::sim {
             for (auto const& e : path->A.e)
                 if (e.spawnGroup > 0) path->A.spawns = true;
             pool.map.emplace(hash, std::move(path));
+            if (localPut.size() < 128) localPut.push_back(PutCacheEntry{inHash, anim, states, hash});
             return hash;
         }
 
@@ -465,34 +496,35 @@ namespace ap::sim {
         }
 
         // rotateTargetAngle of the game: rotation that turns the target toward the aim, clamped by min / max objects
-        float rotateTargetAngle(Game& g, Obj const& trig, int center, int target, int aim, int mnx, int mny, int mxx, int mxy) {
+        float rotateTargetAngle(Game& g, Obj const& trigObj, ObjTrig const& trig, int center, int target, int aim, int mnx, int mny, int mxx, int mxy) {
             return rotateTargetAngleWith(
-                    trig, center, target, aim, mnx, mny, mxx, mxy, [&g](int ref) { return refPos(g, ref); },
+                    trigObj, trig, center, target, aim, mnx, mny, mxx, mxy, [&g](int ref) { return refPos(g, ref); },
                     [&g](int ref) { return refRot(g, ref); });
         }
 
         // triggerDynamicRotateCommand of the game: center, target and aim resolved now, in that order
         void triggerDynamicRotateCommand(Game& g, int idx, Obj const& o) {
-            int const centerRef = tryGetObjectRef(g, o.centerGroup != 0 ? o.centerGroup : o.targetGroup);
-            int const targetRef = tryGetObjectRef(g, o.targetGroup);
+            ObjTrig const& ot = trigOfObj(g, o);
+            int const centerRef = tryGetObjectRef(g, ot.centerGroup != 0 ? ot.centerGroup : ot.targetGroup);
+            int const targetRef = tryGetObjectRef(g, ot.targetGroup);
             int aimRef = playerRef(g, o);
-            if (aimRef == kRefNone) aimRef = tryGetObjectRef(g, o.rotTarget);
+            if (aimRef == kRefNone) aimRef = tryGetObjectRef(g, ot.rotTarget);
             if (centerRef == kRefNone || aimRef == kRefNone || targetRef == kRefNone) return;
             DynRot rot;
             rot.trig = idx;
             rot.uid = o.uid;
-            rot.control = o.controlID;
-            rot.target = o.targetGroup;
-            rot.center = o.centerGroup;
+            rot.control = ot.controlID;
+            rot.target = ot.targetGroup;
+            rot.center = ot.centerGroup;
             rot.c = centerRef;
             rot.a = aimRef;
             rot.t = targetRef;
-            rot.mnx = tryGetObjectRef(g, o.rotMinX);
-            rot.mny = tryGetObjectRef(g, o.rotMinY);
-            rot.mxx = tryGetObjectRef(g, o.rotMaxX);
-            rot.mxy = tryGetObjectRef(g, o.rotMaxY);
+            rot.mnx = tryGetObjectRef(g, ot.rotMinX);
+            rot.mny = tryGetObjectRef(g, ot.rotMinY);
+            rot.mxx = tryGetObjectRef(g, ot.rotMaxX);
+            rot.mxy = tryGetObjectRef(g, ot.rotMaxY);
             rot.first = 1;
-            if (!g.world->relevantGroup(o.targetGroup)) return;
+            if (!g.world->relevantGroup(ot.targetGroup)) return;
             TrigHeavy& heavy = g.trig.w();
             heavy.Mw().drots.push_back(rot);
             heavy.anyMotion = true;
@@ -501,12 +533,13 @@ namespace ap::sim {
         // triggerMoveCommand of the game: works out the move (normal, move to, direction, dynamic), creates the command
         void triggerMoveCommand(Game& g, int idx) {
             Obj const& o = objAt(g, idx);
-            double dx = static_cast<double>(o.mvX);
-            double dy = static_cast<double>(o.mvY);
+            ObjTrig const& ot = trigAt(g, idx);
+            double dx = static_cast<double>(ot.mvX);
+            double dy = static_cast<double>(ot.mvY);
             {
-                float duration = o.duration;
+                float duration = ot.duration;
                 if (duration < 1.f) duration = 1.f;
-                float const quotient = o.mvX / duration;
+                float const quotient = ot.mvX / duration;
                 int const quotientInt = (std::isnan(quotient) || quotient >= 2147483648.f || quotient < -2147483648.f) ? INT_MIN : static_cast<int>(quotient);
                 if (static_cast<unsigned>(quotientInt) + 999999u > 0x1e847eu) return;
             }
@@ -514,8 +547,8 @@ namespace ap::sim {
             bool lockY = o.tf(Obj::TF_LockPY);
             bool lockCX = o.tf(Obj::TF_LockCX);
             bool lockCY = o.tf(Obj::TF_LockCY);
-            float modX = o.moveModX;
-            float modY = o.moveModY;
+            float modX = ot.moveModX;
+            float modY = ot.moveModY;
             if ((lockX || lockCX) && std::fabs(modX) > 99999.f) return;
             if ((lockY || lockCY) && std::fabs(modY) > 99999.f) return;
             bool const targetMode = o.tf(Obj::TF_UseMoveTarget) || o.tf(Obj::TF_DirSnap);
@@ -533,18 +566,18 @@ namespace ap::sim {
                 return objs[std::min(pick, objs.size() - 1)];
             };
             if (o.tf(Obj::TF_Dynamic) && targetMode) {
-                int const from = tryGetObjectRef(g, o.targetModCenter > 0 ? o.targetModCenter : o.targetGroup);
+                int const from = tryGetObjectRef(g, ot.targetModCenter > 0 ? ot.targetModCenter : ot.targetGroup);
                 int to = playerRef(g, o);
-                if (to == kRefNone) to = tryGetObjectRef(g, o.centerGroup);
+                if (to == kRefNone) to = tryGetObjectRef(g, ot.centerGroup);
                 if (from == kRefNone || to == kRefNone) return;
-                if (!g.world->relevantGroup(o.targetGroup)) return;
+                if (!g.world->relevantGroup(ot.targetGroup)) return;
                 DynRot rot;
                 rot.kind = 1;
                 rot.trig = idx;
                 rot.uid = o.uid;
-                rot.control = o.controlID;
-                rot.target = o.targetGroup;
-                rot.center = o.centerGroup;
+                rot.control = ot.controlID;
+                rot.target = ot.targetGroup;
+                rot.center = ot.centerGroup;
                 rot.c = from;
                 rot.a = to;
                 rot.t = kRefNone;
@@ -565,7 +598,7 @@ namespace ap::sim {
                     auto const& objs = w.allOfGroup(gr);
                     return objs.size() == 1 ? objs[0] : -1;
                 };
-                int const fromGroup = o.targetModCenter > 0 ? o.targetModCenter : o.targetGroup;
+                int const fromGroup = ot.targetModCenter > 0 ? ot.targetModCenter : ot.targetGroup;
                 int const fromIdx = pick(fromGroup);
                 Point from{};
                 Point to{};
@@ -584,7 +617,7 @@ namespace ap::sim {
                     toUid = 2;
                     tl_sideEffect = true;
                 } else {
-                    int const toIdx = pick(o.centerGroup);
+                    int const toIdx = pick(ot.centerGroup);
                     if (toIdx >= 0) {
                         to = g.obj(toIdx).getRealPosition();
                         toOk = true;
@@ -600,17 +633,17 @@ namespace ap::sim {
                 if (o.tf(Obj::TF_DirSnap)) {
                     float const len = std::sqrt(offX * offX + offY * offY);
                     if (len > 0.f) {
-                        offX = offX / len * o.dirDistance;
-                        offY = offY / len * o.dirDistance;
+                        offX = offX / len * ot.dirDistance;
+                        offY = offY / len * ot.dirDistance;
                     } else {
-                        offX = o.dirDistance;
+                        offX = ot.dirDistance;
                         offY = 0.f;
                     }
                 }
                 if (o.tf(Obj::TF_UseMoveTarget)) {
-                    if (o.moveTargetMode == 1)
+                    if (ot.moveTargetMode == 1)
                         offY = 0.f;
-                    else if (o.moveTargetMode == 2)
+                    else if (ot.moveTargetMode == 2)
                         offX = 0.f;
                 }
                 dx = static_cast<double>(offX);
@@ -620,34 +653,34 @@ namespace ap::sim {
                         std::printf(
                                 "[triglog]   move to : target %d from group %d (object %d) to group %d (object %d) : "
                                 "(%.1f, %.1f)\n",
-                                o.targetGroup, fromGroup, fromIdx >= 0 ? w.objs[static_cast<size_t>(fromIdx)].uid : -1,
-                                o.centerGroup, toUid, offX, offY);
+                                ot.targetGroup, fromGroup, fromIdx >= 0 ? w.objs[static_cast<size_t>(fromIdx)].uid : -1,
+                                ot.centerGroup, toUid, offX, offY);
                     }
                 }
                 lockX = lockY = lockCX = lockCY = false;
             }
             if (!o.tf(Obj::TF_Silent)) {
-                createMoveCommand(g, dx, dy, o.targetGroup, o.duration, o.easing, o.easingRate, lockX, lockY, lockCX, lockCY, modX, modY, o.uid, o.controlID);
+                createMoveCommand(g, dx, dy, ot.targetGroup, ot.duration, ot.easing, ot.easingRate, lockX, lockY, lockCX, lockCY, modX, modY, o.uid, ot.controlID);
                 return;
             }
-            moveGroup(g, o.targetGroup, dx, dy, false);
-            if (isPG(g, o.targetGroup) && !tl_canon) {
+            moveGroup(g, ot.targetGroup, dx, dy, false);
+            if (isPG(g, ot.targetGroup) && !tl_canon) {
                 pRead();
                 if (g.trig.pv)
-                    if (auto* off = g.trig.wp().off.find(static_cast<short>(o.targetGroup))) {
+                    if (auto* off = g.trig.wp().off.find(static_cast<short>(ot.targetGroup))) {
                         off->px = off->x;
                         off->py = off->y;
                     }
-            } else if (g.trig.r().M().groupOff.find(static_cast<short>(o.targetGroup))) {
-                auto* off = g.trig.w().Mw().groupOff.find(static_cast<short>(o.targetGroup));
+            } else if (g.trig.r().M().groupOff.find(static_cast<short>(ot.targetGroup))) {
+                auto* off = g.trig.wm().Mw().groupOff.find(static_cast<short>(ot.targetGroup));
                 off->px = off->x;
                 off->py = off->y;
             }
             if (g.trig.pv && !g.trig.pv->dyn.items.empty() && !tl_canon) {
                 bool any = false;
                 for (auto const& e : g.trig.pv->dyn.items) {
-                    for (short gr : objAt(g, e.first).groups)
-                        if (gr == o.targetGroup) {
+                    for (short gr : g.world->groupsOf(objAt(g, e.first)))
+                        if (gr == ot.targetGroup) {
                             any = true;
                             break;
                         }
@@ -656,8 +689,8 @@ namespace ap::sim {
                 if (any) {
                     pRead();
                     for (auto& e : g.trig.wp().dyn.items) {
-                        for (short gr : objAt(g, e.first).groups)
-                            if (gr == o.targetGroup) {
+                        for (short gr : g.world->groupsOf(objAt(g, e.first)))
+                            if (gr == ot.targetGroup) {
                                 e.second.lastX = static_cast<float>(e.second.x);
                                 e.second.lastY = static_cast<float>(e.second.y);
                                 break;
@@ -665,13 +698,13 @@ namespace ap::sim {
                     }
                 }
             }
-            if (anyDynInGroup(g, o.targetGroup)) {
+            if (anyDynInGroup(g, ot.targetGroup)) {
                 dynDep(2);
                 auto& dynMap = g.trig.wd().objDyn;
                 for (size_t k = 0; k < dynMap.size(); ++k) {
                     Obj const& member = objAt(g, dynMap.keyAt(k));
-                    for (short gr : member.groups)
-                        if (gr == o.targetGroup) {
+                    for (short gr : g.world->groupsOf(member))
+                        if (gr == ot.targetGroup) {
                             auto& e = dynMap.mut(k);
                             fyCheck(e.first, 5);
                             e.second.lastX = static_cast<float>(e.second.x);
