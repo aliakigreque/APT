@@ -157,7 +157,7 @@ namespace ap::sim {
     // level maps that the costs read: portal clusters, objects to touch, structure, void and end zone
     auto SearchRun::buildCues() -> void {
         track.init(start);
-        tieSalt = 0;
+        tieSalt = opt.tieSalt;
         if (start.world) {
             cues.clusters = &start.world->portalClusters;
             cues.passX = start.world->clusterPassX;
@@ -947,7 +947,124 @@ namespace ap::sim {
         }
     }
 
+    namespace {
+        // tie order of one portfolio port; port 0 keeps the caller's salt, so a portfolio still contains the
+        // historical search and its result is exactly what a one-thread run would have found
+        uint64_t portSalt(uint64_t base, int port) {
+            if (port == 0) return base;
+            return KeyHash::splitmix(base + 0x9e3779b97f4a7c15ull * static_cast<uint64_t>(port));
+        }
+
+        // Several independent searches, one tie order each, all at once; the first one to finish wins.
+        // The tie order decides which of the equally cheap states the beam keeps, and a hard level amplifies that
+        // choice without bound: the same level costs two or three times the simulated ticks depending on it, while
+        // going from one thread to four buys 1.2 times at best. So the cores go to independent draws instead: on the
+        // levels that bifurcate the best of K cheap searches finishes well before one search would, and on the ones
+        // that do not, the portfolio costs the single-thread rate.
+        SearchResult searchPortfolio(Game const& start, SearchOptions const& opt, std::atomic<bool> const* cancel,
+                                     std::function<void(int, int)> const& progress) {
+            // a portfolio wants every core on an independent draw, so auto means all of them, not the usual half
+            int const threads = opt.threads > 0 ? opt.threads
+                                                : std::max(2, static_cast<int>(std::thread::hardware_concurrency()));
+            int const ports = std::max(2, std::min({opt.portfolio, threads, 16}));
+            int const perPort = std::max(1, threads / ports);
+            std::atomic<bool> stopAll{false};
+            std::mutex mx;
+            std::condition_variable cv;
+            std::vector<SearchResult> results(static_cast<size_t>(ports));
+            std::vector<std::pair<int, int>> reached(static_cast<size_t>(ports), std::pair<int, int>{0, 0});
+            int finished = 0;
+            int winner = -1;
+            std::vector<std::thread> workers;
+            workers.reserve(static_cast<size_t>(ports));
+            for (int port = 0; port < ports; ++port) {
+                workers.emplace_back([&, port] {
+                    if (opt.threadInit) opt.threadInit();
+                    SearchOptions portOpt = opt;
+                    portOpt.portfolio = 0;
+                    portOpt.threads = perPort;
+                    portOpt.tieSalt = portSalt(opt.tieSalt, port);
+                    auto portProgress = [&, port](int tick, int layer) {
+                        bool moved = false;
+                        {
+                            std::lock_guard<std::mutex> lock(mx);
+                            auto& seen = reached[static_cast<size_t>(port)];
+                            if (tick > seen.first) {
+                                seen = {tick, layer};
+                                moved = true;
+                            }
+                        }
+                        if (moved) cv.notify_all();
+                    };
+                    SearchResult found = searchPath(start, portOpt, &stopAll, portProgress);
+                    std::lock_guard<std::mutex> lock(mx);
+                    bool const first = found.success && winner < 0;
+                    if (first) winner = port;
+                    results[static_cast<size_t>(port)] = std::move(found);
+                    ++finished;
+                    if (first) stopAll.store(true);
+                    cv.notify_all();
+                });
+            }
+            // with the ports running, this thread only follows them and reports the furthest one
+            int lastTick = -1;
+            while (true) {
+                std::pair<int, int> best{0, 0};
+                bool done = false;
+                {
+                    std::unique_lock<std::mutex> lock(mx);
+                    cv.wait_for(lock, std::chrono::milliseconds(50), [&] { return finished >= ports || winner >= 0; });
+                    if (cancel && cancel->load()) stopAll.store(true);
+                    for (auto const& seen : reached)
+                        if (seen.first > best.first) best = seen;
+                    done = finished >= ports || winner >= 0;
+                }
+                if (progress && best.first > lastTick) {
+                    lastTick = best.first;
+                    progress(best.first, best.second);
+                }
+                if (done) break;
+            }
+            for (auto& worker : workers) worker.join();
+            if (winner >= 0) return std::move(results[static_cast<size_t>(winner)]);
+            // none finished: report the port that got the furthest, with what all of them cost together
+            int furthest = 0;
+            for (int port = 1; port < ports; ++port)
+                if (reached[static_cast<size_t>(port)].first > reached[static_cast<size_t>(furthest)].first)
+                    furthest = port;
+            SearchResult out = std::move(results[static_cast<size_t>(furthest)]);
+            SearchStats total;
+            total.threadsUsed = ports * perPort;
+            for (auto const& done : results) {
+                SearchStats const& s = done.stats;
+                total.ticksSimulated += s.ticksSimulated;
+                total.maxLayer = std::max(total.maxLayer, s.maxLayer);
+                total.widenings += s.widenings;
+                total.softRestarts += s.softRestarts;
+                total.hardPops += s.hardPops;
+                total.seconds = std::max(total.seconds, s.seconds);
+                total.expandSeconds += s.expandSeconds;
+                total.mergeSeconds += s.mergeSeconds;
+                total.pausedSeconds = std::max(total.pausedSeconds, s.pausedSeconds);
+                total.awayKills += s.awayKills;
+                total.revisitKills += s.revisitKills;
+                total.stuckKills += s.stuckKills;
+                total.escapeKills += s.escapeKills;
+                total.debtRungs = std::max(total.debtRungs, s.debtRungs);
+                total.adaptTicks += s.adaptTicks;
+                total.adaptNarrow += s.adaptNarrow;
+                total.debtAccepted += s.debtAccepted;
+                total.debtTicks += s.debtTicks;
+            }
+            out.stats = total;
+            out.success = false;
+            if (!out.why.empty()) out.why += " (best of " + std::to_string(ports) + " search orders)";
+            return out;
+        }
+    }
+
     SearchResult searchPath(Game const& start, SearchOptions const& opt, std::atomic<bool> const* cancel, std::function<void(int, int)> const& progress) {
+        if (opt.portfolio > 1 && opt.horizonTicks <= 0) return searchPortfolio(start, opt, cancel, progress);
         if (opt.carryOver.valid) {
             Game carryStart = start;
             resetGameWithCarryOver(carryStart, opt.carryOver);

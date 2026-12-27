@@ -18,6 +18,10 @@ namespace ap::sim {
         int horizonTicks = 0;
         int minPressGap = 8;
         bool scalePressGap = true;
+        // orders equally cheap states differently; 0 is the historical order (a portfolio of searches uses distinct values)
+        uint64_t tieSalt = 0;
+        // > 1: run this many independent searches (one tie order each) and keep the first that finishes
+        int portfolio = 0;
         float quantY = 2.f;
         float quantV = 0.5f;
         bool preferFewInputs = true;

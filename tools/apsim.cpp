@@ -1119,7 +1119,7 @@ namespace {
         if (argc < 3) {
             std::fprintf(stderr,
                          "usage: apsim solve <level.objects.jsonl> [--rec recording.jsonl] [--threads N] [--beam N] "
-                         "[--maxbeam N] [--gap N] [--time S] [--out macro.txt]\n");
+                         "[--maxbeam N] [--gap N] [--time S] [--salt H] [--portfolio K] [--out macro.txt]\n");
             return 2;
         }
         World w;
@@ -1208,6 +1208,10 @@ namespace {
                 opt.tightCost2 = std::atoi(argv[++i]);
             } else if (!std::strcmp(argv[i], "--orbcost") && i + 1 < argc)
                 opt.missedOrbCost = std::atoi(argv[++i]);
+            else if (!std::strcmp(argv[i], "--salt") && i + 1 < argc)
+                opt.tieSalt = std::strtoull(argv[++i], nullptr, 0);
+            else if (!std::strcmp(argv[i], "--portfolio") && i + 1 < argc)
+                opt.portfolio = std::atoi(argv[++i]);
             else if (!std::strcmp(argv[i], "--beam") && i + 1 < argc)
                 opt.beamWidth = std::atoi(argv[++i]);
             else if (!std::strcmp(argv[i], "--maxbeam") && i + 1 < argc)
