@@ -329,7 +329,7 @@ namespace ap::ui {
                     m_toggles[i]->toggle(Mod::get()->getSettingValue<bool>(kToggleKeys[i]));
                 for (auto* w : s_windows) w->refreshSettings();
                 refreshTpsNote();
-                Notification::create("Auto Pathing Tool: settings reset to defaults", NotificationIcon::Success)
+                Notification::create("Laplace: settings reset to defaults", NotificationIcon::Success)
                         ->show();
             }
 
@@ -465,7 +465,7 @@ namespace ap::ui {
                         auto const other = Mod::get()->getSettingValue<std::vector<Keybind>>(
                                 actionSettingKey(static_cast<Action>(i)));
                         if (std::find(other.begin(), other.end(), keybind) != other.end()) {
-                            Notification::create(fmt::format("Auto Pathing Tool: {} is also the key of \"{}\"", keybind.toString(), actionLabel(static_cast<Action>(i))), NotificationIcon::Warning, 3.f) ->show();
+                            Notification::create(fmt::format("Laplace: {} is also the key of \"{}\"", keybind.toString(), actionLabel(static_cast<Action>(i))), NotificationIcon::Warning, 3.f) ->show();
                         }
                     }
                 }
@@ -722,7 +722,7 @@ namespace ap::ui {
 
             // builds the main menu window
             bool initMenu() {
-                if (!initWindow(440.f, 318.f, "Auto Pathing Tool")) return false;
+                if (!initWindow(440.f, 318.f, "Laplace")) return false;
                 auto const& options = Settings::get();
 
                 if (auto* discordLogo = logo("discord.png"_spr, 32.f)) {
@@ -803,7 +803,7 @@ namespace ap::ui {
                 phrase->setPosition({185.f, 22.f});
                 band->addChild(phrase);
                 auto* tip =
-                        CCLabelBMFont::create("The mod is free. Click here to leave a tip on Ko-fi!", "chatFont.fnt");
+                        CCLabelBMFont::create("Fork of APT by aliaky. Tip the original creator on Ko-fi!", "chatFont.fnt");
                 tip->setScale(.45f);
                 tip->setPosition({185.f, 9.f});
                 band->addChild(tip);

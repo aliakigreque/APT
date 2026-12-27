@@ -155,7 +155,7 @@ namespace {
             ap::Overlay::setStatus(withRecording(planner.statusText()));
         } else if (engine.playing()) {
             ap::Overlay::setStatus(
-                    withRecording(fmt::format("Auto Pathing Tool: playing the macro ({} inputs) - {} to stop", engine.playMacroInputs(), ap::keyName(ap::Action::Play))));
+                    withRecording(fmt::format("Laplace: playing the macro ({} inputs) - {} to stop", engine.playMacroInputs(), ap::keyName(ap::Action::Play))));
         } else if (planner.phase() == SimPlanner::Phase::OfflineDone || planner.phase() == SimPlanner::Phase::OfflineFailed) {
             ap::Overlay::setStatus(withRecording(planner.statusText()));
         } else {
@@ -171,20 +171,20 @@ namespace {
         auto& planner = SimPlanner::get();
         if (planner.running()) {
             planner.stop();
-            Notification::create("Auto Pathing Tool: stopped", NotificationIcon::Info)->show();
+            Notification::create("Laplace: stopped", NotificationIcon::Info)->show();
             return;
         }
         if (Engine::get().playing()) Engine::get().stopPlayback();
         if (pl->m_isPlatformer) {
-            Notification::create("Auto Pathing Tool: platformer levels are not supported", NotificationIcon::Error)->show();
+            Notification::create("Laplace: platformer levels are not supported", NotificationIcon::Error)->show();
             return;
         }
         if (!planner.hasWorld()) {
-            Notification::create("Auto Pathing Tool: this level could not be loaded into the simulator", NotificationIcon::Error)->show();
+            Notification::create("Laplace: this level could not be loaded into the simulator", NotificationIcon::Error)->show();
             return;
         }
         bool started = live ? planner.startLive(pl) : planner.startOffline(pl);
-        if (!started) Notification::create("Auto Pathing Tool: cannot start here", NotificationIcon::Error)->show();
+        if (!started) Notification::create("Laplace: cannot start here", NotificationIcon::Error)->show();
     }
 
     // starts or stops playing the last macro found
@@ -195,13 +195,13 @@ namespace {
         if (SimPlanner::get().running()) return;
         if (engine.playing()) {
             engine.stopPlayback();
-            Notification::create("Auto Pathing Tool: playback stopped", NotificationIcon::Info)->show();
+            Notification::create("Laplace: playback stopped", NotificationIcon::Info)->show();
             return;
         }
         auto const& macro = SimPlanner::get().macro();
         if (macro.empty()) {
             Notification::create(
-                    fmt::format("Auto Pathing Tool: no macro to play yet (run the bot first with {} or {})", ap::keyName(ap::Action::Offline), ap::keyName(ap::Action::Live)), NotificationIcon::Warning)->show();
+                    fmt::format("Laplace: no macro to play yet (run the bot first with {} or {})", ap::keyName(ap::Action::Offline), ap::keyName(ap::Action::Live)), NotificationIcon::Warning)->show();
             return;
         }
         engine.startPlayback(macro);
@@ -212,7 +212,7 @@ namespace {
         auto* pl = PlayLayer::get();
         auto const& macro = SimPlanner::get().macro();
         if (!pl || macro.empty()) {
-            Notification::create("Auto Pathing Tool: no macro to export", NotificationIcon::Warning)->show();
+            Notification::create("Laplace: no macro to export", NotificationIcon::Warning)->show();
             return;
         }
         std::string levelName = pl->m_level ? std::string(pl->m_level->m_levelName) : "level";
@@ -220,10 +220,10 @@ namespace {
         auto result = macro.exportGDR(ap::saveDir() / "macros", levelName, levelId, Mod::get()->getVersion().toVString());
         if (result) {
             ap::Log::printf("macro exported: {}", ap::pathText(result.unwrap()));
-            Notification::create("Auto Pathing Tool: macro exported (mod save folder, macros/)", NotificationIcon::Success)
+            Notification::create("Laplace: macro exported (mod save folder, macros/)", NotificationIcon::Success)
                     ->show();
         } else {
-            Notification::create(fmt::format("Auto Pathing Tool: export failed: {}", result.unwrapErr()), NotificationIcon::Error)->show();
+            Notification::create(fmt::format("Laplace: export failed: {}", result.unwrapErr()), NotificationIcon::Error)->show();
         }
     }
 }
@@ -845,16 +845,16 @@ namespace ap::actions {
     void playFile(MacroFile const& file) {
         auto* pl = PlayLayer::get();
         if (!pl) {
-            Notification::create("Auto Pathing Tool: open the level first, then play the macro", NotificationIcon::Warning)->show();
+            Notification::create("Laplace: open the level first, then play the macro", NotificationIcon::Warning)->show();
             return;
         }
         if (SimPlanner::get().running()) {
-            Notification::create("Auto Pathing Tool: stop the search first", NotificationIcon::Warning)->show();
+            Notification::create("Laplace: stop the search first", NotificationIcon::Warning)->show();
             return;
         }
         int const levelId = pl->m_level ? static_cast<int>(pl->m_level->m_levelID.value()) : 0;
         if (file.levelId != 0 && levelId != 0 && file.levelId != levelId) {
-            Notification::create(fmt::format("Auto Pathing Tool: this macro was made for {}", file.levelName.empty() ? "another level" : file.levelName), NotificationIcon::Warning, 3.f) ->show();
+            Notification::create(fmt::format("Laplace: this macro was made for {}", file.levelName.empty() ? "another level" : file.levelName), NotificationIcon::Warning, 3.f) ->show();
         }
         if (Engine::get().playing()) Engine::get().stopPlayback();
         Engine::get().startPlayback(file.macro);

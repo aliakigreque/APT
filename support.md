@@ -1,4 +1,4 @@
-# Support the mod
+# Support the original creator
 
-Auto Pathing Tool is free. If it saved you some time, you can leave a tip on
-[Ko-fi](https://ko-fi.com/aliaky). Thank you!
+Laplace is a free fork of [Auto Pathing Tool (APT)](https://github.com/aliakigreque/APT) by **aliaky**. If it saved you
+some time, you can leave a tip for the original creator on [Ko-fi](https://ko-fi.com/aliaky). Thank you!

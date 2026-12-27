@@ -4,18 +4,18 @@
 		"win": "2.2091"
 	},
 	"version": "v1.1.0",
-	"id": "aliaky.auto-pathing-tool",
-	"name": "Auto Pathing Tool",
-	"developer": "aliaky",
-	"description": "A free bot that finds by itself how to beat a level, using an exact simulation of Geometry Dash physics, with a tick by tick path editor.",
+	"id": "danmu1ji.laplace",
+	"name": "Laplace",
+	"developer": "danmu1ji",
+	"description": "A fork of Auto Pathing Tool (APT) by aliaky — a free bot that finds by itself how to beat a Geometry Dash level using an exact physics simulator, with TPS bypass, death-gimmick support, human-like clicks, anti-secret-way, and a tick by tick path editor.",
 	"links": {
-		"homepage": "https://github.com/aliakigreque/APT",
-		"source": "https://github.com/aliakigreque/APT",
+		"homepage": "https://github.com/danmu1ji/Laplace",
+		"source": "https://github.com/danmu1ji/Laplace",
 		"community": "https://discord.gg/S4QzXYf65G"
 	},
 	"issues": {
-		"info": "Send auto-pathing-tool.log (in the mod's save folder) and the level from levels/ on the Discord server.",
-		"url": "https://discord.gg/S4QzXYf65G"
+		"info": "Send laplace.log (in the mod's save folder) and the level from levels/ in a GitHub issue on danmu1ji/Laplace.",
+		"url": "https://github.com/danmu1ji/Laplace/issues"
 	},
 	"tags": [
 		"gameplay",
@@ -29,7 +29,7 @@
 		},
 		"key-menu": {
 			"name": "Open the menu",
-			"description": "Opens the Auto Pathing Tool menu. Press again to close it.",
+			"description": "Opens the Laplace menu. Press again to close it.",
 			"type": "keybind",
 			"default": "F1"
 		},

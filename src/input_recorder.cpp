@@ -26,7 +26,7 @@ namespace ap {
         m_held = 0;
         m_fromStart = false;
         if (on) {
-            Notification::create("Auto Pathing Tool: recording your inputs from the next attempt", NotificationIcon::Info)->show();
+            Notification::create("Laplace: recording your inputs from the next attempt", NotificationIcon::Info)->show();
         }
     }
 
@@ -92,7 +92,7 @@ namespace ap {
         auto result = SimPlanner::get().macro().exportGDR(ap::saveDir() / "macros", levelName, levelId, Mod::get()->getVersion().toVString(), fmt::format("_death_{}pct", std::clamp(percent, 0, 100)));
         if (result) {
             Log::printf("recorded attempt saved on death: {}", ap::pathText(result.unwrap()));
-            Notification::create(fmt::format("Auto Pathing Tool: attempt saved ({}%, macros/)", percent), NotificationIcon::Success)->show();
+            Notification::create(fmt::format("Laplace: attempt saved ({}%, macros/)", percent), NotificationIcon::Success)->show();
         }
     }
 
@@ -102,7 +102,7 @@ namespace ap {
         m_fromStart = false;
         m_inputs.resize(static_cast<size_t>(std::max(step, 1)), m_held);
         SimPlanner::get().setMacroFromInputs(m_inputs);
-        Notification::create(fmt::format("Auto Pathing Tool: your run is the current macro ({} to save it)", keyName(Action::Export)), NotificationIcon::Success)->show();
+        Notification::create(fmt::format("Laplace: your run is the current macro ({} to save it)", keyName(Action::Export)), NotificationIcon::Success)->show();
     }
 
 }

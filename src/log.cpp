@@ -1,4 +1,4 @@
-// Mod log, written to the Geode console and to auto-pathing-tool.log.
+// Mod log, written to the Geode console and to laplace.log.
 
 #include "log.hpp"
 
@@ -17,7 +17,7 @@ namespace ap {
         static bool tried = false;
         if (!tried) {
             tried = true;
-            auto* out = new std::ofstream(ap::saveDir() / "auto-pathing-tool.log", std::ios::out | std::ios::trunc);
+            auto* out = new std::ofstream(ap::saveDir() / "laplace.log", std::ios::out | std::ios::trunc);
             if (out->is_open())
                 f = out;
             else

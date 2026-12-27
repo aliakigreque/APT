@@ -301,10 +301,10 @@ namespace ap {
 
             if (attempt == 0 && !m_forcePractice) {
                 m_forcePractice = true;
-                Log::print("Auto Pathing Tool: inexact restore, retrying with practice mode forced.");
+                Log::print("Laplace: inexact restore, retrying with practice mode forced.");
                 continue;
             }
-            Log::printf("Auto Pathing Tool: WARNING inexact restore at tick {} (hook {}).", snapshot.step, m_loadHookRan ? "ok" : "not called");
+            Log::printf("Laplace: WARNING inexact restore at tick {} (hook {}).", snapshot.step, m_loadHookRan ? "ok" : "not called");
             return false;
         }
         return false;

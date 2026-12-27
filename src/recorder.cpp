@@ -104,7 +104,7 @@ namespace ap {
             endAttempt("stopped");
             m_enabled = false;
             Notification::create(
-                    fmt::format("Auto Pathing Tool: recording stopped ({} file(s), {} ticks)", m_files, m_totalRows),
+                    fmt::format("Laplace: recording stopped ({} file(s), {} ticks)", m_files, m_totalRows),
                     NotificationIcon::Info)
                     ->show();
             Log::printf("recording stopped: {} file(s), {} ticks in total.", m_files, m_totalRows);
@@ -119,7 +119,7 @@ namespace ap {
             dumpLevel(pl);
             beginAttempt(pl);
         }
-        Notification::create(fmt::format("Auto Pathing Tool: recording ({} to stop)", keyName(Action::Record)), NotificationIcon::Info)
+        Notification::create(fmt::format("Laplace: recording ({} to stop)", keyName(Action::Record)), NotificationIcon::Info)
                 ->show();
         Log::print("recording started: play normally, each attempt gives one file.");
     }
@@ -398,7 +398,7 @@ namespace ap {
     //status line text while recording
     std::string Recorder::statusText() const {
         if (!m_enabled) return "";
-        return fmt::format("Auto Pathing Tool: debug recording - attempt {}, {} ticks ({} files)", m_attempt, m_rows, m_files);
+        return fmt::format("Laplace: debug recording - attempt {}, {} ticks ({} files)", m_attempt, m_rows, m_files);
     }
 
 }

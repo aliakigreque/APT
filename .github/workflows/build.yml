@@ -1,4 +1,4 @@
-name: Build Auto Pathing Tool
+name: Build Laplace
 
 on:
   workflow_dispatch:

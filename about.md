@@ -1,12 +1,12 @@
-# Auto Pathing Tool
+# Laplace
 
-Auto Pathing Tool finds a way through a level by itself. It does not copy anyone's inputs: it carries its own
+Laplace is a fork of [Auto Pathing Tool (APT)](https://github.com/aliakigreque/APT) by **aliaky**. It finds a way through a level by itself: it does not copy anyone's inputs, it carries its own
 simulator of Geometry Dash's physics, searches it at millions of ticks per second for a sequence of clicks that beats
 the level, and plays those clicks in the real game. When it goes somewhere you don't want, you can stop it, fix its
 path tick by tick, and let it go on from there.
 
-The mod is free. If it saves you a few hundred attempts, you can support it on
-[Ko-fi](https://ko-fi.com/aliaky). Questions, bugs and ideas: [Discord](https://discord.gg/S4QzXYf65G).
+The mod is free. If it saves you a few hundred attempts, you can support **aliaky** (the original creator of APT) on
+[Ko-fi](https://ko-fi.com/aliaky). Original APT community: [Discord](https://discord.gg/S4QzXYf65G).
 
 ## Requirements
 
@@ -51,11 +51,12 @@ With **Safe mode** on, an attempt the bot played any part of count for nothing, 
 start position: no completion, no new best, no attempts or jumps added to your stats. A macro playback never counts
 as a completion either way.
 
-If you turn Safe mode off, a live completion (F2) counts like a normal one. Auto Pathing Tool is made for showcases and
+If you turn Safe mode off, a live completion (F2) counts like a normal one. Laplace is made for showcases and
 playtesting, not for stars or leaderboards: bot completions break RobTop's leaderboard guidelines, and scores can be
 removed or accounts banned.
 
 ## Bug reports
 
-On [Discord](https://discord.gg/S4QzXYf65G): send `auto-pathing-tool.log`, the level from `levels/` (exported when the
-search hit a dead end), and if you have one, an F7 recording of the part where it goes wrong.
+For bugs in this fork, open an issue on [danmu1ji/Laplace](https://github.com/danmu1ji/Laplace/issues) with
+`laplace.log`, the level from `levels/` (exported when the search hit a dead end), and if you have one, an F7 recording
+of the part where it goes wrong.

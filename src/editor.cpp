@@ -67,7 +67,7 @@ namespace ap {
 
         // shows a notification in the game
         void notify(std::string const& text, NotificationIcon icon = NotificationIcon::Info) {
-            Notification::create("Auto Pathing Tool: " + text, icon)->show();
+            Notification::create("Laplace: " + text, icon)->show();
         }
     }
 

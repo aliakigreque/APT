@@ -605,7 +605,7 @@ namespace ap {
         if (m_world) m_world->setTps(tps);
         readAttemptContext(pl);
         if (m_world) m_world->attempts = pl->m_attempts + 1;
-        setStatus("Auto Pathing Tool: searching (simulator)...");
+        setStatus("Laplace: searching (simulator)...");
         Log::print("offline search: simulator, whole level.");
         m_thread = std::thread([this] { offlineThread(); });
         return true;
@@ -649,7 +649,7 @@ namespace ap {
                             g.rngSeed, g.rng, Engine::s_simResetDraws);
         }
         auto progress = [this, tps](int tick, int layer) {
-            setStatus(fmt::format("Auto Pathing Tool: searching... tick {} ({:.1f} s of level), {} states", tick, tick / tps, layer));
+            setStatus(fmt::format("Laplace: searching... tick {} ({:.1f} s of level), {} states", tick, tick / tps, layer));
         };
         if (sim::menuWanted(*m_world)) {
             sim::SearchOptions menuOptions = options;
@@ -730,7 +730,7 @@ namespace ap {
         m_runTps.store(tps);
         if (m_world) m_world->setTps(tps);
         m_phase = Phase::Live;
-        setStatus("Auto Pathing Tool: live - first plan...");
+        setStatus("Laplace: live - first plan...");
         Log::print(
                 "live mode: the full search runs continuously and publishes its final prefix; the attempt restarts "
                 "from the beginning.");
@@ -1115,7 +1115,7 @@ namespace ap {
                 "menu, the one after plays the level.",
                 summary, now ? "this" : "the next", menuResult.inputs.size());
         setStatus(
-                fmt::format("Auto Pathing Tool: live - settings menu: {}; the next attempt plays the level", summary));
+                fmt::format("Laplace: live - settings menu: {}; the next attempt plays the level", summary));
         return true;
     }
 
@@ -1132,24 +1132,24 @@ namespace ap {
             int const lost = m_lostAt.load();
             if (consumed == 0 && lost >= 0 && searchTick < lost + twoSec) {
                 return fmt::format(
-                        "Auto Pathing Tool: live - waiting at the start: the search (tick {}) must pass tick {}, where "
+                        "Laplace: live - waiting at the start: the search (tick {}) must pass tick {}, where "
                         "the last attempt stopped{}",
                         searchTick, lost, layer > 0 ? fmt::format(" ({} states)", layer) : std::string());
             }
             if (consumed == 0 && planLen == 0 && searchTick < startLead) {
                 return fmt::format(
-                        "Auto Pathing Tool: live - waiting at the start: the search looks 10 s ahead first (tick {} / "
+                        "Laplace: live - waiting at the start: the search looks 10 s ahead first (tick {} / "
                         "{}){}",
                         searchTick, startLead, layer > 0 ? fmt::format(" ({} states)", layer) : std::string());
             }
             if (m_doomed.load() || m_giveUpGen.load() == m_generation.load()) {
                 return fmt::format(
-                        "Auto Pathing Tool: live - tick {}, {} at tick {}; the search (tick {}{}) goes on for the next "
+                        "Laplace: live - tick {}, {} at tick {}; the search (tick {}{}) goes on for the next "
                         "attempt",
                         consumed, m_doomed.load() ? "attempt lost, plan stopped" : "no plan (the search fell behind)",
                         planLen, searchTick, layer > 0 ? fmt::format(", {} states", layer) : std::string());
             }
-            return fmt::format("Auto Pathing Tool: live - tick {} / plan up to {} (+{:.1f} s), search at tick {}{}",
+            return fmt::format("Laplace: live - tick {} / plan up to {} (+{:.1f} s), search at tick {}{}",
                             consumed, planLen, (planLen - consumed) / tps, searchTick,
                             layer > 0 ? fmt::format(" ({} states)", layer) : std::string());
         };
@@ -1267,7 +1267,7 @@ namespace ap {
                     Log::printf("live: full plan ({} ticks, {} presses) found in {:.1f} s ({} threads in use)",
                                 result.inputs.size(), result.presses, result.stats.seconds, result.stats.threadsUsed);
                     setStatus(
-                            fmt::format("Auto Pathing Tool: live - full plan to the end of the level ({} presses, "
+                            fmt::format("Laplace: live - full plan to the end of the level ({} presses, "
                                         "{:.1f} s of search)",
                                         result.presses, result.stats.seconds));
                 } else if (result.fromStart && startMenuAttempt(options, progress)) {
@@ -1286,7 +1286,7 @@ namespace ap {
                         exportForDebug(pl, "live dead end");
                     }
                     setStatus(fmt::format(
-                            "Auto Pathing Tool: live - dead end at {:.1f} s ({}); new search on the next attempt",
+                            "Laplace: live - dead end at {:.1f} s ({}); new search on the next attempt",
                             result.inputs.size() / tps, result.why));
                 }
                 continue;
@@ -1331,7 +1331,7 @@ namespace ap {
                 }
                 if (result.success) {
                     m_doomed = false;
-                    setStatus(fmt::format("Auto Pathing Tool: live - replaying the full plan ({} presses)", result.presses));
+                    setStatus(fmt::format("Laplace: live - replaying the full plan ({} presses)", result.presses));
                 } else {
                     haveResult = false;
                     continue;
@@ -1379,12 +1379,12 @@ namespace ap {
                 }
                 if (result.menuDone) {
                     setStatus(
-                            fmt::format("Auto Pathing Tool: settings menu - this plan sets the settings and ends in "
+                            fmt::format("Laplace: settings menu - this plan sets the settings and ends in "
                                         "the menu; on the next attempt, press {} for the level",
                                         keyName(Action::Offline)));
                 } else {
                     setStatus(fmt::format(
-                            "Auto Pathing Tool: solved in {:.1f} s - {} presses. Playing... ({}: replay, {}: export)",
+                            "Laplace: solved in {:.1f} s - {} presses. Playing... ({}: replay, {}: export)",
                             result.stats.seconds, result.presses, keyName(Action::Play), keyName(Action::Export)));
                 }
                 if (!result.menuDone && pl && pl->m_level) {
@@ -1403,7 +1403,7 @@ namespace ap {
                             result.stats.seconds);
                 if (pl) exportForDebug(pl, "offline failure");
                 setStatus(fmt::format(
-                        "Auto Pathing Tool: failed ({}) at {:.1f} s of level - {}: play the best, {}: retry",
+                        "Laplace: failed ({}) at {:.1f} s of level - {}: play the best, {}: retry",
                         result.why, result.inputs.size() / tps, keyName(Action::Play), keyName(Action::Offline)));
             }
         }
@@ -1585,7 +1585,7 @@ namespace ap {
         }
         ++m_pathVersion;
         ++m_generation;
-        setStatus(fmt::format("Auto Pathing Tool: live - new attempt (plan up to {:.1f} s)...", planLen / m_runTps.load()));
+        setStatus(fmt::format("Laplace: live - new attempt (plan up to {:.1f} s)...", planLen / m_runTps.load()));
     }
 
     // saves the real player 1 state of this tick for verifyMirror
