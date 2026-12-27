@@ -525,6 +525,8 @@ namespace ap::sim {
                 TrigHeavy const* H = nullptr;
                 Player const* p1 = nullptr;
                 AreaWork* work = nullptr;
+                // set by kernel2 when a result depended on the camera y
+                bool camYUsed = false;
                 template <class T1>
                 auto loadWork(T1&& keep);
                 std::optional<WorkScope> workScope;
@@ -777,6 +779,7 @@ namespace ap::sim {
                         }
                         centerX = camX + anchorX;
                         centerY = camY + anchorY;
+                        if (def.dirType != 1 || (kind == 0 && def.relative)) camYUsed = true;
                     }
 
                     float v[28];
@@ -1051,12 +1054,15 @@ namespace ap::sim {
                         int const cellX = World::cellOfF(movedThisTick ? bx : shownX);
                         int const cellY = w->cellYOfF(movedThisTick ? by : shownY);
                         bool const inRange = cellX0 <= cellX && cellX <= cellX1 && cellY0 <= cellY && cellY <= cellY1;
-                        if (!inRange) {
-                            if (view.on) {
-                                if (!view.shows(o, shownX, shownY)) return;
-                            } else if (std::fabs(bx - p1->x) >= 900.f)
-                                return;
-                        }
+                        if (!inRange && !view.on && std::fabs(bx - p1->x) >= 900.f) return;
+                        bool const screenTest = !inRange && view.on;
+                        auto offScreen = [&] {
+                            camYUsed = true;
+                            return !view.shows(o, shownX, shownY);
+                        };
+                        // an object without effect does not make the result depend on the camera, so the test comes after
+                        // the value; not with the player y in the key, where results are rarely shared anyway
+                        if (screenTest && needY && offScreen()) return;
                         auto randomOf = [&](int k) {
                             return (o.areaRi >= 0 && static_cast<size_t>(o.areaRi + k) < w->areaRand.size()) ? w->areaRand[static_cast<size_t>(o.areaRi + k)] : 0.f;
                         };
@@ -1084,6 +1090,7 @@ namespace ap::sim {
                         float value = areaValueFromDist(dist, static_cast<int>(lenVar + v[0]), v[6]);
                         if (def.inbound) value = 1.f - value;
                         if (!(value < 1.f)) return;
+                        if (screenTest && !needY && offScreen()) return;
                         AreaOff* slot = nullptr;
                         auto offsetEntry = [&]() -> AreaOff& {
                             if (!slot) {
@@ -2037,6 +2044,8 @@ namespace ap::sim {
                     static thread_local YM ym;
                     bool const ownMemoOn = ownPart;
                     uint64_t ownKey = 0;
+                    // key of the results that did not depend on the camera y
+                    uint64_t ownKeyNoCamY = 0;
                     uint64_t ownVer = kEmptyVer;
                     uint64_t ownKeyParts[6] = {0, 0, 0, 0, 0, 0};
                     YM::E const* ownHit = nullptr;
@@ -2120,14 +2129,16 @@ namespace ap::sim {
                         if (needY) posHash = mix64(posHash, bits64(g.p1.y));
                         if (needCam || needCamX)
                             posHash = mix64(mix64(posHash, bits64(g.cam.px)), bits64(g.cameraZoom));
-                        if (needCam) posHash = mix64(posHash, bits64(g.cam.on ? g.cam.py : g.p1.y));
                         if (needP2) posHash = mix64(mix64(posHash, bits64(g.p2.x)), bits64(g.p2.y));
                         ownKeyParts[5] = mix64(posHash, g.isDualMode ? 0xd0a1ull : 0x51e9ull);
-                        ownKey = 0x59e7a11ull;
-                        for (uint64_t c : ownKeyParts) ownKey = mix64(ownKey, c);
-                        if (int foundYm = ym.idx.find(ownKey, [&](int i) { return ym.e[static_cast<size_t>(i)].k == ownKey; });
-                            foundYm >= 0) {
+                        ownKeyNoCamY = 0x59e7a11ull;
+                        for (uint64_t c : ownKeyParts) ownKeyNoCamY = mix64(ownKeyNoCamY, c);
+                        ownKey = !needCam ? ownKeyNoCamY : mix64(mix64(ownKeyNoCamY, 0xca3e7aull), bits64(g.cam.on ? g.cam.py : g.p1.y));
+                        for (uint64_t k : {ownKeyNoCamY, ownKey}) {
+                            int const foundYm = ym.idx.find(k, [&](int i) { return ym.e[static_cast<size_t>(i)].k == k; });
+                            if (foundYm < 0) continue;
                             ownHit = &ym.e[static_cast<size_t>(foundYm)];
+                            break;
                         }
                     }
                     if (ownHit) {
@@ -2140,11 +2151,13 @@ namespace ap::sim {
                             ++g_areaSplitStat[3];
                             loadWork(isOwn);
                             work->owner = &*T;
+                            camYUsed = false;
                             kernel2(
                                     [&](int k, AreaInst const& inst) {
                                         return split->ownSel[k][static_cast<size_t>(&inst - H->areas[k].data())] != 0;
                                     },
                                     isOwn);
+                            if (!camYUsed) ownKey = ownKeyNoCamY;
                             ownOut = finishWork();
                         }
                         if (!ownOut)
