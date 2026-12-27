@@ -25,7 +25,8 @@ namespace ap::sim {
     template <typename T, size_t Cap>
     struct RecycleBin {
         std::vector<T*> items;
-        bool alive = true;
+        // outside the object: GCC drops a store to a member in the destructor, and frees can still arrive after it
+        static inline thread_local bool alive = true;
         RecycleBin() { items.reserve(std::min<size_t>(Cap, 64)); }
         ~RecycleBin() {
             alive = false;
