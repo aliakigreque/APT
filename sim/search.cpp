@@ -894,6 +894,9 @@ namespace ap::sim {
                     rOpt.recoveryHorizon = 84;
                     rOpt.recoveryBeam = 20;
                     rOpt.tps = tps;
+                    rOpt.threads = nThreads;
+                    rOpt.threadInit = opt.threadInit;
+                    pool.reset();
                     RobustReport rep;
                     std::vector<uint8_t> centered = robustifyPlan(start, finalResult.inputs, rOpt, &rep, cancel);
                     finalResult.robustSegments = rep.segments;
@@ -905,28 +908,16 @@ namespace ap::sim {
                     finalResult.robustRecoveryCentered = rep.recoveryCentered;
                     finalResult.robustValidated = rep.validated;
                     if (rep.validated && rep.moved > 0 && !(cancel && cancel->load())) {
-                        Game origCheck = start;
-                        for (uint8_t act : finalResult.inputs) {
-                            stepTick(origCheck, act);
-                            if (origCheck.died || origCheck.completed) break;
+                        finalResult.inputs = std::move(centered);
+                        finalResult.endTick = finalResult.startTick + static_cast<int>(finalResult.inputs.size());
+                        int presses = 0;
+                        uint8_t prevButtons = static_cast<uint8_t>((start.p1Btn ? 1 : 0) | (start.p2Btn ? 2 : 0));
+                        for (uint8_t buttons : finalResult.inputs) {
+                            if ((buttons & 1) && !(prevButtons & 1)) ++presses;
+                            if ((buttons & 2) && !(prevButtons & 2)) ++presses;
+                            prevButtons = buttons;
                         }
-                        Game check = start;
-                        for (uint8_t act : centered) {
-                            stepTick(check, act);
-                            if (check.died || check.completed) break;
-                        }
-                        if (!check.died && check.completed == origCheck.completed) {
-                            finalResult.inputs = std::move(centered);
-                            finalResult.endTick = finalResult.startTick + static_cast<int>(finalResult.inputs.size());
-                            int presses = 0;
-                            uint8_t prevButtons = static_cast<uint8_t>((start.p1Btn ? 1 : 0) | (start.p2Btn ? 2 : 0));
-                            for (uint8_t buttons : finalResult.inputs) {
-                                if ((buttons & 1) && !(prevButtons & 1)) ++presses;
-                                if ((buttons & 2) && !(prevButtons & 2)) ++presses;
-                                prevButtons = buttons;
-                            }
-                            finalResult.presses = presses;
-                        }
+                        finalResult.presses = presses;
                     }
                 }
                 return std::move(finalResult);

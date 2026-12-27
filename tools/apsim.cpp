@@ -2949,7 +2949,7 @@ namespace {
     // "apsim robust": measures the timing window of each press of a macro, --apply centers them
     int cmdRobust(int argc, char** argv) {
         if (argc < 4) {
-            std::fprintf(stderr, "usage: apsim robust <level> <macro.txt> [--apply] [--out f] [--shift W]\n");
+            std::fprintf(stderr, "usage: apsim robust <level> <macro.txt> [--apply] [--out f] [--shift W] [--threads N]\n");
             return 2;
         }
         World w;
@@ -2984,6 +2984,8 @@ namespace {
                 robustOpt.recoveryHorizon = std::atoi(argv[++i]);
             else if (!std::strcmp(argv[i], "--recovery-beam") && i + 1 < argc)
                 robustOpt.recoveryBeam = std::atoi(argv[++i]);
+            else if (!std::strcmp(argv[i], "--threads") && i + 1 < argc)
+                robustOpt.threads = std::atoi(argv[++i]);
         }
         if (tpsArg > 0.0) w.setTps(tpsArg);
         robustOpt.tps = w.tps;
@@ -4666,6 +4668,49 @@ namespace {
             check(!edgePlan.empty() && exactRep.avgWindow <= 2.0 && recRep.recoveryUsed > 0 &&
                       recRep.avgWindow > 2.0 && recRep.validated && !rg.died && rg.completed,
                   "human_recovery_center : centers narrow flying press in recovery-safe window and replays dead=0 complete=1");
+
+            // A later gate in the way of some centered plans: their tail checks fail after the walk went on.
+            World wl = w;
+            wl.length = 2300.f;
+            wl.objs.clear();
+            uid = 1;
+            for (float x = 0.f; x <= 2300.f; x += 30.f) {
+                wl.objs.push_back(makeBlock(uid++, x, 135.f, Solid, 30.f, 30.f));
+                wl.objs.push_back(makeBlock(uid++, x, 375.f, Solid, 30.f, 30.f));
+            }
+            for (float x : {450.f, 900.f, 1350.f, 1800.f}) {
+                bool const low = x == 900.f || x == 1800.f;
+                for (float y = 165.f; y < (low ? 195.f : 255.f); y += 30.f) wl.objs.push_back(makeBlock(uid++, x, y, Hazard, 30.f, 30.f));
+                for (float y = low ? 285.f : 345.f; y < 375.f; y += 30.f) wl.objs.push_back(makeBlock(uid++, x, y, Hazard, 30.f, 30.f));
+            }
+            finishWorld(wl);
+            Game longStart;
+            setupGame(longStart, wl);
+            SearchOptions so;
+            so.beamWidth = 100;
+            so.timeLimit = 10.0;
+            so.maxTicks = 400000;
+            so.threads = 1;
+            SearchResult const sr = searchPath(longStart, so);
+            RobustReport oneRep;
+            std::vector<uint8_t> const oneOut = robustifyPlan(longStart, sr.inputs, recOpt, &oneRep);
+            bool same = sr.success && oneRep.recoveryCentered > 0;
+            for (int threads : {2, 4, 12}) {
+                RobustOptions many = recOpt;
+                many.threads = threads;
+                RobustReport manyRep;
+                std::vector<uint8_t> const manyOut = robustifyPlan(longStart, sr.inputs, many, &manyRep);
+                same = same && manyOut == oneOut && manyRep.windows == oneRep.windows && manyRep.moved == oneRep.moved &&
+                       manyRep.recoveryUsed == oneRep.recoveryUsed && manyRep.narrowRelease == oneRep.narrowRelease;
+            }
+            check(same, "robust_threads : same plan and report at 1, 2, 4 and 12 threads");
+
+            std::atomic<bool> cancelled{true};
+            RobustOptions stopOpt = recOpt;
+            stopOpt.threads = 4;
+            RobustReport stopRep;
+            check(robustifyPlan(longStart, sr.inputs, stopOpt, &stopRep, &cancelled) == sr.inputs && stopRep.moved == 0,
+                  "robust_threads : a cancelled run gives the plan back unchanged");
         }
 
         // 2. human_straight_fly: tight spiked ship corridor where beam search minimizing presses grazes

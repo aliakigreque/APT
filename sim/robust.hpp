@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace ap::sim {
@@ -19,6 +20,8 @@ namespace ap::sim {
         int recoveryHorizon = 84;
         int recoveryBeam = 20;
         double tps = 0.0;
+        int threads = 1;
+        std::function<void()> threadInit;
     };
 
     struct RobustReport {
