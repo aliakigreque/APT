@@ -1127,8 +1127,7 @@ namespace ap::sim {
                                 float dirX, dirY;
                                 if (!def.relative) {
                                     float const angle = ((v[9] + randomOf(11) * v[10]) - 90.f) * 0.017453292f;
-                                    dirX = gcos(angle);
-                                    dirY = gsin(angle);
+                                    gcosSin(angle, dirX, dirY);
                                 } else {
                                     float const relX = bx - centerX;
                                     float const relY = by - centerY;
