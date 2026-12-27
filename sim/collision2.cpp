@@ -909,12 +909,13 @@ namespace ap::sim {
         float playerMinY = getMinY(playerBox);
         World const& world = *g.world;
         bool const trigOn = g.trig.on;
+        uint32_t const skipFlags = HF_Disabled | (trigOn ? 0u : HF_GroupDisabled) | (g_trace ? 0u : HF_CollisionNoop);
         for (size_t listPos = from; listPos < objects.size(); ++listPos) {
             int const idx = objects[listPos];
             HotObj const& ho = world.hotObjs[static_cast<size_t>(idx)];
             int const type = ho.type;
             if (type == Decoration) continue;
-            if ((ho.flags & HF_Disabled) || (!trigOn && (ho.flags & HF_GroupDisabled))) continue;
+            if (ho.flags & skipFlags) continue;
             GObj object = g.obj(idx);
             if ((ho.flags & HF_Toggleable) && trigOn && trigGroupDisabled(g, *object.o)) continue;
             if ((type == Breakable || type == SecretCoin || type == Collectible || type == UserCoin) &&

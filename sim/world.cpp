@@ -50,7 +50,11 @@ namespace ap::sim {
             if (o.gripSlope) f |= HF_GripSlope;
             if (o.disabled) f |= HF_Disabled;
             if (o.extendedCollision) f |= HF_Extended;
-            if (o.trigger) f |= HF_Trigger;
+            // Touching one does nothing in playerTouchedTrigger. Objects that can have an oriented box are left out: their
+            // overlap test still updates obbGap and rotAmb, which the search reads.
+            if ((o.type == Modifier || o.type == EnterEffectObject) && !o.touchTriggered && o.id != ObjId::StateBlock &&
+                !o.useOuterOb && !o.movable)
+                f |= HF_CollisionNoop;
             if (o.passable) f |= HF_Passable;
             if (o.noTouch) f |= HF_NoTouch;
             if (o.hide) f |= HF_Hide;

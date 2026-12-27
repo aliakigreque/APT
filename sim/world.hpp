@@ -486,7 +486,7 @@ namespace ap::sim {
         HF_GripSlope = 1u << 6,
         HF_Disabled = 1u << 7,
         HF_Extended = 1u << 8,
-        HF_Trigger = 1u << 9,
+        HF_CollisionNoop = 1u << 9,
         HF_Passable = 1u << 10,
         HF_NoTouch = 1u << 11,
         HF_Hide = 1u << 12,
