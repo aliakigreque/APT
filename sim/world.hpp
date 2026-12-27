@@ -979,6 +979,14 @@ namespace ap::sim {
         }
 
         std::vector<std::vector<int>> groupAll;
+
+        // member of a group that a stop / pause / resume trigger aimed at the group acts on
+        struct StopTarget {
+            int idx;
+            int uid;
+            bool area;
+        };
+        std::vector<std::vector<StopTarget>> groupStops;
         std::vector<int> groupParent;
         std::vector<int> exportParents;
         int maxGroup = 0;
@@ -1322,6 +1330,12 @@ namespace ap::sim {
         std::vector<int> const& allOfGroup(int group) const {
             static std::vector<int> const kEmpty;
             return (group >= 0 && group < static_cast<int>(groupAll.size())) ? groupAll[static_cast<size_t>(group)] : kEmpty;
+        }
+
+        // triggers of group that a stop / pause / resume acts on
+        std::vector<StopTarget> const& stopsOfGroup(int group) const {
+            static std::vector<StopTarget> const kEmpty;
+            return (group >= 0 && group < static_cast<int>(groupStops.size())) ? groupStops[static_cast<size_t>(group)] : kEmpty;
         }
 
         // GJBaseGameLayer::tryGetMainObject: group parent, else the only member, else -1

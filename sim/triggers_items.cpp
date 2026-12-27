@@ -932,20 +932,18 @@ namespace ap::sim {
         void controlTriggersInGroup(Game& g, int group, int cmd) {
             ActiveUids active;
             bool collected = false;
-            for (int idx : g.world->allOfGroup(group)) {
-                Obj const& o = objAt(g, idx);
-                if (o.cls == 1 && o.id >= 3006 && o.id <= 3008) {
-                    int const areaDefIdx = g.world->areaDefOf[static_cast<size_t>(idx)];
+            for (World::StopTarget const& target : g.world->stopsOfGroup(group)) {
+                if (target.area) {
+                    int const areaDefIdx = g.world->areaDefOf[static_cast<size_t>(target.idx)];
                     if (areaDefIdx >= 0) controlArea(g, areaDefIdx, cmd);
                     continue;
                 }
-                if (o.cls != 1 || !canBeControlled(o.id)) continue;
                 // controlCommands never adds an entry, so one collection stays valid for the whole group
                 if (!collected) {
                     collectActiveUids(g, active);
                     collected = true;
                 }
-                if (active.test(activeUidBit(o.uid))) controlCommands(g, o.uid, -1, cmd);
+                if (active.test(activeUidBit(target.uid))) controlCommands(g, target.uid, -1, cmd);
             }
         }
 
