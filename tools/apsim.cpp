@@ -4003,6 +4003,99 @@ namespace {
             }
         }
 
+        // group offset cache: two worlds and sibling states taking turns on one thread read the same positions with and
+        // without the cache
+        {
+            auto makeMoveWorld = [](bool lockToPlayer) {
+                World w;
+                w.length = 1500.f;
+                w.maxGameplayY = 2400.f;
+                w.startX = 0.f;
+                w.startY = 105.f;
+                w.hasTriggerData = true;
+                for (int group = 1; group <= 2; ++group) {
+                    Obj move = makeEffect(group, ObjId::MoveTrigger, Modifier, 60.f, 700.f + 30.f * static_cast<float>(group), 30.f, 30.f);
+                    move.trigger = true;
+                    auto& params = w.trigMut(move);
+                    params.targetGroup = group;
+                    params.duration = 3.f;
+                    params.mvY = lockToPlayer ? 20.f : 60.f;
+                    if (group == 1 && lockToPlayer) {
+                        move.tflags |= Obj::TF_LockPY;
+                        params.moveModY = 1.f;
+                    }
+                    w.objs.push_back(move);
+                }
+                for (int i = 0; i < 3; ++i) {
+                    Obj block = makeBlock(10 + i, 300.f + 60.f * static_cast<float>(i), 400.f);
+                    if (i != 1) w.addGroup(block, 1);
+                    if (i != 0) w.addGroup(block, 2);
+                    w.objs.push_back(block);
+                }
+                w.objs.push_back(makeBlock(20, 600.f, 105.f, Hazard));
+                w.build();
+                analyzeTriggers(w);
+                w.build();
+                return w;
+            };
+            World const worlds[] = {makeMoveWorld(true), makeMoveWorld(false)};
+            Game games[2][2];
+            for (int k = 0; k < 2; ++k) {
+                setupGame(games[k][0], worlds[k]);
+                games[k][1] = games[k][0];
+            }
+            bool samePos = true;
+            bool playerPart = false;
+            bool sharedVer = false;
+            for (int t = 0; t < 300; ++t) {
+                for (auto& siblings : games) {
+                    stepTick(siblings[0], 0);
+                    stepTick(siblings[1], t >= 80 && t < 90);
+                }
+                for (int pass = 0; pass < 2; ++pass)
+                    for (int sibling = 0; sibling < 2; ++sibling)
+                        for (auto const& siblings : games) {
+                            Game const& g = siblings[sibling];
+                            for (int idx = 0; idx < static_cast<int>(g.world->objs.size()); ++idx) {
+                                double x, y, cachedX, cachedY;
+                                trigRealPos(g, idx, x, y);
+                                bool prev;
+                                trigPosCacheScopeBegin(prev);
+                                trigRealPos(g, idx, cachedX, cachedY);
+                                trigPosCacheScopeEnd(prev);
+                                if (x != cachedX || y != cachedY) samePos = false;
+                            }
+                        }
+                auto& a = games[0][0];
+                auto& b = games[0][1];
+                if (a.trig.r().M().pset) playerPart = true;
+                if (a.trig.r().M().ver == b.trig.r().M().ver &&
+                    a.objByUid(10).getRealPosition().y != b.objByUid(10).getRealPosition().y)
+                    sharedVer = true;
+            }
+            check(playerPart && sharedVer, "position cache : siblings share a motion version with different player offsets");
+            check(samePos, "position cache : same positions with and without the cache");
+
+            auto solve = [&](int k) {
+                Game g;
+                setupGame(g, worlds[k]);
+                SearchOptions so;
+                so.beamWidth = 40;
+                so.timeLimit = 60.0;
+                so.maxTicks = 40000;
+                so.threads = 1;
+                return searchPath(g, so);
+            };
+            SearchResult first[2] = {solve(0), solve(1)};
+            bool sameSolve = first[0].success && first[1].success;
+            for (int k = 0; k < 2; ++k) {
+                SearchResult fresh;
+                std::thread([&] { fresh = solve(k); }).join();
+                if (solve(k).inputs != first[k].inputs || fresh.inputs != first[k].inputs) sameSolve = false;
+            }
+            check(sameSolve, "position cache : solving two worlds in turn on one thread changes no result");
+        }
+
         return check.failures;
     }
 

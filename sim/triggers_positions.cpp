@@ -31,17 +31,11 @@ namespace ap::sim {
                     groupPos(g, o, x, y);
                 return;
             }
-            if (!canon)
-                if (PSet const* pset = psetOf(g))
-                    for (short gr : g.world->groupsOf(o))
-                        if (bitOf(pset->groupBits, gr)) {
-                            groupPos(g, o, x, y);
-                            return;
-                        }
             struct Slot {
                 uint64_t ver;
                 int sig;
                 int n;
+                bool player;
                 double ox[8];
                 double oy[8];
             };
@@ -52,8 +46,11 @@ namespace ap::sim {
                 slot.sig = o.groupSig;
                 slot.ver = motion.ver;
                 slot.n = 0;
+                slot.player = false;
+                PSet const* const pset = psetOf(g);
                 size_t const wordCount = motion.movedGroups.size();
                 for (short gr : g.world->groupsOf(o)) {
+                    if (pset && bitOf(pset->groupBits, gr)) slot.player = true;
                     size_t const word = static_cast<size_t>(static_cast<unsigned short>(gr)) >> 6;
                     if (gr < 0 || word >= wordCount || !((motion.movedGroups[word] >> (gr & 63)) & 1u)) continue;
                     if (auto* off = motion.groupOff.find(gr)) {
@@ -62,6 +59,10 @@ namespace ap::sim {
                         ++slot.n;
                     }
                 }
+            }
+            if (!canon && slot.player) {
+                groupPos(g, o, x, y);
+                return;
             }
             x = o.posX;
             y = o.posY;
