@@ -1466,7 +1466,8 @@ namespace ap::sim {
 
         // looks the step up in the area memo, keyed by the trigger state and what the effects depend on
         auto AreaStep::lookUpAreaMemo() -> Flow {
-            memoOn = !(g_noShare & 1) && !needY;
+            // the other states take the split path, which has its own memo: counting them here would turn this one off
+            memoOn = !(g_noShare & 1) && !needY && !needCam && !needPv;
             if (memoOn && amoOff > 0) {
                 --amoOff;
                 memoOn = false;
