@@ -2,6 +2,8 @@
 
 #include "triggers_internal.hpp"
 
+#include <bitset>
+
 namespace ap::sim {
     namespace trigger_impl {
         // value of an item counter (0 if missing)
@@ -898,8 +900,38 @@ namespace ap::sim {
             }
         }
 
+        using ActiveUids = std::bitset<4096>;
+        static size_t activeUidBit(int uid) { return static_cast<unsigned>(uid) % ActiveUids{}.size(); }
+
+        // uids that own something controlCommands can change, hashed: a clear bit means none, a set bit can be a false positive
+        // must visit every list controlCommands does
+        static void collectActiveUids(Game const& g, ActiveUids& uids) {
+            uids.reset();
+            auto const add = [&](int uid) { uids.set(activeUidBit(uid)); };
+            auto const addAll = [&](auto const& list) {
+                for (auto const& e : list) add(e.uid);
+            };
+            TrigHeavy const& heavy = g.trig.r();
+            TrigMotion const& motion = heavy.M();
+            addAll(motion.cmds);
+            addAll(motion.drots);
+            for (auto const& adv : motion.advs)
+                add(g.world->objs[static_cast<size_t>(g.world->advDefs[static_cast<size_t>(adv.def)].idx)].uid);
+            addAll(heavy.spawnQueue);
+            addAll(heavy.counts);
+            addAll(heavy.timers);
+            addAll(heavy.timeEvents);
+            for (auto const& e : heavy.events.items) addAll(e.second);
+            addAll(heavy.collisions);
+            addAll(heavy.touches);
+            addAll(heavy.deaths);
+            for (auto const& tween : g.trig.tweens.items) add(tween.second.uid);
+        }
+
         // stop / pause / resume of every trigger in a group
         void controlTriggersInGroup(Game& g, int group, int cmd) {
+            ActiveUids active;
+            bool collected = false;
             for (int idx : g.world->allOfGroup(group)) {
                 Obj const& o = objAt(g, idx);
                 if (o.cls == 1 && o.id >= 3006 && o.id <= 3008) {
@@ -908,7 +940,12 @@ namespace ap::sim {
                     continue;
                 }
                 if (o.cls != 1 || !canBeControlled(o.id)) continue;
-                controlCommands(g, o.uid, -1, cmd);
+                // controlCommands never adds an entry, so one collection stays valid for the whole group
+                if (!collected) {
+                    collectActiveUids(g, active);
+                    collected = true;
+                }
+                if (active.test(activeUidBit(o.uid))) controlCommands(g, o.uid, -1, cmd);
             }
         }
 
