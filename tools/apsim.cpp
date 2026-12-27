@@ -4640,6 +4640,60 @@ namespace {
             check(cands.empty(), "death_gimmick_menu_filter : skips setup carry-over states that violate menu rules");
         }
 
+        // 15. The collision scan may only skip triggers whose touch has no effect at all
+        {
+            World w;
+            w.levelName = "collision_noop";
+            w.length = 1200.f;
+            w.maxGameplayY = 2400.f;
+            w.startX = 0.f;
+            w.startY = 105.f;
+            w.enable22 = true;
+            w.hasTriggerData = true;
+            auto add = [&](int uid, int id, int type, float x, float y) -> Obj& {
+                Obj o = makeEffect(uid, id, type, x, y, 30.f, 30.f);
+                o.trigger = true;
+                w.objs.push_back(o);
+                return w.objs.back();
+            };
+            add(1, ObjId::PickupTrigger, Modifier, 50.f, 105.f);
+            add(2, ObjId::PickupTrigger, EnterEffectObject, 100.f, 105.f);
+            add(3, ObjId::ToggleTrigger, Modifier, 150.f, 105.f).touchTriggered = true;
+            w.trigMut(w.objs.back()).targetGroup = 20;
+            add(4, ObjId::StateBlock, Modifier, 200.f, 105.f);
+            Obj& rotated = add(5, ObjId::PickupTrigger, Modifier, 250.f, 105.f);
+            rotated.hasStartRS = true;
+            rotated.startRotX = rotated.startRotY = 45.f;
+            w.addGroup(add(6, ObjId::PickupTrigger, Modifier, 300.f, 105.f), 30);
+            add(7, ObjId::MoveTrigger, Modifier, 10.f, 700.f);
+            w.trigMut(w.objs.back()).targetGroup = 30;
+            w.trigMut(w.objs.back()).mvY = 10.f;
+            Obj switched = makeBlock(8, 600.f, 700.f);
+            w.addGroup(switched, 20);
+            w.objs.push_back(switched);
+            finishWorld(w);
+
+            auto skipped = [&](int uid) {
+                return (w.hotObjs[static_cast<size_t>(w.indexOfUid(uid))].flags & HF_CollisionNoop) != 0;
+            };
+            bool const flagsOk = skipped(1) && skipped(2) && !skipped(3) && !skipped(4) && !skipped(5) && !skipped(6) &&
+                                 skipped(7) && !skipped(8);
+            Game g;
+            setupGame(g, w);
+            bool stateBlockSeen = false;
+            bool obbSeen = false;
+            for (int t = 0; t < 400 && !g.died && !g.completed; ++t) {
+                stepTick(g, 0);
+                stateBlockSeen = stateBlockSeen || !g.trig.stateBlk.empty();
+                obbSeen = obbSeen || g.obbGap < 13.f;
+            }
+            bool const touched = g.objByUid(8).disabled();
+            w.objs[static_cast<size_t>(w.indexOfUid(1))].touchTriggered = true;
+            finishWorld(w);
+            check(flagsOk && stateBlockSeen && obbSeen && touched && !skipped(1),
+                  "collision_noop : touch, state block, rotated and movable triggers stay in the collision scan");
+        }
+
         return check.failures;
     }
 
