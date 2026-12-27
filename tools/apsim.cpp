@@ -3634,6 +3634,109 @@ namespace {
                   "fnode : 64-bit key avoids collision for target >= 1000 and center >= 1000");
         }
 
+        // shared area results : same as without sharing for other camera heights and moved lists
+        {
+            // 40 blocks and one move area centered on a block ; an object pushed far enough by moveDist leaves the area's cells
+            auto makeAreaWorld = [&](World& w, double length, double moveDist) {
+                w.levelName = "area_share";
+                w.length = 3000.f;
+                w.maxGameplayY = 2400.f;
+                w.startX = 0.f;
+                w.startY = 105.f;
+                w.hasTriggerData = true;
+                for (int i = 0; i < 40; ++i) {
+                    Obj b = makeBlock(1 + i, 200.f + 30.f * static_cast<float>(i % 8), 600.f + 30.f * static_cast<float>(i / 8));
+                    w.addGroup(b, 1);
+                    if (i == 20) w.addGroup(b, 2);
+                    w.objs.push_back(b);
+                }
+                Obj t = makeEffect(100, 3006, Modifier, 1.f, 1500.f, 30.f, 30.f);
+                t.trigger = true;
+                w.trigMut(t).targetGroup = 1;
+                w.trigMut(t).centerGroup = 2;
+                ExtProps ex;
+                ex.kv = {{222, length}, {263, 1.0}, {264, 1.0}, {218, moveDist}, {231, 90.0}};
+                t.ext = static_cast<int>(w.ext.size());
+                w.ext.push_back(std::move(ex));
+                w.objs.push_back(t);
+                w.build();
+                analyzeTriggers(w);
+                w.build();
+            };
+            auto run = [](Game const& from, float camY, int noShare) {
+                Game g = from;
+                g.cam.py = camY;
+                g_noShare = noShare;
+                trigAreaActions(g, 1.0 / 240.0);
+                g_noShare = 0;
+                return g;
+            };
+            auto sameOffsets = [](Game const& a, Game const& b) {
+                auto const& x = a.trig.areaOff().items;
+                auto const& y = b.trig.areaOff().items;
+                if (x.size() != y.size() || a.trig.areaMoved != b.trig.areaMoved) return false;
+                for (size_t i = 0; i < x.size(); ++i)
+                    if (x[i].first != y[i].first || std::memcmp(&x[i].second, &y[i].second, sizeof x[i].second) != 0) return false;
+                return true;
+            };
+            auto splitHits = [] { return g_areaSplitStat[2].load(); };
+
+            World wNear, wFar, wWide;
+            makeAreaWorld(wNear, 150.0, 20.0);
+            makeAreaWorld(wFar, 150.0, -300.0);
+            makeAreaWorld(wWide, 5000.0, 20.0);
+            Game near, far, wide;
+            setupGame(near, wNear);
+            setupGame(far, wFar);
+            setupGame(wide, wWide);
+            for (int i = 0; i < 4; ++i)
+                for (Game* g : {&near, &far, &wide}) stepTick(*g, 0);
+            for (Game* g : {&near, &far, &wide}) ++g->commandIndex;
+
+            bool same = near.trig.areaMoved.size() >= 16;
+            long const hits0 = splitHits();
+            for (int i = 0; i < 700; ++i) {
+                float const camY = static_cast<float>(i);
+                Game const shared = run(near, camY, 0);
+                if (i % 50 == 0) same = same && sameOffsets(shared, run(near, camY, 1));
+            }
+            check(same && splitHits() - hits0 == 699, "area share : one result for all the camera heights when no object needs the screen test");
+
+            same = true;
+            bool differs = false;
+            Game const low = run(far, 0.f, 1);
+            for (int i = 0; i < 60; ++i) {
+                float const camY = 40.f * static_cast<float>(i);
+                Game const ref = run(far, camY, 1);
+                same = same && sameOffsets(run(far, camY, 0), ref) && sameOffsets(run(far, camY, 0), ref);
+                differs = differs || !sameOffsets(ref, low);
+            }
+            check(same && differs, "area share : camera height kept in the key when an object depends on the screen test");
+
+            // the split calls above must not have turned the memo of the single pass states off
+            Game const first = run(wide, 0.f, 0);
+            long const memoHits = g_areaMemoStat[0].load();
+            check(sameOffsets(run(wide, 0.f, 0), first) && sameOffsets(run(wide, 0.f, 1), first) && g_areaMemoStat[0].load() == memoHits + 1,
+                  "area share : single pass memo stays on after split states");
+
+            // same state and list size, other objects (the player x decides which player objects are listed)
+            Game a = first;
+            Game b = first;
+            a.trig.areaMoved.resize(20);
+            b.trig.areaMoved.erase(b.trig.areaMoved.begin(), b.trig.areaMoved.end() - 20);
+            auto cellsOf = [](Game const& g, int noShare) {
+                std::vector<std::array<int, 5>> out;
+                g_noShare = noShare;
+                trigAreaCellsList(g, out, 0, 30, 0, 30);
+                g_noShare = 0;
+                return out;
+            };
+            auto const cellsA = cellsOf(a, 0);
+            auto const cellsB = cellsOf(b, 0);
+            check(cellsA.size() == 20 && cellsA != cellsB && cellsA == cellsOf(a, 1) && cellsB == cellsOf(b, 1) && cellsA == cellsOf(a, 0),
+                  "area share : cell lists kept apart by the moved objects");
+        }
+
         // 7. classOfState non-overlapping bits & makeKey/pruneLayer trigger-state diversity
         {
             World w;

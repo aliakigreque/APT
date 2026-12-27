@@ -8,8 +8,8 @@ namespace ap::sim {
 
     std::atomic<long> g_areaSplitStat[4];
 
-    // cells of the moved objects that touch the window, memoized per tick
-    void trigAreaCellsList(Game const& g, std::vector<std::array<int, 5>>& out, int wx0, int wx1, int wy0, int wy1) {
+    // cells of the moved objects that touch the window, from the cells of each part (memoized per tick)
+    static void collectAreaCells(Game const& g, std::vector<std::array<int, 5>>& out, int wx0, int wx1, int wy0, int wy1) {
         out.clear();
         auto inWindow = [&](std::array<int, 5> const& e) {
             return (e[3] >= wx0 && e[3] <= wx1 && e[4] >= wy0 && e[4] <= wy1) ||
@@ -225,6 +225,61 @@ namespace ap::sim {
         }
         for (auto const& e : *ownCells)
             if (inWindow(e)) out.push_back(e);
+    }
+
+    // cells of the moved objects that touch the window; states of the same tick with the same inputs share the result
+    void trigAreaCellsList(Game const& g, std::vector<std::array<int, 5>>& out, int wx0, int wx1, int wy0, int wy1) {
+        TrigState const& T = g.trig;
+        if ((g_noShare & 1) || T.areaMoved.size() < 16 || !T.h) {
+            collectAreaCells(g, out, wx0, wx1, wy0, wy1);
+            return;
+        }
+        struct Entry {
+            std::array<uint64_t, 4> state;
+            std::array<int, 4> window;
+            // held so that the address stays unique while the entry lives
+            std::shared_ptr<std::vector<uint64_t> const> ownBits;
+            std::vector<int> moved;
+            std::vector<std::array<int, 5>> cells;
+        };
+        struct Memo {
+            int stamp = -1;
+            WKey w;
+            std::vector<Entry> e;
+            KeySlotTable<10> idx;
+        };
+        static thread_local Memo memo;
+        int const now = tickStamp(g);
+        if (memo.stamp != now || memo.w != g.world) {
+            memo.stamp = now;
+            memo.w = g.world;
+            memo.e.clear();
+            memo.idx.clear();
+        }
+        std::array<uint64_t, 4> const state{T.areaVer, trigHeavyHash(T.r()), T.d ? trigDynHash(*T.d) : 0u,
+                                            (psetOf(g) && T.pv) ? pvHash(*T.pv) : 0u};
+        std::array<int, 4> const window{wx0, wx1, wy0, wy1};
+        uint64_t key = T.areaMoved.size();
+        for (uint64_t v : state) key = mix64(key, v);
+        for (int v : window) key = mix64(key, static_cast<uint64_t>(static_cast<uint32_t>(v)));
+        // the moved list also depends on the player x, so it is compared in full instead of being trusted to the key
+        int const found = memo.idx.find(key, [&](int i) {
+            Entry const& E = memo.e[static_cast<size_t>(i)];
+            return E.state == state && E.window == window && E.ownBits == T.areaYBits && E.moved == T.areaMoved;
+        });
+        if (found >= 0 && !debugOptions().memoCheck) {
+            out = memo.e[static_cast<size_t>(found)].cells;
+            return;
+        }
+        collectAreaCells(g, out, wx0, wx1, wy0, wy1);
+        if (found >= 0) {
+            static thread_local int reportCount = 0;
+            if (out != memo.e[static_cast<size_t>(found)].cells && reportCount++ < 20)
+                std::fprintf(stderr, "[cell memo] MISMATCH (window) tick %d x %.2f y %.2f\n", g.tick, g.p1.x, g.p1.y);
+        } else if (memo.e.size() < 512) {
+            memo.idx.add(key, static_cast<int>(memo.e.size()));
+            memo.e.push_back({state, window, T.areaYBits, T.areaMoved, out});
+        }
     }
 
     // runs the area triggers, then keeps the outer box flag of rotated objects
@@ -470,6 +525,8 @@ namespace ap::sim {
                 TrigHeavy const* H = nullptr;
                 Player const* p1 = nullptr;
                 AreaWork* work = nullptr;
+                // set by kernel2 when a result depended on the camera y
+                bool camYUsed = false;
                 template <class T1>
                 auto loadWork(T1&& keep);
                 std::optional<WorkScope> workScope;
@@ -722,6 +779,7 @@ namespace ap::sim {
                         }
                         centerX = camX + anchorX;
                         centerY = camY + anchorY;
+                        if (def.dirType != 1 || (kind == 0 && def.relative)) camYUsed = true;
                     }
 
                     float v[28];
@@ -996,12 +1054,15 @@ namespace ap::sim {
                         int const cellX = World::cellOfF(movedThisTick ? bx : shownX);
                         int const cellY = w->cellYOfF(movedThisTick ? by : shownY);
                         bool const inRange = cellX0 <= cellX && cellX <= cellX1 && cellY0 <= cellY && cellY <= cellY1;
-                        if (!inRange) {
-                            if (view.on) {
-                                if (!view.shows(o, shownX, shownY)) return;
-                            } else if (std::fabs(bx - p1->x) >= 900.f)
-                                return;
-                        }
+                        if (!inRange && !view.on && std::fabs(bx - p1->x) >= 900.f) return;
+                        bool const screenTest = !inRange && view.on;
+                        auto offScreen = [&] {
+                            camYUsed = true;
+                            return !view.shows(o, shownX, shownY);
+                        };
+                        // an object without effect does not make the result depend on the camera, so the test comes after
+                        // the value; not with the player y in the key, where results are rarely shared anyway
+                        if (screenTest && needY && offScreen()) return;
                         auto randomOf = [&](int k) {
                             return (o.areaRi >= 0 && static_cast<size_t>(o.areaRi + k) < w->areaRand.size()) ? w->areaRand[static_cast<size_t>(o.areaRi + k)] : 0.f;
                         };
@@ -1029,6 +1090,7 @@ namespace ap::sim {
                         float value = areaValueFromDist(dist, static_cast<int>(lenVar + v[0]), v[6]);
                         if (def.inbound) value = 1.f - value;
                         if (!(value < 1.f)) return;
+                        if (screenTest && !needY && offScreen()) return;
                         AreaOff* slot = nullptr;
                         auto offsetEntry = [&]() -> AreaOff& {
                             if (!slot) {
@@ -1065,8 +1127,7 @@ namespace ap::sim {
                                 float dirX, dirY;
                                 if (!def.relative) {
                                     float const angle = ((v[9] + randomOf(11) * v[10]) - 90.f) * 0.017453292f;
-                                    dirX = gcos(angle);
-                                    dirY = gsin(angle);
+                                    gcosSin(angle, dirX, dirY);
                                 } else {
                                     float const relX = bx - centerX;
                                     float const relY = by - centerY;
@@ -1411,7 +1472,8 @@ namespace ap::sim {
 
         // looks the step up in the area memo, keyed by the trigger state and what the effects depend on
         auto AreaStep::lookUpAreaMemo() -> Flow {
-            memoOn = !(g_noShare & 1) && !needY;
+            // the other states take the split path, which has its own memo: counting them here would turn this one off
+            memoOn = !(g_noShare & 1) && !needY && !needCam && !needPv;
             if (memoOn && amoOff > 0) {
                 --amoOff;
                 memoOn = false;
@@ -1981,6 +2043,8 @@ namespace ap::sim {
                     static thread_local YM ym;
                     bool const ownMemoOn = ownPart;
                     uint64_t ownKey = 0;
+                    // key of the results that did not depend on the camera y
+                    uint64_t ownKeyNoCamY = 0;
                     uint64_t ownVer = kEmptyVer;
                     uint64_t ownKeyParts[6] = {0, 0, 0, 0, 0, 0};
                     YM::E const* ownHit = nullptr;
@@ -2064,14 +2128,16 @@ namespace ap::sim {
                         if (needY) posHash = mix64(posHash, bits64(g.p1.y));
                         if (needCam || needCamX)
                             posHash = mix64(mix64(posHash, bits64(g.cam.px)), bits64(g.cameraZoom));
-                        if (needCam) posHash = mix64(posHash, bits64(g.cam.on ? g.cam.py : g.p1.y));
                         if (needP2) posHash = mix64(mix64(posHash, bits64(g.p2.x)), bits64(g.p2.y));
                         ownKeyParts[5] = mix64(posHash, g.isDualMode ? 0xd0a1ull : 0x51e9ull);
-                        ownKey = 0x59e7a11ull;
-                        for (uint64_t c : ownKeyParts) ownKey = mix64(ownKey, c);
-                        if (int foundYm = ym.idx.find(ownKey, [&](int i) { return ym.e[static_cast<size_t>(i)].k == ownKey; });
-                            foundYm >= 0) {
+                        ownKeyNoCamY = 0x59e7a11ull;
+                        for (uint64_t c : ownKeyParts) ownKeyNoCamY = mix64(ownKeyNoCamY, c);
+                        ownKey = !needCam ? ownKeyNoCamY : mix64(mix64(ownKeyNoCamY, 0xca3e7aull), bits64(g.cam.on ? g.cam.py : g.p1.y));
+                        for (uint64_t k : {ownKeyNoCamY, ownKey}) {
+                            int const foundYm = ym.idx.find(k, [&](int i) { return ym.e[static_cast<size_t>(i)].k == k; });
+                            if (foundYm < 0) continue;
                             ownHit = &ym.e[static_cast<size_t>(foundYm)];
+                            break;
                         }
                     }
                     if (ownHit) {
@@ -2084,11 +2150,13 @@ namespace ap::sim {
                             ++g_areaSplitStat[3];
                             loadWork(isOwn);
                             work->owner = &*T;
+                            camYUsed = false;
                             kernel2(
                                     [&](int k, AreaInst const& inst) {
                                         return split->ownSel[k][static_cast<size_t>(&inst - H->areas[k].data())] != 0;
                                     },
                                     isOwn);
+                            if (!camYUsed) ownKey = ownKeyNoCamY;
                             ownOut = finishWork();
                         }
                         if (!ownOut)
