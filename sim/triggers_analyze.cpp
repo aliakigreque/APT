@@ -714,6 +714,7 @@ namespace ap::sim {
         for (short gr : w.objGroups) w.maxGroup = std::max(w.maxGroup, static_cast<int>(gr));
         w.groupObjs.assign(static_cast<size_t>(w.maxGroup) + 1, {});
         w.groupAll.assign(static_cast<size_t>(w.maxGroup) + 1, {});
+        w.groupStops.assign(static_cast<size_t>(w.maxGroup) + 1, {});
         if (w.groupParent.size() != static_cast<size_t>(w.maxGroup) + 1) {
             std::vector<int> parents(static_cast<size_t>(w.maxGroup) + 1, -1);
             for (size_t i = 0; i < w.groupParent.size() && i < parents.size(); ++i) parents[i] = w.groupParent[i];
@@ -721,8 +722,11 @@ namespace ap::sim {
         }
         for (size_t i = 0; i < w.objs.size(); ++i) {
             auto const& o = w.objs[i];
+            bool const area = o.cls == 1 && o.id >= 3006 && o.id <= 3008;
+            bool const stoppable = area || (o.cls == 1 && canBeControlled(o.id));
             for (short gr : w.groupsOf(o)) {
                 if (gr < 0) continue;
+                if (stoppable) w.groupStops[static_cast<size_t>(gr)].push_back({static_cast<int>(i), o.uid, area});
                 w.groupAll[static_cast<size_t>(gr)].push_back(static_cast<int>(i));
                 if (o.type != Decoration) w.groupObjs[static_cast<size_t>(gr)].push_back(static_cast<int>(i));
             }

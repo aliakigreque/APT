@@ -22,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <fstream>
+#include <functional>
 #include <cstdlib>
 #include <cstring>
 #include <climits>
@@ -29,6 +30,11 @@
 #include <string>
 
 using namespace ap::sim;
+
+namespace ap::sim::trigger_impl {
+    void controlCommands(Game& g, int uid, int control, int cmd);
+    void controlTriggersInGroup(Game& g, int group, int cmd);
+}
 
 namespace {
     // reads a comma separated list of integers from an environment variable
@@ -4193,6 +4199,65 @@ namespace {
             for (int t = 0; t < 400 && !g.died; ++t) stepTick(g, 0);
             CarryOverState const co = captureCarryOver(g, true);
             check(g.died && co.items.empty(), "death1812 : Stop trigger (1616) suppresses armed OnDeath trigger");
+        }
+
+        // 3b. Stop / pause / resume of a group reaches every kind of running action, same as controlling each member by uid
+        {
+            World w;
+            w.levelName = "stop_kinds";
+            w.length = 1200.f;
+            w.enable22 = true;
+            w.hasTriggerData = true;
+            int const stopped = 7;
+            int const bystander = 8;
+            int const sameBit = stopped + 4096;
+            for (int uid : {stopped, bystander, sameBit}) {
+                Obj o = makeEffect(uid, 1812, Modifier, 5000.f, 300.f, 30.f, 30.f);
+                o.trigger = true;
+                w.trigMut(o).targetGroup = 20;
+                if (uid == stopped) w.addGroup(o, 30);
+                w.objs.push_back(o);
+            }
+            finishWorld(w);
+            w.advDefs.clear();
+            for (size_t i = 0; i < w.objs.size(); ++i) {
+                World::AdvDef def;
+                def.idx = static_cast<int>(i);
+                w.advDefs.push_back(def);
+            }
+            auto entry = [](auto value, int uid) {
+                value.uid = uid;
+                value.control = 0;
+                return value;
+            };
+            using Add = std::function<void(Game&, int)>;
+            std::pair<char const*, Add> const kinds[] = {
+                    {"commands", [&](Game& g, int i) { g.trig.w().Mw().cmds.push_back(entry(GroupCmd{}, w.objs[static_cast<size_t>(i)].uid)); }},
+                    {"rotations", [&](Game& g, int i) { g.trig.w().Mw().drots.push_back(entry(DynRot{}, w.objs[static_cast<size_t>(i)].uid)); }},
+                    {"advanced follows", [&](Game& g, int i) { AdvInst a; a.def = i; g.trig.w().Mw().advs.push_back(a); }},
+                    {"spawns", [&](Game& g, int i) { g.trig.w().spawnQueue.push_back(entry(SpawnAction{}, w.objs[static_cast<size_t>(i)].uid)); }},
+                    {"counts", [&](Game& g, int i) { g.trig.w().counts.push_back(entry(CountAction{}, w.objs[static_cast<size_t>(i)].uid)); }},
+                    {"timers", [&](Game& g, int i) { g.trig.w().timers.push_back(entry(TimerItem{}, w.objs[static_cast<size_t>(i)].uid)); }},
+                    {"time events", [&](Game& g, int i) { g.trig.w().timeEvents.push_back(entry(TimeEvent{}, w.objs[static_cast<size_t>(i)].uid)); }},
+                    {"event listeners", [&](Game& g, int i) { g.trig.w().events[1].push_back(entry(EventListener{}, w.objs[static_cast<size_t>(i)].uid)); }},
+                    {"collisions", [&](Game& g, int i) { g.trig.w().collisions.push_back(entry(CollisionAction{}, w.objs[static_cast<size_t>(i)].uid)); }},
+                    {"touches", [&](Game& g, int i) { g.trig.w().touches.push_back(entry(TouchAction{}, w.objs[static_cast<size_t>(i)].uid)); }},
+                    {"deaths", [&](Game& g, int i) { g.trig.w().deaths.push_back(entry(DeathAction{}, w.objs[static_cast<size_t>(i)].uid)); }},
+                    {"tweens", [&](Game& g, int i) { g.trig.tweens[i] = entry(Tween{}, w.objs[static_cast<size_t>(i)].uid); }}};
+            for (auto const& [name, add] : kinds) {
+                Game byGroup;
+                setupGame(byGroup, w);
+                for (int i = 0; i < 3; ++i) add(byGroup, i);
+                Game byUid = byGroup;
+                bool ok = true;
+                for (int cmd : {1, 2, 0}) {
+                    uint32_t const before = trigHash(byGroup);
+                    trigger_impl::controlTriggersInGroup(byGroup, 30, cmd);
+                    trigger_impl::controlCommands(byUid, stopped, -1, cmd);
+                    ok = ok && trigHash(byGroup) == trigHash(byUid) && (cmd == 2 || trigHash(byGroup) != before);
+                }
+                check(ok, (std::string("stop1616 : group control reaches ") + name).c_str());
+            }
         }
 
         // 4. Delayed SpawnTrigger from 1812: 0.15s settles before resetLevel; 1.5s does not
