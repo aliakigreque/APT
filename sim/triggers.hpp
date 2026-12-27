@@ -786,6 +786,7 @@ namespace ap::sim {
     struct Game;
     void trigLocalize(Game& g, TrigLocalCtx& ctx);
     void trigLocalFlush(TrigLocalCtx& ctx);
+    void trigFillHashes(Game const& g);
 
     struct TrigState {
         bool on = false;

@@ -4,8 +4,18 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <system_error>
+#include <thread>
+#include <tuple>
+#include <utility>
 
 #include "triggers.hpp"
 #include "camera.hpp"
@@ -155,9 +165,11 @@ namespace ap::sim {
             return true;
         }
 
-        // plays the plan from tick `from` to `to`, stops on death or level end
-        void run(Game& g, std::vector<uint8_t> const& plan, int from, int to) {
-            for (int t = from; t < to && !g.died && !g.completed; ++t)
+        bool isSet(std::atomic<bool> const* flag) { return flag && flag->load(std::memory_order_relaxed); }
+
+        // plays the plan from tick `from` to `to`, stops on death, level end or cancel
+        void run(Game& g, std::vector<uint8_t> const& plan, int from, int to, std::atomic<bool> const* cancel) {
+            for (int t = from; t < to && !g.died && !g.completed && !isSet(cancel); ++t)
                 stepTick(g, t < static_cast<int>(plan.size()) ? plan[static_cast<size_t>(t)] : 0);
         }
 
@@ -227,9 +239,11 @@ namespace ap::sim {
 
             // Step 1: fast direct replay check (no edits after the shifted edge).
             Game g = startCur;
+            std::optional<Game> locked;
             bool exactEarly = false;
             int exactTick = targetTick;
-            for (int t = firstTouched; t < targetTick && !g.died && !g.completed; ++t) {
+            for (int t = firstTouched; t < targetTick && !g.died && !g.completed && !isSet(cancel); ++t) {
+                if (t == lockEnd) locked = g;
                 stepTick(g, t < static_cast<int>(variant.size()) ? variant[static_cast<size_t>(t)] : 0);
                 if (!g.died && t + 1 >= lockEnd && t + 1 - firstTouched < static_cast<int>(refStates.size()) &&
                     samePhys(g, refStates[static_cast<size_t>(t + 1 - firstTouched)])) {
@@ -246,31 +260,19 @@ namespace ap::sim {
             }
             if (cancel && cancel->load()) return out;
 
-            // Step 2: advance deterministically to `lockEnd` (preserving the shifted press/release edge),
-            // then run a tiny bounded beam search to recover toward the reference trajectory.
-            Game locked = startCur;
+            // Step 2: from `lockEnd` (which keeps the shifted press/release edge), run a tiny bounded beam search to
+            // recover toward the reference trajectory.
+            if (!locked) return out;
             int lastPress = initLastPress;
-            for (int t = firstTouched; t < lockEnd && !locked.died && !locked.completed; ++t) {
-                uint8_t const b = t < static_cast<int>(variant.size()) ? variant[static_cast<size_t>(t)] : 0;
-                uint8_t const prevBit = (t > 0 && t - 1 < static_cast<int>(variant.size()))
-                                                ? ((variant[static_cast<size_t>(t - 1)] >> segBit) & 1u)
-                                                : 0u;
-                if (((b >> segBit) & 1u) && !prevBit) lastPress = t;
-                stepTick(locked, b);
+            for (int t = firstTouched; t < lockEnd; ++t) {
+                auto const held = [&](int at) {
+                    return at >= 0 && at < static_cast<int>(variant.size()) && ((variant[static_cast<size_t>(at)] >> segBit) & 1u);
+                };
+                if (held(t) && !held(t - 1)) lastPress = t;
             }
-            if (locked.died) return out;
-            if (locked.completed) {
-                if (endRf.completed) {
-                    out.ok = true;
-                    out.spliced = false;
-                    out.endTick = locked.tick;
-                }
-                return out;
-            }
-            if (lockEnd >= targetTick) return out;
 
             struct BNode {
-                Game g;
+                std::unique_ptr<Game> g;
                 int parent = -1;
                 uint8_t act = 0;
                 int lastPress = -1000000;
@@ -289,9 +291,19 @@ namespace ap::sim {
             history.reserve(static_cast<size_t>(targetTick - lockEnd));
             std::vector<BNode> curBeam;
             BNode root;
-            root.g = std::move(locked);
+            root.g = std::make_unique<Game>(std::move(*locked));
             root.lastPress = lastPress;
             curBeam.push_back(std::move(root));
+
+            // games of dropped nodes, reused to keep their buffers
+            std::vector<std::unique_ptr<Game>> spare;
+            auto copyOf = [&](Game const& src) {
+                if (spare.empty()) return std::make_unique<Game>(src);
+                std::unique_ptr<Game> copy = std::move(spare.back());
+                spare.pop_back();
+                *copy = src;
+                return copy;
+            };
 
             int winLayer = -1;
             int winIdx = -1;
@@ -307,18 +319,21 @@ namespace ap::sim {
                 nextBeam.reserve(curBeam.size() * 2);
 
                 for (size_t i = 0; i < curBeam.size(); ++i) {
-                    BNode const& pn = curBeam[i];
-                    bool const holding = segBit == 0 ? pn.g.p1Btn : pn.g.p2Btn;
+                    BNode& pn = curBeam[i];
+                    bool const holding = segBit == 0 ? pn.g->p1Btn : pn.g->p2Btn;
                     bool const canPress = holding || (t - pn.lastPress >= gapMin);
-                    for (int on = 0; on < 2; ++on) {
-                        if (on && !holding && !canPress) continue;
+                    int const nActs = canPress ? 2 : 1;
+                    for (int on = 0; on < nActs; ++on) {
                         uint8_t const act = static_cast<uint8_t>(otherBits | (on ? bitMask : 0u));
                         BNode ch;
-                        ch.g = pn.g;
-                        stepTick(ch.g, act);
-                        if (ch.g.died) continue;
+                        ch.g = on + 1 < nActs ? copyOf(*pn.g) : std::move(pn.g);
+                        stepTick(*ch.g, act);
+                        if (ch.g->died) {
+                            spare.push_back(std::move(ch.g));
+                            continue;
+                        }
                         if (t + 1 - firstTouched < static_cast<int>(refStates.size()) &&
-                            samePhys(ch.g, refStates[static_cast<size_t>(t + 1 - firstTouched)])) {
+                            samePhys(*ch.g, refStates[static_cast<size_t>(t + 1 - firstTouched)])) {
                             history.push_back({});
                             auto& stepHist = history.back();
                             stepHist.resize(nextBeam.size() + 1);
@@ -330,7 +345,7 @@ namespace ap::sim {
                             winTick = t + 1;
                             break;
                         }
-                        if (ch.g.completed) {
+                        if (ch.g->completed) {
                             if (endRf.completed) {
                                 history.push_back({});
                                 auto& stepHist = history.back();
@@ -346,16 +361,16 @@ namespace ap::sim {
                             continue;
                         }
                         double pen = 0.0;
-                        if (playerModeBits(ch.g.p1) != rf.mode || ch.g.p1.isUpsideDown != rf.grav ||
-                            ch.g.isDualMode != rf.dual)
+                        if (playerModeBits(ch.g->p1) != rf.mode || ch.g->p1.isUpsideDown != rf.grav ||
+                            ch.g->isDualMode != rf.dual)
                             pen += 5000.0;
-                        double const dx = std::fabs(ch.g.p1.x - rf.x);
-                        double const dy = std::fabs(ch.g.p1.y - rf.y);
-                        double const dv = std::fabs(ch.g.p1.yVelocity - rf.vy);
+                        double const dx = std::fabs(ch.g->p1.x - rf.x);
+                        double const dy = std::fabs(ch.g->p1.y - rf.y);
+                        double const dv = std::fabs(ch.g->p1.yVelocity - rf.vy);
                         if (dy > 240.0) continue;
                         int missObj = 0;
                         for (int idx : rf.activated)
-                            if (!objActivated(ch.g, idx)) ++missObj;
+                            if (!objActivated(*ch.g, idx)) ++missObj;
                         bool const isPress = (on != 0) && !holding;
                         ch.lastPress = isPress ? t : pn.lastPress;
                         ch.extraPress = pn.extraPress + (isPress ? 1 : 0);
@@ -364,9 +379,9 @@ namespace ap::sim {
                         ch.score = dx * 0.5 + dy * 1.2 + dv * 12.0 + pen + missObj * 1000.0 +
                                    ((act & bitMask) != baseBit ? 2.5 : 0.0) +
                                    ch.extraPress * 4.0 +
-                                   (ch.g.hazGap < 6.f ? (6.0 - ch.g.hazGap) * 3.0 : 0.0);
-                        ch.keyY = static_cast<int>(std::floor(ch.g.p1.y / 2.f));
-                        ch.keyV = static_cast<int>(std::floor(ch.g.p1.yVelocity / 0.5));
+                                   (ch.g->hazGap < 6.f ? (6.0 - ch.g->hazGap) * 3.0 : 0.0);
+                        ch.keyY = static_cast<int>(std::floor(ch.g->p1.y / 2.f));
+                        ch.keyV = static_cast<int>(std::floor(ch.g->p1.yVelocity / 0.5));
                         ch.keyHold = static_cast<uint8_t>(on);
                         nextBeam.push_back(std::move(ch));
                     }
@@ -383,8 +398,8 @@ namespace ap::sim {
                     bool dup = false;
                     for (auto const& kept : pruned) {
                         if (kept.keyY == cand.keyY && kept.keyV == cand.keyV && kept.keyHold == cand.keyHold &&
-                            playerModeBits(kept.g.p1) == playerModeBits(cand.g.p1) &&
-                            kept.g.p1.isUpsideDown == cand.g.p1.isUpsideDown) {
+                            playerModeBits(kept.g->p1) == playerModeBits(cand.g->p1) &&
+                            kept.g->p1.isUpsideDown == cand.g->p1.isUpsideDown) {
                             dup = true;
                             break;
                         }
@@ -393,6 +408,8 @@ namespace ap::sim {
                     pruned.push_back(std::move(cand));
                     if (static_cast<int>(pruned.size()) >= maxBeam) break;
                 }
+                for (auto& cand : nextBeam)
+                    if (cand.g) spare.push_back(std::move(cand.g));
                 std::vector<std::pair<int, uint8_t>> stepHist;
                 stepHist.reserve(pruned.size());
                 for (auto const& n : pruned) stepHist.emplace_back(n.parent, n.act);
@@ -402,7 +419,7 @@ namespace ap::sim {
 
             if (winLayer < 0) {
                 for (size_t i = 0; i < curBeam.size(); ++i) {
-                    if (nearRef(curBeam[i].g, endRf, 36.f, 48.f, 4.5)) {
+                    if (nearRef(*curBeam[i].g, endRf, 36.f, 48.f, 4.5)) {
                         winLayer = static_cast<int>(history.size()) - 1;
                         winIdx = static_cast<int>(i);
                         winTick = targetTick;
@@ -453,11 +470,208 @@ namespace ap::sim {
             std::sort(segs.begin(), segs.end(), [](Seg const& x, Seg const& y) { return x.a != y.a ? x.a < y.a : x.bit < y.bit; });
             return segs;
         }
+
+        struct Edge {
+            int pos;
+            int seg;
+            bool press;
+        };
+
+        // how far robustifyPlan has walked through the edges
+        struct Walk {
+            std::vector<uint8_t> plan;
+            std::vector<Seg> segs;
+            std::vector<Edge> edges;
+            std::vector<int> pressWindow;
+            Game cur;
+            int curTick = 0;
+            int skipUntil = 0;
+            size_t ei = 0;
+            RobustReport rep;
+        };
+
+        // plays a changed plan to its end, to know if the change can stay
+        struct TailCheck {
+            enum class State { Pending, Passed, Failed };
+
+            Game g;
+            std::vector<uint8_t> plan;
+            std::optional<Game> old;  // the plan before the change, when the end state has to match it
+            int from = 0;
+            int tick = 0;
+            Walk before;
+            State state = State::Pending;
+            bool busy = false;
+            std::atomic<bool> dropped{false};
+
+            // plays until the verdict is known, stays Pending if stopped before
+            State play(std::atomic<bool> const& pause, std::atomic<bool> const* cancel) {
+                int const size = static_cast<int>(plan.size());
+                while (tick < size && !g.died && (old || !g.completed)) {
+                    if (isSet(&pause) || isSet(cancel) || isSet(&dropped)) {
+                        // another thread may go on, while the memos of this one still hold parts of the state
+                        trigFillHashes(g);
+                        if (old) trigFillHashes(*old);
+                        return State::Pending;
+                    }
+                    run(g, plan, tick, tick + 1, nullptr);
+                    if (old) run(*old, before.plan, tick, tick + 1, nullptr);
+                    ++tick;
+                }
+                bool const ok = !g.died && (old ? !old->died && samePhys(*old, g) : g.completed);
+                return ok ? State::Passed : State::Failed;
+            }
+        };
+
+        // The threads of robustifyPlan. The probes of the current edge come first, the main thread waits for them. In the
+        // time left they run the tail checks: the walk goes on as if a changed plan was fine and comes back if it was not,
+        // so the result is the same as when each check is awaited.
+        class Crew {
+        public:
+            Crew(int threads, std::function<void()> const& init, std::atomic<bool> const* cancel) : m_cancel(cancel) {
+                for (int i = 1; i < threads; ++i) {
+                    try {
+                        m_workers.emplace_back([this, init] { loop(init); });
+                    } catch (std::system_error const&) {
+                        break;
+                    }
+                }
+            }
+
+            ~Crew() {
+                {
+                    std::lock_guard<std::mutex> lock(m_mx);
+                    m_quit = true;
+                    m_pause = true;
+                }
+                m_wake.notify_all();
+                for (auto& t : m_workers) t.join();
+            }
+
+            // runs job(0) to job(count - 1) on all the threads, started in that order
+            void probe(int count, std::function<void(int)> const& job) {
+                std::unique_lock<std::mutex> lock(m_mx);
+                m_job = &job;
+                m_next = 0;
+                m_count = count;
+                m_pause = count > 0;
+                m_wake.notify_all();
+                while (m_next < m_count) runProbe(lock);
+                m_done.wait(lock, [this] { return m_active == 0; });
+                m_job = nullptr;
+                rethrow();
+            }
+
+            void check(std::shared_ptr<TailCheck> tail) {
+                {
+                    std::lock_guard<std::mutex> lock(m_mx);
+                    m_tails.push_back(std::move(tail));
+                }
+                m_wake.notify_one();
+            }
+
+            // Takes the walk back to before the first change that failed, returns false if there is none. Waits for every
+            // check if `all`, else only when too many are left.
+            bool rollBack(Walk& walk, bool all) {
+                size_t const most = all ? 0 : m_workers.size() * 4;
+                std::unique_lock<std::mutex> lock(m_mx);
+                while (true) {
+                    rethrow();
+                    if (isSet(m_cancel)) return false;
+                    std::erase_if(m_tails, [](auto const& t) { return t->state == TailCheck::State::Passed; });
+                    auto const failed = std::find_if(m_tails.begin(), m_tails.end(),
+                                                     [](auto const& t) { return t->state == TailCheck::State::Failed; });
+                    if (failed != m_tails.end()) {
+                        walk = std::move((*failed)->before);
+                        for (auto it = failed; it != m_tails.end(); ++it) (*it)->dropped = true;
+                        m_tails.erase(failed, m_tails.end());
+                        return true;
+                    }
+                    if (m_tails.size() <= most) return false;
+                    if (auto const tail = nextTail())
+                        runTail(lock, tail);
+                    else if (!isSet(m_cancel))
+                        m_done.wait(lock);
+                }
+            }
+
+        private:
+            std::atomic<bool> const* m_cancel;
+            std::vector<std::thread> m_workers;
+            std::mutex m_mx;
+            std::condition_variable m_wake;
+            std::condition_variable m_done;
+            std::function<void(int)> const* m_job = nullptr;
+            int m_next = 0;
+            int m_count = 0;
+            int m_active = 0;
+            std::deque<std::shared_ptr<TailCheck>> m_tails;
+            std::atomic<bool> m_pause{false};  // tail checks give their thread back
+            bool m_quit = false;
+            std::exception_ptr m_error;
+
+            void rethrow() {
+                if (m_error) std::rethrow_exception(std::exchange(m_error, nullptr));
+            }
+
+            // the free check that played the least: a bad change mostly dies early
+            std::shared_ptr<TailCheck> nextTail() const {
+                std::shared_ptr<TailCheck> best;
+                if (m_error || isSet(m_cancel)) return best;
+                for (auto const& t : m_tails)
+                    if (!t->busy && t->state == TailCheck::State::Pending && (!best || t->tick - t->from < best->tick - best->from))
+                        best = t;
+                return best;
+            }
+
+            // runs f without the lock, keeps its exception for the main thread
+            template <class F>
+            void unlocked(std::unique_lock<std::mutex>& lock, F&& f) {
+                std::exception_ptr error;
+                lock.unlock();
+                try {
+                    f();
+                } catch (...) {
+                    error = std::current_exception();
+                }
+                lock.lock();
+                if (error && !m_error) m_error = error;
+            }
+
+            void runProbe(std::unique_lock<std::mutex>& lock) {
+                int const k = m_next++;
+                if (m_next == m_count) m_pause = false;
+                ++m_active;
+                unlocked(lock, [&] { (*m_job)(k); });
+                if (--m_active == 0) m_done.notify_one();
+            }
+
+            void runTail(std::unique_lock<std::mutex>& lock, std::shared_ptr<TailCheck> const& tail) {
+                auto state = TailCheck::State::Pending;
+                tail->busy = true;
+                unlocked(lock, [&] { state = tail->play(m_pause, m_cancel); });
+                tail->busy = false;
+                tail->state = state;
+                m_done.notify_one();
+            }
+
+            void loop(std::function<void()> const& init) {
+                if (init) init();
+                std::unique_lock<std::mutex> lock(m_mx);
+                while (!m_quit) {
+                    if (m_next < m_count)
+                        runProbe(lock);
+                    else if (auto const tail = nextTail())
+                        runTail(lock, tail);
+                    else
+                        m_wake.wait(lock);
+                }
+            }
+        };
     }
 
     // tries every shift of each edge, keeps the ones that end in the same state (or recover safely when opt.recoverySafe), then centers the edge
     std::vector<uint8_t> robustifyPlan(Game const& start, std::vector<uint8_t> const& inputs, RobustOptions const& opt, RobustReport* report, std::atomic<bool> const* cancel) {
-        RobustReport rep;
         int const planSize = static_cast<int>(inputs.size());
         int const startTick = start.tick;
         double const tps = (opt.tps > 0.0 && std::isfinite(opt.tps)) ? opt.tps
@@ -469,20 +683,15 @@ namespace ap::sim {
         };
         int const recHorizon = scaleTicks(std::max(16, opt.recoveryHorizon));
 
-        std::vector<Seg> segs = extractSegs(inputs);
-        std::vector<uint8_t> plan = inputs;
-        Game cur = start;
-        int curTick = 0;
-        auto planRel = [&](Game& g, std::vector<uint8_t> const& p, int from, int to) {
-            for (int t = from; t < to && !g.died && !g.completed; ++t)
-                stepTick(g, t < static_cast<int>(p.size()) ? p[static_cast<size_t>(t)] : 0);
-        };
-
-        struct Edge {
-            int pos;
-            int seg;
-            bool press;
-        };
+        Walk walk;
+        RobustReport& rep = walk.rep;
+        std::vector<Seg>& segs = walk.segs;
+        std::vector<uint8_t>& plan = walk.plan;
+        Game& cur = walk.cur;
+        int& curTick = walk.curTick;
+        segs = extractSegs(inputs);
+        plan = inputs;
+        cur = start;
         auto buildEdges = [&](std::vector<Seg> const& s) {
             std::vector<Edge> out;
             for (size_t k = 0; k < s.size(); ++k) {
@@ -492,7 +701,8 @@ namespace ap::sim {
             std::sort(out.begin(), out.end(), [](Edge const& x, Edge const& y) { return x.pos != y.pos ? x.pos < y.pos : x.seg < y.seg; });
             return out;
         };
-        std::vector<Edge> edges = buildEdges(segs);
+        std::vector<Edge>& edges = walk.edges;
+        edges = buildEdges(segs);
         auto setSeg = [&](std::vector<uint8_t>& p, Seg const& sg, bool on) {
             uint8_t const mask = static_cast<uint8_t>(1u << sg.bit);
             for (int t = std::max(0, sg.a); t < std::min(planSize, sg.b); ++t) {
@@ -505,20 +715,40 @@ namespace ap::sim {
         double windowSum = 0;
         int windowCount = 0;
         int minWindow = 1 << 30;
-        std::vector<int> pressWindow(segs.size(), -1);
-        int skipUntil = 0;
-        int origEndTick = 0;
-        bool origCompleted = false;
+        std::vector<int>& pressWindow = walk.pressWindow;
+        pressWindow.assign(segs.size(), -1);
+        int& skipUntil = walk.skipUntil;
+        std::optional<Game> original;
         if (opt.recoverySafe) {
-            Game origSim = start;
-            planRel(origSim, inputs, 0, planSize);
-            origCompleted = origSim.completed;
-            origEndTick = origSim.tick;
+            original = start;
+            run(*original, inputs, 0, planSize, cancel);
         }
-        (void)origEndTick;
 
-        for (size_t ei = 0; ei < edges.size(); ++ei) {
-            if (cancel && cancel->load()) break;
+        if (opt.threads > 1) g_spillEnabled.store(true, std::memory_order_relaxed);
+        Crew crew(opt.threads, opt.threadInit, cancel);
+        // widest range of shifts around 0 that all pass `ok`
+        auto windowOf = [&](int lo, int hi, auto const& ok) {
+            std::vector<int> shifts;
+            for (int d = 1; d <= std::max(-lo, hi); ++d) {
+                if (-d >= lo) shifts.push_back(-d);
+                if (d <= hi) shifts.push_back(d);
+            }
+            std::atomic<int> failLo{lo - 1};
+            std::atomic<int> failHi{hi + 1};
+            crew.probe(static_cast<int>(shifts.size()), [&](int k) {
+                int const shift = shifts[static_cast<size_t>(k)];
+                if (shift <= failLo.load() || shift >= failHi.load() || ok(shift)) return;
+                std::atomic<int>& fail = shift < 0 ? failLo : failHi;
+                int seen = fail.load();
+                while (std::abs(shift) < std::abs(seen) && !fail.compare_exchange_weak(seen, shift)) {}
+            });
+            return std::pair<int, int>{failLo.load() + 1, failHi.load() - 1};
+        };
+
+        size_t& ei = walk.ei;
+        for (;; ++ei) {
+            if (crew.rollBack(walk, ei >= edges.size())) continue;
+            if (isSet(cancel) || ei >= edges.size()) break;
             Edge const e = edges[ei];
             if (e.pos < skipUntil) continue;
             Seg& seg = segs[static_cast<size_t>(e.seg)];
@@ -576,9 +806,27 @@ namespace ap::sim {
             if (!canExact && !opt.recoverySafe) continue;
 
             int const firstTouched = pos + lo;
-            planRel(cur, plan, curTick, firstTouched);
+            run(cur, plan, curTick, firstTouched, cancel);
             curTick = firstTouched;
-            if (cur.died || cur.completed) break;
+            if (cur.died || cur.completed) {
+                ei = edges.size() - 1;
+                continue;
+            }
+            trigFillHashes(cur);
+            auto buildVariant = [&](int shift, Seg& shiftedOut) {
+                std::vector<uint8_t> variant = plan;
+                shiftedOut = seg;
+                if (press) {
+                    shiftedOut.a += shift;
+                    if (shiftedOut.a >= shiftedOut.b) shiftedOut.b = std::min(nextStart - 1, shiftedOut.a + 1);
+                } else {
+                    shiftedOut.b += shift;
+                }
+                if (shiftedOut.b <= shiftedOut.a) return std::vector<uint8_t>{};
+                setSeg(variant, seg, false);
+                setSeg(variant, shiftedOut, true);
+                return variant;
+            };
 
             int windowLo = 0;
             int windowHi = 0;
@@ -588,39 +836,21 @@ namespace ap::sim {
 
             if (canExact) {
                 Game ref = cur;
-                planRel(ref, plan, firstTouched, compareTick);
+                run(ref, plan, firstTouched, compareTick, cancel);
                 if (ref.died) continue;
                 exactOk = true;
+                trigFillHashes(ref);
 
-                std::vector<char> shiftOk(static_cast<size_t>(hi - lo + 1), 0);
-                shiftOk[static_cast<size_t>(-lo)] = 1;
-                std::vector<uint8_t> variant;
-                for (int dir = -1; dir <= 1; dir += 2) {
-                    for (int shift = dir; shift >= lo && shift <= hi; shift += dir) {
-                        variant = plan;
-                        Seg shifted = seg;
-                        if (press) {
-                            shifted.a += shift;
-                            if (shifted.a >= shifted.b) shifted.b = std::min(nextStart - 1, shifted.a + 1);
-                        } else {
-                            shifted.b += shift;
-                        }
-                        if (shifted.b <= shifted.a) break;
-                        setSeg(variant, seg, false);
-                        setSeg(variant, shifted, true);
-                        Game g = cur;
-                        planRel(g, variant, firstTouched, compareTick);
-                        bool const good = !g.died && samePhys(g, ref);
-                        shiftOk[static_cast<size_t>(shift - lo)] = good ? 1 : 0;
-                        if (good)
-                            anyConverged = true;
-                        else
-                            break;
-                    }
-                }
-                while (windowLo - 1 >= lo && shiftOk[static_cast<size_t>(windowLo - 1 - lo)]) --windowLo;
-                while (windowHi + 1 <= hi && shiftOk[static_cast<size_t>(windowHi + 1 - lo)]) ++windowHi;
+                std::tie(windowLo, windowHi) = windowOf(lo, hi, [&](int shift) {
+                    Seg shifted{};
+                    std::vector<uint8_t> const variant = buildVariant(shift, shifted);
+                    if (variant.empty()) return false;
+                    Game g = cur;
+                    run(g, variant, firstTouched, compareTick, cancel);
+                    return !g.died && samePhys(g, ref);
+                });
                 width = windowHi - windowLo + 1;
+                anyConverged = width > 1;
             }
 
             // Use recovery-safe probing when requested and the exact-rejoin window is narrow or non-converging.
@@ -637,6 +867,7 @@ namespace ap::sim {
                 auto pushFrame = [&](Game const& gg) {
                     if (exactOk == false && gg.died) return;
                     refStates.push_back(gg);
+                    trigFillHashes(gg);
                     RefFrame rf;
                     rf.x = gg.p1.x;
                     rf.y = gg.p1.y;
@@ -665,7 +896,7 @@ namespace ap::sim {
                 }
                 pushFrame(refFull);
                 bool refDied = false;
-                for (int t = firstTouched; t < targetTick && !refFull.completed; ++t) {
+                for (int t = firstTouched; t < targetTick && !refFull.completed && !isSet(cancel); ++t) {
                     stepTick(refFull, t < static_cast<int>(plan.size()) ? plan[static_cast<size_t>(t)] : 0);
                     if (refFull.died) {
                         refDied = true;
@@ -677,54 +908,21 @@ namespace ap::sim {
                 int const effTarget = firstTouched + static_cast<int>(refFrames.size()) - 1;
                 if (effTarget <= pos) continue;
 
-                std::vector<char> recOk(static_cast<size_t>(hi - lo + 1), 0);
                 std::vector<RecTail> recTails(static_cast<size_t>(hi - lo + 1));
-                recOk[static_cast<size_t>(-lo)] = 1;
-                recTails[static_cast<size_t>(-lo)].ok = true;
-                bool anyRec = false;
-
-                auto buildVariant = [&](int shift, Seg& shiftedOut) {
-                    std::vector<uint8_t> variant = plan;
-                    shiftedOut = seg;
-                    if (press) {
-                        shiftedOut.a += shift;
-                        if (shiftedOut.a >= shiftedOut.b) shiftedOut.b = std::min(nextStart - 1, shiftedOut.a + 1);
-                    } else {
-                        shiftedOut.b += shift;
-                    }
-                    if (shiftedOut.b <= shiftedOut.a) return std::vector<uint8_t>{};
-                    setSeg(variant, seg, false);
-                    setSeg(variant, shiftedOut, true);
-                    return variant;
-                };
-
-                for (int dir = -1; dir <= 1; dir += 2) {
-                    for (int shift = dir; shift >= lo && shift <= hi; shift += dir) {
-                        Seg shifted{};
-                        std::vector<uint8_t> variant = buildVariant(shift, shifted);
-                        if (variant.empty()) break;
-                        int const edgePos = press ? shifted.a : shifted.b;
-                        int const lockEnd = std::min(effTarget, edgePos + 1);
-                        int const initLp = press ? shifted.a : prevStart;
-                        RecTail rt = findRecovery(cur, firstTouched, lockEnd, effTarget, plan, variant, seg.bit,
-                                                  initLp, opt.minPressGap, opt.recoveryBeam, refStates, refFrames,
-                                                  cancel);
-                        if (rt.ok) {
-                            recOk[static_cast<size_t>(shift - lo)] = 1;
-                            recTails[static_cast<size_t>(shift - lo)] = std::move(rt);
-                            anyRec = true;
-                        } else {
-                            break;
-                        }
-                    }
-                }
-
-                int rLo = 0;
-                int rHi = 0;
-                while (rLo - 1 >= lo && recOk[static_cast<size_t>(rLo - 1 - lo)]) --rLo;
-                while (rHi + 1 <= hi && recOk[static_cast<size_t>(rHi + 1 - lo)]) ++rHi;
+                auto const [rLo, rHi] = windowOf(lo, hi, [&](int shift) {
+                    Seg shifted{};
+                    std::vector<uint8_t> const variant = buildVariant(shift, shifted);
+                    if (variant.empty()) return false;
+                    int const edgePos = press ? shifted.a : shifted.b;
+                    int const lockEnd = std::min(effTarget, edgePos + 1);
+                    int const initLp = press ? shifted.a : prevStart;
+                    RecTail& rt = recTails[static_cast<size_t>(shift - lo)];
+                    rt = findRecovery(cur, firstTouched, lockEnd, effTarget, plan, variant, seg.bit, initLp,
+                                      opt.minPressGap, opt.recoveryBeam, refStates, refFrames, cancel);
+                    return rt.ok;
+                });
                 int const rWidth = rHi - rLo + 1;
-                if (anyRec || rWidth > width) {
+                if (rWidth > 1) {
                     windowLo = rLo;
                     windowHi = rHi;
                     width = rWidth;
@@ -745,46 +943,42 @@ namespace ap::sim {
                                     if (t >= 0 && t < planSize) cand[static_cast<size_t>(t)] = rt.inputs[k];
                                 }
                             }
-                            Game check = cur;
-                            planRel(check, cand, firstTouched, planSize);
-                            bool finalOk = !check.died && (!origCompleted || check.completed);
-                            if (!origCompleted && finalOk) {
-                                Game origCheck = cur;
-                                planRel(origCheck, plan, firstTouched, planSize);
-                                finalOk = !origCheck.died && samePhys(origCheck, check);
-                            }
-                            if (finalOk) {
-                                plan = std::move(cand);
-                                ++rep.moved;
-                                ++rep.recoveryCentered;
-                                if (rt.spliced) {
-                                    skipUntil = std::max(skipUntil, rt.endTick);
-                                    int const prevSegCount = static_cast<int>(segs.size());
-                                    std::vector<int> oldWins;
-                                    oldWins.reserve(pressWindow.size());
-                                    std::vector<std::pair<int, int>> savedWins;
-                                    for (size_t sk = 0; sk < segs.size(); ++sk)
-                                        if (pressWindow[sk] >= 0) savedWins.emplace_back(segs[sk].a, pressWindow[sk]);
-                                    segs = extractSegs(plan);
-                                    pressWindow.assign(segs.size(), -1);
-                                    for (auto const& [pa, pw] : savedWins) {
-                                        for (size_t sk = 0; sk < segs.size(); ++sk) {
-                                            if (segs[sk].a == pa && pressWindow[sk] < 0) {
-                                                pressWindow[sk] = pw;
-                                                break;
-                                            }
+                            auto tail = std::make_shared<TailCheck>();
+                            tail->g = cur;
+                            if (!original->completed) tail->old = cur;
+                            tail->plan = cand;
+                            tail->from = tail->tick = firstTouched;
+                            tail->before = walk;
+                            crew.check(std::move(tail));
+                            plan = std::move(cand);
+                            ++rep.moved;
+                            ++rep.recoveryCentered;
+                            if (rt.spliced) {
+                                skipUntil = std::max(skipUntil, rt.endTick);
+                                int const prevSegCount = static_cast<int>(segs.size());
+                                std::vector<int> oldWins;
+                                oldWins.reserve(pressWindow.size());
+                                std::vector<std::pair<int, int>> savedWins;
+                                for (size_t sk = 0; sk < segs.size(); ++sk)
+                                    if (pressWindow[sk] >= 0) savedWins.emplace_back(segs[sk].a, pressWindow[sk]);
+                                segs = extractSegs(plan);
+                                pressWindow.assign(segs.size(), -1);
+                                for (auto const& [pa, pw] : savedWins) {
+                                    for (size_t sk = 0; sk < segs.size(); ++sk) {
+                                        if (segs[sk].a == pa && pressWindow[sk] < 0) {
+                                            pressWindow[sk] = pw;
+                                            break;
                                         }
                                     }
-                                    (void)prevSegCount;
-                                    edges = buildEdges(segs);
-                                    // Reset loop index so we advance cleanly past skipUntil.
-                                    ei = 0;
-                                    while (ei < edges.size() && edges[ei].pos < skipUntil) ++ei;
-                                    if (ei == edges.size()) break;
-                                    --ei;
-                                } else {
-                                    seg = shifted;
                                 }
+                                (void)prevSegCount;
+                                edges = buildEdges(segs);
+                                // Reset loop index so we advance cleanly past skipUntil.
+                                ei = 0;
+                                while (ei < edges.size() && edges[ei].pos < skipUntil) ++ei;
+                                --ei;
+                            } else {
+                                seg = shifted;
                             }
                         }
                     }
@@ -837,12 +1031,14 @@ namespace ap::sim {
 
         std::vector<uint8_t> result = plan;
         if (rep.moved > 0) {
-            Game original = start;
+            if (!original) {
+                original = start;
+                run(*original, inputs, 0, planSize, cancel);
+            }
             Game changed = start;
-            run(original, inputs, 0, planSize);
-            run(changed, plan, 0, planSize);
-            bool const okFinal = !changed.died && (changed.completed == original.completed) &&
-                                 (original.completed || samePhys(original, changed));
+            run(changed, plan, 0, planSize, cancel);
+            bool const okFinal = !isSet(cancel) && !changed.died && (changed.completed == original->completed) &&
+                                 (original->completed || samePhys(*original, changed));
             if (!okFinal) {
                 result = inputs;
                 rep.moved = 0;

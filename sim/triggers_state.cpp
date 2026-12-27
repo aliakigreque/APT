@@ -437,6 +437,18 @@ namespace ap::sim {
         ctx.deferredD.clear();
     }
 
+    // fills every hash cached in the shared state parts, so that copies of g on other threads only read them
+    void trigFillHashes(Game const& g) {
+        TrigState const& trig = g.trig;
+        if (!trig.on) return;
+        if (trig.h) trigHeavyHash(*trig.h);
+        if (trig.d) {
+            trigDynHash(*trig.d);
+            trigger_impl::dynKeysHash(*trig.d);
+        }
+        if (trig.pv) trigger_impl::pvHash(*trig.pv);
+    }
+
     namespace {
         thread_local CarryOverState const* tl_resetCarry = nullptr;
     }
